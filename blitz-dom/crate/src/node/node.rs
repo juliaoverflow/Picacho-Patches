@@ -17,10 +17,11 @@ use std::fmt::Write;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(feature = "writing-mode")]
 use style::computed_values::flex_direction::T as FlexDirection;
 use style::computed_values::isolation::T as Isolation;
+use style::computed_values::overflow_x::T as Overflow;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
+use style::dom::OpaqueNode;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::properties::ComputedValues;
 use style::properties::generated::longhands::position::computed_value::T as Position;
@@ -35,6 +36,8 @@ use style::values::generics::transform::{Scale, Translate};
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use style_dom::ElementState;
 use style_traits::values::ToCss;
+use stylo_taffy::CopyStyleGetters;
+use stylo_taffy::WritingModeExt;
 use taffy::{Cache, prelude::Layout};
 use thin_vec::ThinVec;
 
@@ -57,6 +60,8 @@ bitflags! {
         const IS_TABLE_ROOT = 0b00000010;
         /// Whether the node is "in the document" (~= has a parent and isn't a template node)
         const IS_IN_DOCUMENT = 0b00000100;
+        /// Whether the node is an inline box whose in-flow content is block-level only
+        const IS_INLINE_WITH_ONLY_BLOCK_CHILDREN = 0b00001000;
     }
 }
 
@@ -80,6 +85,7 @@ impl NodeFlags {
     pub fn reset_construction_flags(&mut self) {
         self.remove(Self::IS_INLINE_ROOT);
         self.remove(Self::IS_TABLE_ROOT);
+        self.remove(Self::IS_INLINE_WITH_ONLY_BLOCK_CHILDREN);
     }
 }
 
@@ -122,13 +128,17 @@ pub struct Node {
 
     // Flags
     pub flags: NodeFlags,
+    /// Whether the node's box is out of flow (absolutely positioned and not `display: none`).
+    /// Written by the style traversal from the node's new primary style, so that layout
+    /// passes can test it without reading styles.
+    pub out_of_flow: AtomicBool,
 
     /// Node type (Element, TextNode, etc) specific data.
     ///
     /// For element nodes this holds the [`ElementData`], which stores most of
     /// the per-node style/layout state. For the document node it holds the
     /// [`DocumentData`]. Access the moved fields through the forwarding methods
-    /// on [`Node`] (e.g. [`Node::style`], [`Node::final_layout`]).
+    /// on [`Node`] (e.g. [`Node::primary_styles`], [`Node::final_layout`]).
     pub data: NodeData,
 }
 
@@ -205,6 +215,17 @@ impl Node {
             NodeData::Element(data) | NodeData::AnonymousBlock(data) => data.layout_data_mut(),
             NodeData::Document(data) => data.layout_data_mut(),
             _ => panic!("`layout_data` is not available on this node kind"),
+        }
+    }
+
+    /// This node's layout output state, if it has been allocated. Returns
+    /// `None` for node kinds which do not participate in layout.
+    #[inline]
+    pub fn try_layout_data(&self) -> Option<&LayoutData> {
+        match &self.data {
+            NodeData::Element(data) | NodeData::AnonymousBlock(data) => data.layout_data.as_deref(),
+            NodeData::Document(data) => data.layout_data.as_deref(),
+            _ => None,
         }
     }
 
@@ -418,6 +439,7 @@ impl Node {
             sc_contribution_cache: RefCell::new(ThinVec::new()),
 
             flags: NodeFlags::empty(),
+            out_of_flow: AtomicBool::new(false),
             data,
         }
     }
@@ -481,6 +503,14 @@ impl Node {
     }
 
     pub fn is_or_contains_block(&self) -> bool {
+        let display = self.display_style().unwrap_or(StyloDisplay::inline());
+
+        // display: contents generates no box (so its own position and float don't apply):
+        // its children participate in the parent's formatting context in its place
+        if display.inside() == DisplayInside::Contents {
+            return self.any_child_is_or_contains_block();
+        }
+
         let style = self.primary_styles();
         let style = style.as_ref();
 
@@ -503,21 +533,25 @@ impl Node {
         if is_floating {
             return false;
         }
-        let display = self.display_style().unwrap_or(StyloDisplay::inline());
         match display.outside() {
             DisplayOutside::None => false,
             DisplayOutside::Block => true,
-            _ => {
-                if display.inside() == DisplayInside::Flow {
-                    self.children
-                        .iter()
-                        .copied()
-                        .any(|child_id| self.tree()[child_id].is_or_contains_block())
-                } else {
-                    false
-                }
-            }
+            _ => display.inside() == DisplayInside::Flow && self.any_child_is_or_contains_block(),
         }
+    }
+
+    fn any_child_is_or_contains_block(&self) -> bool {
+        self.children
+            .iter()
+            .any(|&child_id| self.tree()[child_id].is_or_contains_block())
+    }
+
+    /// Whether box-tree construction found this to be an inline box with block-level in-flow content only.
+    /// It is laid out as a block box, so its own background and borders must not be painted
+    /// over that content. Inline text or inline children keep the painting.
+    pub fn is_inline_with_only_block_children(&self) -> bool {
+        self.flags
+            .contains(NodeFlags::IS_INLINE_WITH_ONLY_BLOCK_CHILDREN)
     }
 
     pub fn is_whitespace_node(&self) -> bool {
@@ -544,7 +578,11 @@ impl Node {
             .and_then(|parent_id| self.with(parent_id).primary_styles())
             .map(|style| style.clone_white_space_collapse());
         match white_space_collapse {
-            Some(WhiteSpaceCollapse::Preserve | WhiteSpaceCollapse::BreakSpaces) => false,
+            Some(
+                WhiteSpaceCollapse::Preserve
+                | WhiteSpaceCollapse::BreakSpaces
+                | WhiteSpaceCollapse::PreserveSpaces,
+            ) => false,
             Some(WhiteSpaceCollapse::PreserveBreaks) => !data.content.contains('\n'),
             Some(WhiteSpaceCollapse::Collapse) | None => true,
         }
@@ -713,6 +751,29 @@ impl Node {
     pub fn is_hovered(&self) -> bool {
         self.element_data()
             .is_some_and(|data| data.element_state.contains(ElementState::HOVER))
+    }
+
+    /// Mark this node as containing focus (`:focus-within`). Set on the
+    /// focused element and all of its DOM ancestors.
+    pub fn add_focus_within(&mut self) {
+        if let Some(data) = self.element_data_mut() {
+            data.element_state.insert(ElementState::FOCUS_WITHIN);
+        }
+        self.mark_ancestors_dirty();
+    }
+
+    /// Mark this node as no longer containing focus (`:focus-within`).
+    pub fn remove_focus_within(&mut self) {
+        if let Some(data) = self.element_data_mut() {
+            data.element_state.remove(ElementState::FOCUS_WITHIN);
+        }
+        self.mark_ancestors_dirty();
+    }
+
+    /// Whether this node is the focused node or one of its DOM ancestors (`:focus-within`).
+    pub fn contains_focus(&self) -> bool {
+        self.element_data()
+            .is_some_and(|data| data.element_state.contains(ElementState::FOCUS_WITHIN))
     }
 
     pub fn focus(&mut self, shell_provider: Arc<dyn ShellProvider>) {
@@ -961,6 +1022,34 @@ impl Node {
     #[track_caller]
     pub fn with(&self, id: NodeId) -> &Node {
         self.tree().get(id).unwrap()
+    }
+
+    /// The node's DOM parent.
+    pub fn parent_node(&self) -> Option<&Node> {
+        self.parent.map(|id| self.with(id))
+    }
+
+    /// The node's first DOM child that is an element.
+    pub fn first_element_child(&self) -> Option<&Node> {
+        self.children
+            .iter()
+            .map(|id| self.with(*id))
+            .find(|child| child.is_element())
+    }
+
+    /// The root of the tree containing the node: the document node, for a node in the document.
+    pub fn owner_doc(&self) -> &Node {
+        // Walk up the (layout-)parent chain to the root Document node.
+        let mut node = self;
+        while let Some(parent) = node.parent_node() {
+            node = parent;
+        }
+        node
+    }
+
+    /// The node's identity in Stylo (the key of its snapshot).
+    pub(crate) fn opaque(&self) -> OpaqueNode {
+        OpaqueNode(self.id.as_u64() as usize)
     }
 
     pub fn print_tree(&self, level: usize) {
@@ -1222,11 +1311,15 @@ impl Node {
     /// block's hoisted child list rather than from its parent (`display: none` boxes
     /// generate no box and are never hoisted).
     pub fn is_out_of_flow(&self) -> bool {
-        self.primary_styles().is_some_and(|s| {
-            let box_style = s.get_box();
-            stylo_taffy::convert::position(box_style.position).is_out_of_flow()
-                && stylo_taffy::convert::display(box_style.display) != taffy::Display::None
-        })
+        self.primary_styles()
+            .is_some_and(|s| style_is_out_of_flow(&s))
+    }
+
+    /// Record in [`Node::out_of_flow`] whether `style` (the node's new primary style)
+    /// makes its box out of flow.
+    pub(crate) fn record_out_of_flow(&self, style: &ComputedValues) {
+        self.out_of_flow
+            .store(style_is_out_of_flow(style), Ordering::Relaxed);
     }
 
     pub fn text_content(&self) -> String {
@@ -1318,7 +1411,9 @@ impl Node {
             return true;
         }
 
-        // TODO: mix-blend-mode
+        if style.get_effects().mix_blend_mode != style::computed_values::mix_blend_mode::T::Normal {
+            return true;
+        }
         // TODO: contain
 
         false
@@ -1343,7 +1438,7 @@ impl Node {
             return true;
         }
 
-        if !matches!(style.clone_clip_path(), ClipPath::None) {
+        if !matches!(style.get_clip_path(), ClipPath::None) {
             return true;
         }
 
@@ -1360,6 +1455,10 @@ impl Node {
     ///    - Some(HitResult) if the position is within the node but doesn't match any children
     ///    - The result of recursively calling child.hit() on the the child element that is
     ///      positioned at that position if there is one.
+    ///
+    /// Hit testing may run between a DOM mutation and the next `resolve`, so the
+    /// paint lists and inline layouts it walks can still name nodes the mutation
+    /// dropped; those are skipped.
     ///
     /// TODO: z-index
     /// (If multiple children are positioned at the position then a random one will be recursed into)
@@ -1407,16 +1506,44 @@ impl Node {
         }
 
         let size = self.final_layout().size;
-        let matches_self = !(x < 0.0
+        let matches_self = !(x < self.scroll_offset().x as f32
             || x > size.width + self.scroll_offset().x as f32
-            || y < 0.0
+            || y < self.scroll_offset().y as f32
             || y > size.height + self.scroll_offset().y as f32);
 
-        let overflow_rect = self.final_layout().scrollable_overflow_rect;
-        let matches_content = !(x < 0.0
-            || x > overflow_rect.right + self.scroll_offset().x as f32
-            || y < 0.0
-            || y > overflow_rect.bottom + self.scroll_offset().y as f32);
+        let layout = self.final_layout();
+        let overflow_rect = layout.scrollable_overflow_rect;
+        // Not `layout_style()`: hit testing also reaches elements that have no computed styles
+        // yet (a pointer event before the first resolve). Those count as left-to-right.
+        let is_rtl = self.primary_styles().is_some_and(|style| {
+            style.clone_direction() == style::computed_values::direction::T::Rtl
+        });
+        let (gutter_left, gutter_top) = (is_rtl, false);
+        #[cfg(feature = "writing-mode")]
+        let (gutter_left, gutter_top) = {
+            let wm = self.layout_data().writing_mode;
+            if wm.swaps_axes() {
+                (wm.block_left_is_end(), wm.direction().is_rtl())
+            } else {
+                (gutter_left, gutter_top)
+            }
+        };
+        let client_x = layout.border.left
+            + if gutter_left {
+                layout.scrollbar_size.width
+            } else {
+                0.0
+            };
+        let client_y = layout.border.top
+            + if gutter_top {
+                layout.scrollbar_size.height
+            } else {
+                0.0
+            };
+        let matches_content = !(x < overflow_rect.left() + client_x
+            || x > overflow_rect.right() + client_x
+            || y < overflow_rect.top() + client_y
+            || y > overflow_rect.bottom() + client_y);
 
         let matches_hoisted_content = match &self.stacking_context {
             Some(sc) => {
@@ -1452,30 +1579,32 @@ impl Node {
             *scrollbar = Some(sb);
         }
 
-        // Children (inline boxes, floats, positioned boxes) are laid out
-        // relative to this node's border box, as they are painted. Only the
-        // inline root's own text is laid out relative to its content box.
-        let content_box_offset = taffy::Point {
-            x: self.final_layout().padding.left + self.final_layout().border.left,
-            y: self.final_layout().padding.top + self.final_layout().border.top,
-        };
-        let (content_x, content_y) = if self.flags.is_inline_root() {
-            (x - content_box_offset.x, y - content_box_offset.y)
+        // Text clusters and callers of the returned coordinates work in the
+        // inline root's content box, but embedded boxes store border-box
+        // relative locations like every other child; apply the offset only
+        // where content-box coordinates are wanted, or atomic inlines in a
+        // padded inline root are hit one padding down and right of where
+        // they are painted.
+        let content_box_offset = if self.flags.is_inline_root() {
+            taffy::Point {
+                x: self.final_layout().padding.left + self.final_layout().border.left,
+                y: self.final_layout().padding.top + self.final_layout().border.top,
+            }
         } else {
-            (x, y)
+            taffy::Point { x: 0.0, y: 0.0 }
         };
 
         // Positive z_index hoisted children
         if matches_hoisted_content {
             if let Some(hoisted) = &self.stacking_context {
                 for hoisted_child in hoisted.pos_z_hoisted_children().rev() {
+                    let Some(child) = self.tree().get(hoisted_child.node_id) else {
+                        continue;
+                    };
                     let pos = hoisted_child.position(self.tree(), self.id);
                     let x = x - pos.x;
                     let y = y - pos.y;
-                    if let Some(hit) = self
-                        .with(hoisted_child.node_id)
-                        .hit_inner(x, y, scale, scrollbar)
-                    {
+                    if let Some(hit) = child.hit_inner(x, y, scale, scrollbar) {
                         return Some(hit);
                     }
                 }
@@ -1484,7 +1613,9 @@ impl Node {
 
         // Call `.hit()` on each child in turn. If any return `Some` then return that value. Else return `Some(self.id).
         for child_id in self.paint_children.borrow().iter().flatten().rev() {
-            let child = self.with(*child_id);
+            let Some(child) = self.tree().get(*child_id) else {
+                continue;
+            };
             let child_position = child.taffy_position();
             let mut child_x = x;
             let mut child_y = y;
@@ -1500,6 +1631,9 @@ impl Node {
                     child_x -= viewport_scroll.x as f32;
                     child_y -= viewport_scroll.y as f32;
                 }
+            } else if let Some(offset) = child.lifted_paint_offset(self.id) {
+                child_x -= offset.x;
+                child_y -= offset.y;
             }
             if let Some(hit) = child.hit_inner(child_x, child_y, scale, scrollbar) {
                 return Some(hit);
@@ -1510,37 +1644,54 @@ impl Node {
         if matches_hoisted_content {
             if let Some(hoisted) = &self.stacking_context {
                 for hoisted_child in hoisted.neg_z_hoisted_children().rev() {
+                    let Some(child) = self.tree().get(hoisted_child.node_id) else {
+                        continue;
+                    };
                     let pos = hoisted_child.position(self.tree(), self.id);
                     let x = x - pos.x;
                     let y = y - pos.y;
-                    if let Some(hit) = self
-                        .with(hoisted_child.node_id)
-                        .hit_inner(x, y, scale, scrollbar)
-                    {
+                    if let Some(hit) = child.hit_inner(x, y, scale, scrollbar) {
                         return Some(hit);
                     }
                 }
             }
         }
 
+        // Line boxes are clipped to the padding box on axes where overflow is not visible.
+        let clips_point = self.primary_styles().is_some_and(|style| {
+            let x = x - self.scroll_offset().x as f32;
+            let y = y - self.scroll_offset().y as f32;
+            (style.clone_overflow_x() != Overflow::Visible
+                && (x < layout.border.left || x > size.width - layout.border.right))
+                || (style.clone_overflow_y() != Overflow::Visible
+                    && (y < layout.border.top || y > size.height - layout.border.bottom))
+        });
+
         // Inline children
         if self.flags.is_inline_root() {
+            let x = x - content_box_offset.x;
+            let y = y - content_box_offset.y;
             let element_data = &self.element_data().unwrap();
             if let Some(ild) = element_data.inline_layout_data.as_ref() {
                 let layout = &ild.layout;
                 let scale = layout.scale();
-                let (x, y) = (content_x, content_y);
+                // Picacho patch: the line is found below the text's block
+                // offset, but the hit reports content-box coordinates, as
+                // `text_offset_at_point` takes them (it subtracts the
+                // offset itself): reporting the line's put selections a
+                // line above the pointer in vertically centered cells.
                 let line_y = y - ild.block_offset;
 
-                if let Some((cluster, _side)) =
-                    Cluster::from_point_exact(layout, x * scale, line_y * scale)
+                if !clips_point
+                    && let Some((cluster, _side)) =
+                        Cluster::from_point_exact(layout, x * scale, line_y * scale)
                 {
                     let node_id = cluster.style().brush.id;
-                    let text_pointer_events_none = self
-                        .with(node_id)
-                        .primary_styles()
-                        .is_some_and(|style| style.clone_pointer_events() == PointerEvents::None);
-                    if !text_pointer_events_none {
+                    if let Some(text_node) = self.tree().get(node_id)
+                        && !text_node.primary_styles().is_some_and(|style| {
+                            style.clone_pointer_events() == PointerEvents::None
+                        })
+                    {
                         return Some(HitResult {
                             node_id,
                             x,
@@ -1552,13 +1703,12 @@ impl Node {
             }
         }
 
-        // Self (this node). An inline root reports content-box coordinates,
-        // as its text is laid out (see `text_offset_at_point`).
+        // Self (this node)
         if matches_self && !pointer_events_none {
             return Some(HitResult {
                 node_id: self.id,
-                x: content_x,
-                y: content_y,
+                x: x - content_box_offset.x,
+                y: y - content_box_offset.y,
                 is_text: false,
             });
         }
@@ -1681,8 +1831,8 @@ impl Node {
                 .is_some_and(|styles| styles.get_box().position == Position::Static)
     }
 
-    /// The nearest layout ancestor that [is an offset parent](Self::is_offset_parent), as in
-    /// CSSOM View's `offsetParent`.
+    /// The nearest layout ancestor that is an offset parent, as in CSSOM View's
+    /// `offsetParent`.
     pub fn offset_parent(&self) -> Option<&Node> {
         let mut node = self;
         loop {
@@ -1862,15 +2012,122 @@ impl Node {
     /// CSSOM View's `scrollWidth`: the width of the node's content, including
     /// content not visible due to overflow
     pub fn scroll_width(&self) -> f32 {
-        self.client_width()
-            .max(self.final_layout().scrollable_overflow_rect.right)
+        self.cssom_scroll_size().width
     }
 
     /// CSSOM View's `scrollHeight`: the height of the node's content, including
     /// content not visible due to overflow
     pub fn scroll_height(&self) -> f32 {
-        self.client_height()
-            .max(self.final_layout().scrollable_overflow_rect.bottom)
+        self.cssom_scroll_size().height
+    }
+
+    fn cssom_scroll_size(&self) -> taffy::Size<f32> {
+        let layout = self.final_layout();
+        if self.primary_styles().is_none() {
+            return taffy::Size {
+                width: self.client_width() + layout.scroll_width(),
+                height: self.client_height() + layout.scroll_height(),
+            };
+        }
+        let overflow = taffy::CoreStyle::overflow(&self.layout_style());
+        if overflow.x.is_scroll_container() || overflow.y.is_scroll_container() {
+            return taffy::Size {
+                width: self.client_width() + layout.scroll_width(),
+                height: self.client_height() + layout.scroll_height(),
+            };
+        }
+
+        // Non-scroll containers retain both sides for propagation and hit testing, but do not
+        // carry scroll-origin flags. CSSOM still measures their scrolling area from its origin.
+        let mut inline = false;
+        let mut block = false;
+        let mut vertical = false;
+        if let Some(style) = self.primary_styles() {
+            let wm = style.writing_mode;
+            inline = wm.direction().is_rtl();
+            block = wm.block_left_is_end();
+            vertical = wm.swaps_axes();
+            if self.taffy_display() == taffy::Display::Flex {
+                let position = style.get_position();
+                let row = matches!(
+                    position.flex_direction,
+                    FlexDirection::Row | FlexDirection::RowReverse
+                );
+                let reverse = matches!(
+                    position.flex_direction,
+                    FlexDirection::RowReverse | FlexDirection::ColumnReverse
+                );
+                let wrap_reverse = position
+                    .flex_wrap
+                    .contains(style::values::computed::FlexWrap::WRAP_REVERSE);
+                inline ^= if row { reverse } else { wrap_reverse };
+                block ^= if row { wrap_reverse } else { reverse };
+            }
+        }
+        let (reverse_x, reverse_y) = if vertical {
+            (block, inline)
+        } else {
+            (inline, block)
+        };
+        let overflow = layout.scrollable_overflow_rect;
+        taffy::Size {
+            width: if reverse_x {
+                self.client_width() - overflow.left()
+            } else {
+                self.client_width().max(overflow.right())
+            },
+            height: if reverse_y {
+                self.client_height() - overflow.top()
+            } else {
+                self.client_height().max(overflow.bottom())
+            },
+        }
+    }
+
+    /// Signed CSSOM scroll offsets, with zero at the initial scroll position.
+    pub(crate) fn scroll_range(&self) -> (crate::Point<f64>, crate::Point<f64>) {
+        let layout = self.final_layout();
+        let reversed = layout.scrollable_overflow_rect.is_reversed();
+        let width = layout.scroll_width() as f64;
+        let height = layout.scroll_height() as f64;
+        (
+            crate::Point {
+                x: if reversed.x { -width } else { 0.0 },
+                y: if reversed.y { -height } else { 0.0 },
+            },
+            crate::Point {
+                x: if reversed.x { 0.0 } else { width },
+                y: if reversed.y { 0.0 } else { height },
+            },
+        )
+    }
+
+    /// Whether the node is a scroll container: its `overflow` is not `visible` or `clip` on
+    /// at least one axis.
+    pub fn is_scroll_container(&self) -> bool {
+        self.primary_styles().is_some_and(|styles| {
+            let box_style = styles.get_box();
+            box_style.overflow_x.is_scrollable() || box_style.overflow_y.is_scrollable()
+        })
+    }
+
+    /// Whether the node's `overscroll-behavior` stops scroll chaining on each axis.
+    /// `contain` and `none` both do, as Blitz draws no overscroll effect.
+    pub(crate) fn contains_overscroll(&self) -> crate::Point<bool> {
+        use style::values::computed::OverscrollBehavior;
+        let contains = |behavior| {
+            matches!(
+                behavior,
+                OverscrollBehavior::Contain | OverscrollBehavior::None
+            )
+        };
+        match self.primary_styles() {
+            Some(styles) => crate::Point {
+                x: contains(styles.get_box().overscroll_behavior_x),
+                y: contains(styles.get_box().overscroll_behavior_y),
+            },
+            None => crate::Point { x: false, y: false },
+        }
     }
 
     /// Does the node generate any boxes? (e.g. `getClientRects()` returns an empty
@@ -1898,7 +2155,7 @@ impl Node {
         let y = absolute_position.y + (self.final_layout().size.height / 2.0);
 
         BlitzPointerEvent {
-            id: BlitzPointerId::Mouse,
+            id: BlitzPointerId::MOUSE,
             is_primary: true,
             coords: PointerCoords {
                 page_x: x,
@@ -1945,6 +2202,15 @@ impl std::fmt::Debug for Node {
             // .field("final_layout", &self.final_layout)
             .finish()
     }
+}
+
+/// Whether a box with `style` is out of flow: Taffy positions it from its containing
+/// block's hoisted child list rather than from its parent (`display: none` boxes generate
+/// no box and are never hoisted).
+pub(crate) fn style_is_out_of_flow(style: &ComputedValues) -> bool {
+    let box_style = style.get_box();
+    matches!(box_style.position, Position::Absolute | Position::Fixed)
+        && !box_style.display.is_none()
 }
 
 #[cfg(test)]

@@ -68,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "stylo_derive"
-version = "0.22.0"
+version = "0.24.0"
 dependencies = [
  "darling",
  "proc-macro2",

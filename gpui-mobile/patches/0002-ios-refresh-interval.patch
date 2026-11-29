@@ -1,0 +1,17 @@
+iOS displays report the screen's refresh interval
+
+diff --git a/src/ios/display.rs b/src/ios/display.rs
+index cce5b9e..1a6c252 100644
+--- a/src/ios/display.rs
++++ b/src/ios/display.rs
+@@ -67,7 +67,9 @@ impl IosDisplay {
+ 
+ impl PlatformDisplay for IosDisplay {
+     fn refresh_interval(&self) -> Option<Duration> {
+-        None
++        // ProMotion screens report 120; frames follow CADisplayLink either way.
++        let fps: isize = unsafe { msg_send![self.screen, maximumFramesPerSecond] };
++        (fps > 0).then(|| Duration::from_secs_f64(1.0 / fps as f64))
+     }
+ 
+     fn id(&self) -> DisplayId {

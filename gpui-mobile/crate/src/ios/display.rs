@@ -8,6 +8,7 @@ use gpui::{px, size, Bounds, DisplayId, Pixels, PlatformDisplay};
 use objc2::{class, msg_send};
 
 use super::cg_types::ObjcCGRect;
+use std::time::Duration;
 use uuid::Uuid;
 
 /// Represents an iOS display (UIScreen).
@@ -65,6 +66,12 @@ impl IosDisplay {
 }
 
 impl PlatformDisplay for IosDisplay {
+    fn refresh_interval(&self) -> Option<Duration> {
+        // ProMotion screens report 120; frames follow CADisplayLink either way.
+        let fps: isize = unsafe { msg_send![self.screen, maximumFramesPerSecond] };
+        (fps > 0).then(|| Duration::from_secs_f64(1.0 / fps as f64))
+    }
+
     fn id(&self) -> DisplayId {
         // iOS doesn't have display IDs like macOS, so we use the screen pointer as an ID
         DisplayId::new(self.screen as u64)
@@ -94,11 +101,5 @@ impl PlatformDisplay for IosDisplay {
             origin: Default::default(),
             size: size(px(bounds.width as f32), px(bounds.height as f32)),
         }
-    }
-
-    fn refresh_interval(&self) -> Option<std::time::Duration> {
-        // ProMotion screens report 120; frames follow CADisplayLink either way.
-        let fps: isize = unsafe { msg_send![self.screen, maximumFramesPerSecond] };
-        (fps > 0).then(|| std::time::Duration::from_secs_f64(1.0 / fps as f64))
     }
 }

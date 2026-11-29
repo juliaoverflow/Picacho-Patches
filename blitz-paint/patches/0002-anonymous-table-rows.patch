@@ -1,10 +1,10 @@
 An anonymous row (blitz-dom's 0005) paints no row background: its node is its one cell.
 
 diff --git a/src/render/background.rs b/src/render/background.rs
-index 65b72f6..943d2f5 100644
+index 5a11f06..1e9a5e3 100644
 --- a/src/render/background.rs
 +++ b/src/render/background.rs
-@@ -267,7 +267,11 @@ impl ElementCx<'_, '_> {
+@@ -313,7 +313,11 @@ impl ElementCx<'_, '_> {
              .map(|row| {
                  [
                      row.group.and_then(background_color),

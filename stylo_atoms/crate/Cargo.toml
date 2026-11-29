@@ -12,7 +12,7 @@
 [package]
 edition = "2018"
 name = "stylo_atoms"
-version = "0.22.0"
+version = "0.24.0"
 authors = ["The Servo Project Developers"]
 build = "build.rs"
 autolib = false

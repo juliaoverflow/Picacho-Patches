@@ -1,7 +1,7 @@
 # gpui-mobile
 
 Upstream: [itsbalamurali/gpui-mobile](https://github.com/itsbalamurali/gpui-mobile)
-at commit `5fd54f4` (see `UPSTREAM`); its crates.io release only reserves
+at commit `5f6afdb` (see `UPSTREAM`); its crates.io release only reserves
 the name. GPUI's platform for Android (wgpu over Vulkan, or GL ES) and iOS.
 License: Apache-2.0 (`LICENSE-APACHE`; upstream also offers GPL-3.0 and
 AGPL-3.0, in `crate/`). Copyright belongs to Balamurali Pandranki and the
@@ -12,33 +12,22 @@ gpui-mobile authors.
 
 ## Patches
 
-### 0001 gpui-pre 0.3.12
+### 0001 gpui-pre 0.3.14
 
-`Cargo.toml`, `src/android/display.rs`, `src/android/platform.rs` and
-`src/android/window.rs`. Upstream builds against gpui-pre 0.3.6; Picacho
-uses 0.3.12, the release gpui-component 0.9.1 pins. The platform now
-reports itself (`platform_info`: Android, native), displays report no
-refresh interval (frames follow Choreographer), display-change callbacks
-are accepted and never called (an activity keeps its display), frame
-requests fill the new timing fields with their defaults, and the
-renderer's GPU specs are optional.
+`Cargo.toml`. Upstream builds against gpui-pre 0.3.12 and wgpu 29; Picacho
+uses 0.3.14, the release gpui-component 0.11.0 pins, which builds without
+other changes. iOS takes wgpu 30, the version gpui-pre-wgpu builds its
+context from (its instance and surface are this crate's).
 
 Remove when upstream builds against the gpui-pre release Picacho uses.
 
-### 0002 iOS on gpui-pre 0.3.12
+### 0002 iOS refresh interval
 
-`Cargo.toml`, `src/ios/display.rs`, `src/ios/platform.rs`,
-`src/ios/platform_view.rs` and `src/ios/window.rs`. 0001's changes for
-iOS: the platform reports itself (`platform_info`: iOS, native), displays
-report the screen's refresh interval (`maximumFramesPerSecond`),
-display-change callbacks are accepted and never called, and the renderer's
-GPU specs are optional. iOS now uses wgpu 30, the version gpui-pre-wgpu
-0.3.12 builds its context from, and passes the surface configuration
-`WgpuContext::new` now takes. The camera preview and video player views
-reach their packages only with the `camera` and `video_player` features,
-so the crate builds for iOS with default features off.
+`src/ios/display.rs`. Displays report the screen's refresh interval
+(`maximumFramesPerSecond`, 120 on ProMotion screens) rather than none;
+frames follow CADisplayLink either way.
 
-Remove when upstream builds against the gpui-pre release Picacho uses.
+Remove when upstream reports the refresh interval.
 
 ### 0003 Password keyboard
 

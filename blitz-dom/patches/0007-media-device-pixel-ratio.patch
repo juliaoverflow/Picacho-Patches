@@ -1,35 +1,26 @@
 diff --git a/src/document.rs b/src/document.rs
-index b8fd12c..3adf016 100644
+index c8dcc54..fb3135f 100644
 --- a/src/document.rs
 +++ b/src/document.rs
-@@ -242,6 +242,9 @@ pub struct BaseDocument {
-     /// last [`resolve`](Self::resolve), to be applied (coalesced into a single
-     /// device rebuild) at the start of the next resolve.
+@@ -267,6 +267,9 @@ pub struct BaseDocument {
      pub(crate) pending_device_changes: DeviceChanges,
+     /// Document-wide work for the next [`resolve`](Self::resolve).
+     pub(crate) flags: DocumentFlags,
 +    /// The device pixel ratio `@media` rules see, when it isn't the
 +    /// viewport's scale (see [`Self::set_media_device_pixel_ratio`]).
 +    pub(crate) media_device_pixel_ratio: Option<f32>,
      /// Strategy for Stylo's style traversal during `resolve`.
      pub(crate) style_threading: StyleThreading,
      /// Whether incremental layout is enabled for this document. When disabled,
-@@ -440,7 +443,7 @@ impl BaseDocument {
- 
-         let viewport = config.viewport.unwrap_or_default();
-         let media_type = config.media_type.unwrap_or_else(MediaType::screen);
--        let device = make_device(&viewport, media_type.clone(), font_ctx.clone());
-+        let device = make_device(&viewport, media_type.clone(), font_ctx.clone(), None);
-         let stylist = Stylist::new(device, QuirksMode::NoQuirks);
-         let snapshots = SnapshotMap::new();
-         let nodes = Box::new(NodeTree::new());
-@@ -482,6 +485,7 @@ impl BaseDocument {
-             viewport,
+@@ -540,6 +543,7 @@ impl BaseDocument {
              media_type,
              pending_device_changes: DeviceChanges::empty(),
+             flags: DocumentFlags::empty(),
 +            media_device_pixel_ratio: None,
              style_threading: config.style_threading,
              incremental_layout: config.incremental.unwrap_or(true),
              subdocument_depth: config.subdocument_depth,
-@@ -2002,6 +2006,19 @@ impl BaseDocument {
+@@ -2431,6 +2435,19 @@ impl BaseDocument {
          self.queue_device_changes(DeviceChanges::MEDIA_TYPE);
      }
  
@@ -49,31 +40,47 @@ index b8fd12c..3adf016 100644
      pub fn viewport(&self) -> &Viewport {
          &self.viewport
      }
-@@ -2102,6 +2119,7 @@ impl BaseDocument {
-             &self.viewport,
-             self.media_type.clone(),
-             self.font_ctx.clone(),
-+            self.media_device_pixel_ratio,
-         ));
-         self.scroll_viewport_by(0.0, 0.0); // Clamp scroll offset
+@@ -2527,7 +2544,11 @@ impl BaseDocument {
+             return;
+         }
  
-diff --git a/src/stylo_device.rs b/src/stylo_device.rs
-index ab3ebe1..6f95d84 100644
---- a/src/stylo_device.rs
-+++ b/src/stylo_device.rs
-@@ -63,11 +63,13 @@ pub(crate) fn make_device(
-     viewport: &Viewport,
-     media_type: MediaType,
-     font_ctx: Arc<Mutex<FontContext>>,
+-        let media_data = make_media_data(&self.viewport, self.media_type.clone());
++        let media_data = make_media_data(
++            &self.viewport,
++            self.media_type.clone(),
++            self.media_device_pixel_ratio,
++        );
+         let device = self.stylist.device_mut();
+         let old_viewport_size = device.au_viewport_size();
+         device.set_media_data(media_data);
+diff --git a/src/stylo/device.rs b/src/stylo/device.rs
+index 841a6c4..fdfcd13 100644
+--- a/src/stylo/device.rs
++++ b/src/stylo/device.rs
+@@ -70,16 +70,22 @@ pub(crate) fn make_device(
+         ComputedValues::initial_values_with_font_override(Font::initial_values()),
+         Box::new(BlitzFontMetricsProvider { font_ctx }),
+         "Submit Query".into(),
+-        make_media_data(viewport, media_type),
++        make_media_data(viewport, media_type, None),
+     )
+ }
+ 
+ /// The [`MediaData`] (the media-query-visible state of the [`Device`]) for the given viewport
+-/// and media type.
+-pub(crate) fn make_media_data(viewport: &Viewport, media_type: MediaType) -> MediaData {
++/// and media type. Picacho patch: `media_device_pixel_ratio` is the ratio `@media` rules
++/// see when it isn't the viewport's scale.
++pub(crate) fn make_media_data(
++    viewport: &Viewport,
++    media_type: MediaType,
 +    media_device_pixel_ratio: Option<f32>,
- ) -> Device {
++) -> MediaData {
      let (width, height) = viewport.logical_size();
      let viewport_size = euclid::Size2D::new(width, height);
--    let device_size = euclid::Size2D::new(width, height) * viewport.scale();
 -    let device_pixel_ratio = euclid::Scale::new(viewport.scale());
-+    let scale = media_device_pixel_ratio.unwrap_or(viewport.scale());
-+    let device_size = euclid::Size2D::new(width, height) * scale;
-+    let device_pixel_ratio = euclid::Scale::new(scale);
- 
-     Device::new(
++    let device_pixel_ratio =
++        euclid::Scale::new(media_device_pixel_ratio.unwrap_or(viewport.scale()));
+     MediaData {
          media_type,
+         viewport_size,

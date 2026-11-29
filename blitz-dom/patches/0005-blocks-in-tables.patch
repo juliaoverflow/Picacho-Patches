@@ -1,10 +1,10 @@
 Blocks directly in a table or row group are laid out in an anonymous row and cell of their own, rather than dropped.
 
 diff --git a/src/layout/table.rs b/src/layout/table.rs
-index 293ca58..d151ccb 100644
+index b4b2cf0..ac69e3a 100644
 --- a/src/layout/table.rs
 +++ b/src/layout/table.rs
-@@ -132,6 +132,10 @@ pub struct TableRow {
+@@ -134,6 +134,10 @@ pub struct TableRow {
      /// specified length `height`. Such rows do not receive excess table height when there
      /// are unconstrained rows to receive it instead.
      pub is_constrained: bool,
@@ -15,7 +15,7 @@ index 293ca58..d151ccb 100644
  }
  
  /// The used width of one border side: border widths are not adjusted for
-@@ -579,8 +583,9 @@ fn collect_table_cells(
+@@ -583,8 +587,9 @@ fn collect_table_cells(
              // `display: contents` is transparent: its children are where it is.
              let children_in_row = in_row && display.inside() == DisplayInside::Contents;
              for child_id in children.iter().copied() {
@@ -27,7 +27,7 @@ index 293ca58..d151ccb 100644
                      doc.nodes[child_id]
                          .remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                  }
-@@ -622,6 +627,7 @@ fn collect_table_cells(
+@@ -626,6 +631,7 @@ fn collect_table_cells(
                  group: None,
                  height,
                  is_constrained: height.is_some(),
@@ -35,7 +35,7 @@ index 293ca58..d151ccb 100644
              });
  
              let children = std::mem::take(&mut doc.nodes[node_id].children);
-@@ -647,10 +653,23 @@ fn collect_table_cells(
+@@ -651,10 +657,23 @@ fn collect_table_cells(
          }
          // A block or inline box directly in a row is wrapped in an anonymous
          // cell in CSS (emails restack rows by making cells `display: block`);

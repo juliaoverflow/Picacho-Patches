@@ -1,6 +1,6 @@
 # stylo
 
-Upstream: [`stylo`](https://crates.io/crates/stylo) 0.22.0, from
+Upstream: [`stylo`](https://crates.io/crates/stylo) 0.24.0, from
 [servo/stylo](https://github.com/servo/stylo).
 License: MPL-2.0 (`LICENSE`; the source files carry their original headers).
 Copyright belongs to The Servo Project Developers.
@@ -20,7 +20,9 @@ until set), and the two features evaluate them, keyword and boolean forms
 alike. Their values are new in `queries/values.rs`, after Gecko's. The atoms
 come from `stylo_atoms` 0001.
 
-`Device::new` is unchanged, so existing embedders need no change. blitz-dom's
+They are kept beside the device's `MediaData`, not in it, so `Device::new`,
+`MediaData` and `set_media_data` are unchanged and existing embedders need no
+change; replacing the media data keeps them. blitz-dom's
 0008 sets both from the embedder.
 
 Remove when upstream's Servo device supports these features.

@@ -30,41 +30,39 @@ index 3b65ac5..5dda527 100644
          let text = std::str::from_utf8(data).map_err(|_| usvg::Error::NotAnUtf8Str)?;
          let xml_options = roxmltree::ParsingOptions {
 diff --git a/src/util.rs b/src/util.rs
-index 18cb627..07bde66 100644
+index 47d81f9..247e5ca 100644
 --- a/src/util.rs
 +++ b/src/util.rs
-@@ -154,10 +154,28 @@ pub fn walk_tree(indent: usize, node: &Node) {
- }
- 
- /// Parse an SVG image.
+@@ -165,6 +165,9 @@ pub fn walk_tree(indent: usize, node: &Node) {
+ /// load external resources, as browsers render them in "secure animated mode".
+ ///
+ /// Either way usvg never reads a local file.
 +///
-+/// Documents' SVG comes from anyone: an `<image>` loads nothing it names
-+/// but a picture inside the SVG (a `data:` URL). usvg's default string
-+/// resolver reads any path named from disk (`std::fs::read`), whatever
-+/// `resources_dir`, past the document's net provider: local files shown,
-+/// device files (`/dev/zero`) read without end, and on Windows a UNC path
-+/// (`\\host\share\x.png`) opened over SMB, handing that host the user's
-+/// NTLM hash. Nor does an SVG inside inflate gzip, which usvg does to its end.
++/// Picacho patch: nor does an SVG inside (a `data:` URL) inflate gzip, which
++/// usvg does to its end.
  #[cfg(feature = "svg")]
- pub(crate) fn parse_svg_image(source: &[u8]) -> Result<crate::node::SvgImageData, usvg::Error> {
+ pub(crate) fn parse_svg(
+     source: &[u8],
+@@ -174,9 +177,15 @@ pub(crate) fn parse_svg(
+     )>,
+ ) -> Result<crate::node::SvgImageData, usvg::Error> {
      let options = usvg::Options {
 +        resources_dir: None,
          fontdb: Arc::clone(&*FONT_DB),
-+        image_href_resolver: usvg::ImageHrefResolver {
+         image_href_resolver: usvg::ImageHrefResolver {
+-            resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
 +            resolve_data: Box::new(|mime, data, options| {
 +                if data.starts_with(&[0x1f, 0x8b]) {
 +                    return None;
 +                }
 +                (usvg::ImageHrefResolver::default_data_resolver())(mime, data, options)
 +            }),
-+            resolve_string: Box::new(|_, _| None),
-+        },
-         ..Default::default()
-     };
-     crate::node::SvgImageData::from_data(source, &options)
-@@ -181,6 +199,28 @@ impl ToColorColor for AbsoluteColor {
+             resolve_string: Box::new(move |href, _| {
+                 let (base_url, image_cache) = images?;
+                 svg_image_kind(image_cache.get(base_url.resolve_relative(href)?.as_str())?)
+@@ -233,6 +242,28 @@ impl ToColorColor for AbsoluteColor {
  mod svg_tests {
-     use super::parse_svg_image;
+     use super::parse_svg;
  
 +    /// An `<image>` naming a file loads nothing: usvg's default would read it.
 +    #[test]
@@ -83,7 +81,7 @@ index 18cb627..07bde66 100644
 +            r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><image href="{}" width="2" height="2"/></svg>"#,
 +            path.display()
 +        );
-+        let svg = parse_svg_image(src.as_bytes()).unwrap();
++        let svg = parse_svg(src.as_bytes(), None).unwrap();
 +        let _ = std::fs::remove_file(&path);
 +        assert!(!svg.tree.root().has_children(), "the file was read");
 +    }

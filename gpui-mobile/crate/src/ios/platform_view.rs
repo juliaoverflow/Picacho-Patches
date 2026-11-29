@@ -130,7 +130,6 @@ impl IosPlatformView {
 
     /// Create a UIView with an AVPlayerLayer for video playback.
     #[cfg(target_os = "ios")]
-    #[cfg_attr(not(feature = "video_player"), allow(unused_variables))]
     unsafe fn create_video_player_view(
         frame: ObjcCGRect,
         params: &PlatformViewParams,
@@ -147,6 +146,8 @@ impl IosPlatformView {
         let _: () = msg_send![view, setBackgroundColor: black_color];
 
         // If a player_id is provided, try to get the AVPlayer and create AVPlayerLayer
+        #[cfg(not(feature = "video_player"))]
+        let _ = params;
         #[cfg(feature = "video_player")]
         if let Some(player_id_str) = params.creation_params.get("player_id") {
             if let Ok(player_id) = player_id_str.parse::<u32>() {
@@ -227,7 +228,6 @@ impl IosPlatformView {
 
     /// Create a UIView with AVCaptureVideoPreviewLayer for camera preview.
     #[cfg(target_os = "ios")]
-    #[cfg_attr(not(feature = "camera"), allow(unused_variables))]
     unsafe fn create_camera_preview_view(
         frame: ObjcCGRect,
         params: &PlatformViewParams,
@@ -243,6 +243,8 @@ impl IosPlatformView {
         let _: () = msg_send![view, setBackgroundColor: black_color];
 
         // If a session_id is provided, try to get the AVCaptureSession and create preview layer
+        #[cfg(not(feature = "camera"))]
+        let _ = params;
         #[cfg(feature = "camera")]
         if let Some(session_id_str) = params.creation_params.get("session_id") {
             if let Ok(session_id) = session_id_str.parse::<usize>() {

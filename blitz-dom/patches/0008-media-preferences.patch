@@ -1,44 +1,44 @@
 BaseDocument::set_media_preferences: what prefers-reduced-motion and prefers-contrast see.
 
 diff --git a/src/document.rs b/src/document.rs
-index 3adf016..77d9df1 100644
+index fb3135f..269beca 100644
 --- a/src/document.rs
 +++ b/src/document.rs
-@@ -245,6 +245,9 @@ pub struct BaseDocument {
+@@ -11,7 +11,7 @@ use crate::node::{ImageData, NodeFlags, RasterImageData, SpecialElementData, Sta
+ use crate::scrolling::ScrollAnimationState;
+ use crate::selection::TextSelection;
+ use crate::stylo::{BlitzNode, UserAgentStylesheet, init_stylo_prefs};
+-use crate::stylo::{DeviceChanges, make_device, make_media_data};
++use crate::stylo::{DeviceChanges, apply_media_preferences, make_device, make_media_data};
+ use crate::stylo_to_cursor_icon::stylo_to_cursor_icon;
+ use crate::traversal::TreeTraverser;
+ use crate::url::DocumentUrl;
+@@ -270,6 +270,9 @@ pub struct BaseDocument {
      /// The device pixel ratio `@media` rules see, when it isn't the
      /// viewport's scale (see [`Self::set_media_device_pixel_ratio`]).
      pub(crate) media_device_pixel_ratio: Option<f32>,
 +    /// What `prefers-reduced-motion` and `prefers-contrast` see (see
 +    /// [`Self::set_media_preferences`]).
-+    pub(crate) media_preferences: crate::stylo_device::MediaPreferences,
++    pub(crate) media_preferences: crate::stylo::MediaPreferences,
      /// Strategy for Stylo's style traversal during `resolve`.
      pub(crate) style_threading: StyleThreading,
      /// Whether incremental layout is enabled for this document. When disabled,
-@@ -443,7 +446,7 @@ impl BaseDocument {
- 
-         let viewport = config.viewport.unwrap_or_default();
-         let media_type = config.media_type.unwrap_or_else(MediaType::screen);
--        let device = make_device(&viewport, media_type.clone(), font_ctx.clone(), None);
-+        let device = make_device(&viewport, media_type.clone(), font_ctx.clone(), None, Default::default());
-         let stylist = Stylist::new(device, QuirksMode::NoQuirks);
-         let snapshots = SnapshotMap::new();
-         let nodes = Box::new(NodeTree::new());
-@@ -486,6 +489,7 @@ impl BaseDocument {
-             media_type,
+@@ -544,6 +547,7 @@ impl BaseDocument {
              pending_device_changes: DeviceChanges::empty(),
+             flags: DocumentFlags::empty(),
              media_device_pixel_ratio: None,
 +            media_preferences: Default::default(),
              style_threading: config.style_threading,
              incremental_layout: config.incremental.unwrap_or(true),
              subdocument_depth: config.subdocument_depth,
-@@ -2019,6 +2023,17 @@ impl BaseDocument {
+@@ -2448,6 +2452,17 @@ impl BaseDocument {
          self.queue_device_changes(DeviceChanges::MEDIA_TYPE);
      }
  
 +    /// Sets what `prefers-reduced-motion` and `prefers-contrast` media
 +    /// queries see (Media Queries 5 §11.3, §11.4), from the embedder's
 +    /// or the system's settings. The default is no preference for either.
-+    pub fn set_media_preferences(&mut self, preferences: crate::stylo_device::MediaPreferences) {
++    pub fn set_media_preferences(&mut self, preferences: crate::stylo::MediaPreferences) {
 +        if self.media_preferences == preferences {
 +            return;
 +        }
@@ -49,31 +49,31 @@ index 3adf016..77d9df1 100644
      pub fn viewport(&self) -> &Viewport {
          &self.viewport
      }
-@@ -2120,6 +2135,7 @@ impl BaseDocument {
-             self.media_type.clone(),
-             self.font_ctx.clone(),
-             self.media_device_pixel_ratio,
-+            self.media_preferences,
-         ));
-         self.scroll_viewport_by(0.0, 0.0); // Clamp scroll offset
- 
+@@ -2552,6 +2567,7 @@ impl BaseDocument {
+         let device = self.stylist.device_mut();
+         let old_viewport_size = device.au_viewport_size();
+         device.set_media_data(media_data);
++        apply_media_preferences(device, self.media_preferences);
+         let viewport_units_changed =
+             old_viewport_size != device.au_viewport_size() && device.used_viewport_size();
+         self.restyle_for_device_change(viewport_units_changed);
 diff --git a/src/lib.rs b/src/lib.rs
-index fcf5489..fb40511 100644
+index 0bfd103..72fdd38 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -76,6 +76,7 @@ pub use resolved_style::{
-     css_property_is_supported, parse_transform_matrix, resolved_style_property_names,
  };
+ pub use stylo_taffy::CopyStyleGetters;
  pub use stylo_to_kurbo::resolve_2d_transform;
-+pub use stylo_device::{Contrast, MediaPreferences};
++pub use stylo::{Contrast, MediaPreferences};
  
  pub mod net;
  pub mod util;
-diff --git a/src/stylo_device.rs b/src/stylo_device.rs
-index 6f95d84..7cc15a0 100644
---- a/src/stylo_device.rs
-+++ b/src/stylo_device.rs
-@@ -14,7 +14,7 @@ use style::device::Device;
+diff --git a/src/stylo/device.rs b/src/stylo/device.rs
+index fdfcd13..e647881 100644
+--- a/src/stylo/device.rs
++++ b/src/stylo/device.rs
+@@ -15,7 +15,7 @@ use style::device::servo::MediaData;
  use style::media_queries::MediaType;
  use style::properties::ComputedValues;
  use style::properties::style_structs::Font;
@@ -82,11 +82,11 @@ index 6f95d84..7cc15a0 100644
  use style::servo::media_features::PointerCapabilities;
  
  use crate::font_metrics::BlitzFontMetricsProvider;
-@@ -59,11 +59,32 @@ impl DeviceChanges {
+@@ -61,6 +61,41 @@ impl DeviceChanges {
      }
  }
  
-+/// What the user prefers, as `prefers-reduced-motion` and
++/// Picacho patch: what the user prefers, as `prefers-reduced-motion` and
 +/// `prefers-contrast` media queries see it (Media Queries 5 §11.3, §11.4).
 +/// The embedder knows these from its own settings or the system; the
 +/// default is "no preference" for both.
@@ -106,30 +106,8 @@ index 6f95d84..7cc15a0 100644
 +    Custom,
 +}
 +
- pub(crate) fn make_device(
-     viewport: &Viewport,
-     media_type: MediaType,
-     font_ctx: Arc<Mutex<FontContext>>,
-     media_device_pixel_ratio: Option<f32>,
-+    preferences: MediaPreferences,
- ) -> Device {
-     let (width, height) = viewport.logical_size();
-     let viewport_size = euclid::Size2D::new(width, height);
-@@ -71,7 +92,7 @@ pub(crate) fn make_device(
-     let device_size = euclid::Size2D::new(width, height) * scale;
-     let device_pixel_ratio = euclid::Scale::new(scale);
- 
--    Device::new(
-+    let mut device = Device::new(
-         media_type,
-         QuirksMode::NoQuirks,
-         viewport_size,
-@@ -85,5 +106,17 @@ pub(crate) fn make_device(
-         },
-         PointerCapabilities::default(),
-         PointerCapabilities::default(),
--    )
-+    );
++/// Gives the device's media queries `preferences`.
++pub(crate) fn apply_media_preferences(device: &mut Device, preferences: MediaPreferences) {
 +    device.set_prefers_reduced_motion(if preferences.reduced_motion {
 +        PrefersReducedMotion::Reduce
 +    } else {
@@ -141,5 +119,22 @@ index 6f95d84..7cc15a0 100644
 +        Contrast::Less => PrefersContrast::Less,
 +        Contrast::Custom => PrefersContrast::Custom,
 +    });
-+    device
- }
++}
++
+ pub(crate) fn make_device(
+     viewport: &Viewport,
+     media_type: MediaType,
+diff --git a/src/stylo/mod.rs b/src/stylo/mod.rs
+index 2736354..7d938e4 100644
+--- a/src/stylo/mod.rs
++++ b/src/stylo/mod.rs
+@@ -10,7 +10,8 @@ mod svg_attrs;
+ mod traversal;
+ mod user_agent;
+ 
+-pub(crate) use device::{DeviceChanges, make_device, make_media_data};
++pub(crate) use device::{DeviceChanges, apply_media_preferences, make_device, make_media_data};
++pub use device::{Contrast, MediaPreferences};
+ pub(crate) use dom::BlitzNode;
+ pub(crate) use prefs::init_stylo_prefs;
+ pub(crate) use presentational_hints::PresentationalHints;

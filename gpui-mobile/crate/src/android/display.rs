@@ -20,7 +20,7 @@ use super::{Bounds, DevicePixels, Pixels, Point, Size};
 use anyhow::Result;
 use gpui::{self, DisplayId, PlatformDisplay};
 use ndk::native_window::NativeWindow;
-use std::fmt;
+use std::{fmt, time::Duration};
 
 use ndk::asset::AssetManager;
 use ndk::configuration::Configuration;
@@ -247,9 +247,7 @@ impl PlatformDisplay for AndroidDisplay {
         }
     }
 
-    fn refresh_interval(&self) -> Option<std::time::Duration> {
-        // The NDK configuration doesn't carry the refresh rate; frames are
-        // paced by Choreographer callbacks instead.
+    fn refresh_interval(&self) -> Option<Duration> {
         None
     }
 }

@@ -1,7 +1,7 @@
 Measure window resize edges against the drawn surface (viewport size), not the window's restore bounds.
 
 diff --git a/src/window_border.rs b/src/window_border.rs
-index b423cc4..3849308 100644
+index ec060fe..d055469 100644
 --- a/src/window_border.rs
 +++ b/src/window_border.rs
 @@ -196,7 +196,10 @@ impl RenderOnce for WindowBorder {

@@ -1,7 +1,7 @@
 # gpui-pre-wgpu
 
-Upstream: [`gpui-pre-wgpu`](https://crates.io/crates/gpui-pre-wgpu) 0.3.12, a
-snapshot of Zed's `gpui_wgpu` crate (zed@d2a4fb6) from
+Upstream: [`gpui-pre-wgpu`](https://crates.io/crates/gpui-pre-wgpu) 0.3.14, a
+snapshot of Zed's `gpui_wgpu` crate (zed@f126950) from
 [zed-industries/zed](https://github.com/zed-industries/zed).
 License: Apache-2.0 (`LICENSE-APACHE`). Copyright belongs to Zed Industries
 and the gpui authors.
@@ -19,6 +19,13 @@ by a power of two that keeps the Gaussian within a few dozen taps, blurred
 horizontally then vertically, and drawn back scaled up, clipped to its
 rounded rectangle; the main pass then resumes over it. Pipelines and
 textures are made when a frame first has a blur.
+
+Since 0.3.14 the renderer draws every opaque rectangle first, front to back
+with depths, and the rest of the frame tested against them. A rectangle
+painted over a blur would then be in the frame before the blur and blurred
+with it, so the opaque pass draws only the rectangles before the first blur,
+and at each blur the resumed pass clears the depths and draws those up to
+the next.
 
 The window surface is configured with `COPY_SRC` where it supports it
 (`surface_configuration`); without it, blurs are left out. `render_frame`

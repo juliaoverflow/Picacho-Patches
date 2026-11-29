@@ -1,6 +1,6 @@
 # stylo_derive
 
-Upstream: [`stylo_derive`](https://crates.io/crates/stylo_derive) 0.22.0, from
+Upstream: [`stylo_derive`](https://crates.io/crates/stylo_derive) 0.24.0, from
 [servo/stylo](https://github.com/servo/stylo).
 License: MPL-2.0 (`LICENSE`; the source files carry their original headers).
 Copyright belongs to The Servo Project Developers.

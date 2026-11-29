@@ -1,10 +1,10 @@
 Lay out row groups and rows outside a table as a table of their own, and boxes directly in a row as an anonymous cell, as emails restacked for narrow screens need.
 
 diff --git a/src/layout/construct.rs b/src/layout/construct.rs
-index a1b07ff..8bedef0 100644
+index e29794a..2e09682 100644
 --- a/src/layout/construct.rs
 +++ b/src/layout/construct.rs
-@@ -565,7 +565,17 @@ fn collect_layout_children_with_wrap(
+@@ -567,7 +567,17 @@ fn collect_layout_children_with_wrap(
              sort_layout_children_by_order(&doc.nodes, &mut out.children);
          }
  
@@ -23,7 +23,7 @@ index a1b07ff..8bedef0 100644
              let (table_context, tlayout_children) = build_table_context(doc, container_node_id);
              #[allow(clippy::arc_with_non_send_sync)]
              let data = SpecialElementData::TableRoot(Arc::new(table_context));
-@@ -651,6 +661,31 @@ fn collect_layout_children_with_wrap(
+@@ -666,6 +676,31 @@ fn collect_layout_children_with_wrap(
      }
  }
  
@@ -56,10 +56,10 @@ index a1b07ff..8bedef0 100644
  /// (only string content items are currently supported; other item types
  /// are skipped).
 diff --git a/src/layout/table.rs b/src/layout/table.rs
-index 30b96f0..293ca58 100644
+index 8f99427..b4b2cf0 100644
 --- a/src/layout/table.rs
 +++ b/src/layout/table.rs
-@@ -211,8 +211,22 @@ pub(crate) fn build_table_context(
+@@ -215,8 +215,22 @@ pub(crate) fn build_table_context(
  
      let wm = table_wm(doc, table_root_node_id);
      let root_node = &mut doc.nodes[table_root_node_id];
@@ -83,7 +83,7 @@ index 30b96f0..293ca58 100644
  
      let Some(stylo_styles) = root_node.primary_styles() else {
          panic!("Ignoring table because it has no styles");
-@@ -242,7 +256,7 @@ pub(crate) fn build_table_context(
+@@ -246,7 +260,7 @@ pub(crate) fn build_table_context(
  
      let mut columns: Vec<TableColumn> = Vec::new();
      let mut column_sizes: Vec<taffy::TrackSizingFunction> = Vec::new();
@@ -92,7 +92,7 @@ index 30b96f0..293ca58 100644
          collect_columns(doc, child_id, wm, &mut columns, &mut column_sizes);
      }
      // Percentage column widths only take effect in the fixed table layout algorithm
-@@ -269,13 +283,14 @@ pub(crate) fn build_table_context(
+@@ -273,13 +287,14 @@ pub(crate) fn build_table_context(
          }
      };
      for order in 0..3 {
@@ -108,7 +108,7 @@ index 30b96f0..293ca58 100644
                  wm,
                  is_fixed,
                  border_collapse,
-@@ -415,8 +430,9 @@ pub(crate) fn build_table_context(
+@@ -419,8 +434,9 @@ pub(crate) fn build_table_context(
          .map(|cell| cell.node_id)
          .chain(oof_children.iter().map(|(node_id, _)| *node_id))
          .collect();
@@ -120,7 +120,7 @@ index 30b96f0..293ca58 100644
  
      (
          TableContext {
-@@ -514,6 +530,8 @@ fn collect_columns(
+@@ -518,6 +534,8 @@ fn collect_columns(
  fn collect_table_cells(
      doc: &mut BaseDocument,
      node_id: NodeId,
@@ -129,7 +129,7 @@ index 30b96f0..293ca58 100644
      wm: WritingMode,
      is_fixed: bool,
      border_collapse: BorderCollapse,
-@@ -558,12 +576,18 @@ fn collect_table_cells(
+@@ -562,12 +580,18 @@ fn collect_table_cells(
          | DisplayInside::Contents => {
              let first_row = rows.len();
              let children = std::mem::take(&mut doc.nodes[node_id].children);
@@ -150,7 +150,7 @@ index 30b96f0..293ca58 100644
                      wm,
                      is_fixed,
                      border_collapse,
-@@ -605,6 +629,7 @@ fn collect_table_cells(
+@@ -609,6 +633,7 @@ fn collect_table_cells(
                  collect_table_cells(
                      doc,
                      child_id,
@@ -158,7 +158,7 @@ index 30b96f0..293ca58 100644
                      wm,
                      is_fixed,
                      border_collapse,
-@@ -620,7 +645,12 @@ fn collect_table_cells(
+@@ -624,7 +649,12 @@ fn collect_table_cells(
              }
              doc.nodes[node_id].children = children;
          }
@@ -172,7 +172,7 @@ index 30b96f0..293ca58 100644
              // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
              let stylo_style = &node.primary_styles().unwrap();
              let colspan: u16 = node
-@@ -750,13 +780,27 @@ fn collect_table_cells(
+@@ -755,13 +785,27 @@ fn collect_table_cells(
              node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
              //Ignore
          }

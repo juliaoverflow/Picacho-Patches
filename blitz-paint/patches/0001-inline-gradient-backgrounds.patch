@@ -1,10 +1,10 @@
 Paint an inline box's gradient background layers over its background color, and give a table row or row group a one-color gradient's color.
 
 diff --git a/src/render/background.rs b/src/render/background.rs
-index e5e048e..65b72f6 100644
+index 616a7cf..5a11f06 100644
 --- a/src/render/background.rs
 +++ b/src/render/background.rs
-@@ -236,6 +236,12 @@ impl ElementCx<'_, '_> {
+@@ -282,6 +282,12 @@ impl ElementCx<'_, '_> {
              let node = self.context.dom.get_node(node_id)?;
              let style = node.primary_styles()?;
              let current_color = style.clone_color();
@@ -17,7 +17,7 @@ index e5e048e..65b72f6 100644
              let color = style
                  .get_background()
                  .background_color
-@@ -966,3 +972,32 @@ fn extend(offset: f64, length: f64) -> f64 {
+@@ -1028,3 +1034,32 @@ fn extend(offset: f64, length: f64) -> f64 {
          -extend_length
      }
  }
@@ -51,18 +51,18 @@ index e5e048e..65b72f6 100644
 +    (first.components[3] >= 1.0 && colors.iter().all(|c| *c == first)).then_some(first)
 +}
 diff --git a/src/text.rs b/src/text.rs
-index 8887f03..cf9917c 100644
+index a3cd74a..9926011 100644
 --- a/src/text.rs
 +++ b/src/text.rs
-@@ -8,6 +8,7 @@ use style::properties::generated::longhands::text_decoration_style::computed_val
- use style::values::computed::{
-     Length, LengthPercentage, TextDecorationLength, TextDecorationLine, TextUnderlinePosition,
- };
+@@ -5,6 +5,7 @@ use kurbo::{Affine, Rect};
+ use parley::{Affinity, Cursor, GlyphRun, Layout, Line, PositionedLayoutItem, Selection};
+ use peniko::Fill;
+ use std::sync::Arc;
 +use style::values::generics::image::GenericImage;
- use style::values::generics::text::{GenericTextDecorationInset, GenericTextDecorationLength};
  
  use crate::color::{Color, ToColorColor as _};
-@@ -45,12 +46,24 @@ pub(crate) fn draw_inline_backgrounds<'a>(
+ use crate::text_decorations::{
+@@ -46,12 +47,25 @@ pub(crate) fn draw_inline_backgrounds<'a>(
              };
  
              let current_color = styles.clone_color();
@@ -74,9 +74,10 @@ index 8887f03..cf9917c 100644
                  .resolve_to_absolute(&current_color)
                  .as_srgb_color();
 -            if bg_color == Color::TRANSPARENT {
-+            // Gradients are painted too: emails' dark styles commonly set
-+            // `background: linear-gradient(c, c)`, which paints over a light
-+            // `background-color` a later rule gives the same element.
++            // Picacho patch: gradients are painted too. Emails' dark styles
++            // commonly set `background: linear-gradient(c, c)`, which paints
++            // over a light `background-color` a later rule gives the same
++            // element.
 +            let gradients: Vec<_> = background
 +                .background_image
 +                .0
@@ -90,11 +91,18 @@ index 8887f03..cf9917c 100644
                  continue;
              }
  
-@@ -62,7 +75,40 @@ pub(crate) fn draw_inline_backgrounds<'a>(
+@@ -63,14 +77,48 @@ pub(crate) fn draw_inline_backgrounds<'a>(
              let y1 = baseline + metrics.descent as f64;
              let rect = Rect::new(x, y0, x + w, y1);
  
--            scene.fill(Fill::NonZero, transform, bg_color, None, &rect);
+-            scene.fill(
+-                Fill::NonZero,
+-                transform,
+-                bg_color,
+-                None,
+-                &rect,
+-                AntiAliasing::Enabled,
+-            );
 +            // The first layer is on top, so paint from the last.
 +            let gradients: Vec<_> = gradients
 +                .into_iter()
@@ -118,7 +126,14 @@ index 8887f03..cf9917c 100644
 +                    .all(|stop| stop.color.to_alpha_color::<color::Srgb>().components[3] >= 1.0)
 +            });
 +            if bg_color != Color::TRANSPARENT && !covered {
-+                scene.fill(Fill::NonZero, transform, bg_color, None, &rect);
++                scene.fill(
++                    Fill::NonZero,
++                    transform,
++                    bg_color,
++                    None,
++                    &rect,
++                    AntiAliasing::Enabled,
++                );
 +            }
 +            for (gradient, gradient_transform) in &gradients {
 +                scene.fill(
@@ -127,6 +142,7 @@ index 8887f03..cf9917c 100644
 +                    anyrender::Paint::Gradient(gradient),
 +                    *gradient_transform,
 +                    &rect,
++                    AntiAliasing::Enabled,
 +                );
 +            }
          }

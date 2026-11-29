@@ -1,6 +1,6 @@
 # blitz-paint
 
-Upstream: [`blitz-paint`](https://crates.io/crates/blitz-paint) 0.3.0-beta.4,
+Upstream: [`blitz-paint`](https://crates.io/crates/blitz-paint) 0.3.0-beta.6,
 from [DioxusLabs/blitz](https://github.com/DioxusLabs/blitz).
 License: MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`). Copyright belongs
 to the Blitz authors.
@@ -36,8 +36,9 @@ Remove with blitz-dom's 0005.
 
 ### 0003 SVG image layers
 
-`render_svg_image` in `src/render.rs` (used for an `<img>`'s SVG and an SVG
-background layer) and `is_image_layer` in `src/lib.rs`. A raster image is
+`render_svg_image` in `src/render.rs` (drawn inside `draw_svg_image`'s
+isolated group, for an `<img>`'s SVG, an SVG background layer and an inline
+`<svg>`) and `is_image_layer` in `src/lib.rs`. A raster image is
 recorded as one image fill, but an SVG image as ordinary fills and strokes,
 which a consumer of the recorded scene couldn't tell from the document's
 own drawing. Picacho recolors the scene for dark reading and leaves images

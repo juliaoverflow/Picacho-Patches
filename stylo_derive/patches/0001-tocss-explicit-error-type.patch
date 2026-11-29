@@ -1,7 +1,7 @@
 Name std::fmt::Error in the Ok(()) expressions the ToCss derive generates, so they still infer when log's serde feature is enabled.
 
 diff --git a/to_css.rs b/to_css.rs
-index f42cfdf..ae677c8 100644
+index d565ec1..14804d0 100644
 --- a/to_css.rs
 +++ b/to_css.rs
 @@ -57,7 +57,7 @@ fn derive_bitflags(input: &syn::DeriveInput, bitflags: &CssBitflagAttrs) -> Toke

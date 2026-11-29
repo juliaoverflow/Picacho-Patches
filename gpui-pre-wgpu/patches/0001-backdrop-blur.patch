@@ -1,6 +1,6 @@
 Backdrop blur in the wgpu renderer
 
-diff --git b/src/backdrop_blur.rs b/src/backdrop_blur.rs
+diff --git a/src/backdrop_blur.rs b/src/backdrop_blur.rs
 new file mode 100644
 index 0000000..8fbebe4
 --- /dev/null
@@ -567,7 +567,7 @@ index 0000000..8fbebe4
 +        assert!(plan(&blur(0.0, 0.0, 10.0, 10.0, 2.0), frame(0, 0)).is_none());
 +    }
 +}
-diff --git b/src/backdrop_blur.wgsl b/src/backdrop_blur.wgsl
+diff --git a/src/backdrop_blur.wgsl b/src/backdrop_blur.wgsl
 new file mode 100644
 index 0000000..e23311a
 --- /dev/null
@@ -690,17 +690,26 @@ index 29a79af..211ef59 100644
  mod wgpu_atlas;
  mod wgpu_context;
 diff --git a/src/wgpu_renderer.rs b/src/wgpu_renderer.rs
-index 49c58fb..55e6a3b 100644
+index 41be0d3..910aeab 100644
 --- a/src/wgpu_renderer.rs
 +++ b/src/wgpu_renderer.rs
 @@ -1,4 +1,5 @@
- // Modified for gpui-pre (snapshot of zed@d2a4fb6): adapt device queues and sRGB detection to wgpu 30.0.1.
+ // Modified for gpui-pre (snapshot of zed@f126950): adapt device queues and sRGB detection to wgpu 30.0.1.
 +use crate::backdrop_blur::BackdropBlurRenderer;
  use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
  use anyhow::{Context as _, Result};
  use bytemuck::{Pod, Zeroable};
-@@ -226,6 +227,9 @@ struct WgpuRendererCore {
+@@ -223,13 +224,13 @@ struct WgpuRendererCore {
+     transient_attachments: bool,
      adapter_info: wgpu::AdapterInfo,
+     depth_texture: Option<DepthTexture>,
+-    /// Read by the headless renderer to create its render target.
+-    #[cfg(all(
+-        not(target_family = "wasm"),
+-        any(test, feature = "bench-support", feature = "test-support")
+-    ))]
++    /// Read by the headless renderer to create its render target, and by
++    /// backdrop blurs.
      target_format: wgpu::TextureFormat,
      max_texture_size: u32,
 +    /// Backdrop blurs' pipelines and textures, made when a frame first has
@@ -709,7 +718,7 @@ index 49c58fb..55e6a3b 100644
  }
  
  /// GPU resources of a windowed renderer. A surface is only ever configured against the
-@@ -461,8 +465,14 @@ impl WgpuRenderer {
+@@ -465,8 +466,14 @@ impl WgpuRenderer {
              );
          }
  
@@ -725,68 +734,93 @@ index 49c58fb..55e6a3b 100644
              format: surface_format,
              color_space: wgpu::SurfaceColorSpace::Auto,
              width: clamped_width.max(1),
-@@ -1180,6 +1190,9 @@ impl WgpuRenderer {
+@@ -1119,6 +1126,9 @@ impl WgpuRenderer {
+             if self.failed_frame_count > 10 {
                  panic!("Too many consecutive GPU errors. Last error: {error}");
              } else if self.failed_frame_count > 5 {
-                 core.resources.invalidate_intermediate_textures();
 +                if let Some(blur) = &mut core.backdrop_blur {
 +                    blur.release_textures();
 +                }
                  self.atlas.clear();
                  self.needs_redraw = true;
                  self.failed_frame_count = 0;
-@@ -1221,9 +1234,14 @@ impl WgpuRenderer {
+@@ -1158,7 +1168,17 @@ impl WgpuRenderer {
+         let frame_view = frame
+             .texture
              .create_view(&wgpu::TextureViewDescriptor::default());
-         let premultiplied_alpha =
-             self.surface_config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied;
+-        if let Err(error) = core.render_frame(scene, &frame_view, size, wgpu::Color::TRANSPARENT) {
 +        let copyable = self
 +            .surface_config
 +            .usage
 +            .contains(wgpu::TextureUsages::COPY_SRC);
-         if let Err(error) = core.render_frame(
-             scene,
-             &frame_view,
++        if let Err(error) = core.render_frame(
++            scene,
++            &frame_view,
 +            copyable.then_some(&frame.texture),
-             size,
-             premultiplied_alpha,
-             wgpu::Color::TRANSPARENT,
-@@ -1392,6 +1410,7 @@ impl WgpuRendererCore {
++            size,
++            wgpu::Color::TRANSPARENT,
++        ) {
+             log::error!("{error:#}");
+             return false;
+         }
+@@ -1293,12 +1313,9 @@ impl WgpuRendererCore {
+             transient_attachments: context.supports_transient_attachments(),
              adapter_info: context.adapter.get_info(),
+             depth_texture: None,
+-            #[cfg(all(
+-                not(target_family = "wasm"),
+-                any(test, feature = "bench-support", feature = "test-support")
+-            ))]
              target_format,
              max_texture_size,
 +            backdrop_blur: None,
          }
      }
  
-@@ -1443,6 +1462,7 @@ impl WgpuRendererCore {
+@@ -1329,6 +1346,7 @@ impl WgpuRendererCore {
          &mut self,
          scene: &Scene,
          target_view: &wgpu::TextureView,
 +        target_texture: Option<&wgpu::Texture>,
          size: Size<DevicePixels>,
-         premultiplied_alpha: bool,
          clear_color: wgpu::Color,
-@@ -1493,7 +1513,7 @@ impl WgpuRendererCore {
+     ) -> Result<wgpu::SubmissionIndex> {
+@@ -1358,7 +1376,7 @@ impl WgpuRendererCore {
              bytemuck::bytes_of(&gamma_params),
          );
  
--        self.record_frame(scene, target_view, clear_color)
+-        self.record_frame(scene, target_view, size, clear_color)
 +        self.record_frame(scene, target_view, target_texture, size, clear_color)
              .inspect_err(|_| {
                  // Queue writes are staged before encoding; flush them even if the frame fails.
                  self.resources.queue.submit(std::iter::empty());
-@@ -1504,6 +1524,8 @@ impl WgpuRendererCore {
+@@ -1369,6 +1387,7 @@ impl WgpuRendererCore {
          &mut self,
          scene: &Scene,
          frame_view: &wgpu::TextureView,
 +        frame_texture: Option<&wgpu::Texture>,
-+        size: Size<DevicePixels>,
+         size: Size<DevicePixels>,
          clear_color: wgpu::Color,
      ) -> Result<wgpu::SubmissionIndex> {
-         let mut instance_offset = 0;
-@@ -1546,7 +1568,21 @@ impl WgpuRendererCore {
-                 ..Default::default()
+@@ -1404,11 +1423,14 @@ impl WgpuRendererCore {
+         );
+         self.prepare_texture_bind_groups(scene);
+         self.ensure_depth_texture(size);
++        // A handle of its own: backdrop blurs borrow the renderer between
++        // render passes.
+         let depth_view = &self
+             .depth_texture
+             .as_ref()
+             .context("depth texture missing")?
+-            .view;
++            .view
++            .clone();
+         // Quads are written first, so their instance indices are their
+         // indices in `scene.quads` on both transports, which the quad depths
+         // rely on.
+@@ -1445,10 +1467,26 @@ impl WgpuRendererCore {
              });
+             pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
  
 +            // Without a frame to copy from, blurs are left out.
 +            let mut blurs = scene
@@ -794,6 +828,27 @@ index 49c58fb..55e6a3b 100644
 +                .iter()
 +                .filter(|_| frame_texture.is_some())
 +                .peekable();
++            // The quads painted before the next blur. The opaque pass draws
++            // only those: one drawn over a blur would be blurred with what is
++            // under it. After each blur the pass starts again (see below).
++            let quads_before = |blur: Option<&&gpui::BackdropBlur>| match blur {
++                Some(blur) => scene.quads.partition_point(|quad| quad.order < blur.order),
++                None => scene.quads.len(),
++            };
++            let quad_count = scene.quads.len();
++            // The opaque pass draws quads front to back: the last first.
++            let opaque_range = |quads: Range<usize>| quad_count - quads.end..quad_count - quads.start;
+             self.draw_instances(
+                 &instance_bindings.quads,
+                 &self.resources().pipelines.opaque_quads,
+-                instance_range(0..scene.quads.len()),
++                instance_range(opaque_range(0..quads_before(blurs.peek()))),
+                 &mut pass,
+             );
+ 
+@@ -1457,6 +1495,25 @@ impl WgpuRendererCore {
+             let mut quad_cursor: u32 = 0;
+             let mut path_tile_cursor = 0;
              for batch in scene.batches() {
 +                let order = scene.batch_order(&batch);
 +                if blurs.peek().is_some_and(|blur| blur.order <= order) {
@@ -801,13 +856,24 @@ index 49c58fb..55e6a3b 100644
 +                    while let Some(blur) = blurs.next_if(|blur| blur.order <= order) {
 +                        self.record_backdrop_blur(&mut encoder, frame_texture, frame_view, size, blur);
 +                    }
-+                    pass = Self::continue_main_pass(&mut encoder, frame_view);
++                    // What was drawn is now the blurred frame's: the depths
++                    // start again, with the opaque quads up to the next blur.
++                    pass = Self::continue_main_pass(&mut encoder, frame_view, depth_view);
++                    pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
++                    let start = (quad_cursor as usize).min(quad_count);
++                    let end = quads_before(blurs.peek()).max(start);
++                    self.draw_instances(
++                        &instance_bindings.quads,
++                        &self.resources().pipelines.opaque_quads,
++                        instance_range(opaque_range(start..end)),
++                        &mut pass,
++                    );
 +                }
-                 match batch {
-                     PrimitiveBatch::Quads(range) => self.draw_instances(
-                         &instance_bindings.quads,
-@@ -1639,6 +1675,13 @@ impl WgpuRendererCore {
-                     PrimitiveBatch::Surfaces(_surfaces) => {}
+                 // Quad shaders assign each quad its own depth.
+                 // In every other batch type, the depth is fixed to the position of the quad cursor.
+                 let (minimum_depth, maximum_depth) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
+@@ -1548,6 +1605,13 @@ impl WgpuRendererCore {
+                     PrimitiveBatch::NativeViews(_) => {}
                  }
              }
 +            // Blurs drawn after everything else.
@@ -820,14 +886,16 @@ index 49c58fb..55e6a3b 100644
          }
  
          let submission = self
-@@ -1648,6 +1691,46 @@ impl WgpuRendererCore {
-         Ok(submission)
+@@ -1592,6 +1656,55 @@ impl WgpuRendererCore {
+         self.depth_texture = Some(DepthTexture { texture, view });
      }
  
-+    /// Starts a render pass on the frame that keeps what it holds.
++    /// Starts a render pass on the frame that keeps what it holds, with the
++    /// depths cleared.
 +    fn continue_main_pass<'encoder>(
 +        encoder: &'encoder mut wgpu::CommandEncoder,
 +        frame_view: &wgpu::TextureView,
++        depth_view: &wgpu::TextureView,
 +    ) -> wgpu::RenderPass<'encoder> {
 +        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
 +            label: Some("main_pass_continued"),
@@ -840,7 +908,14 @@ index 49c58fb..55e6a3b 100644
 +                },
 +                depth_slice: None,
 +            })],
-+            depth_stencil_attachment: None,
++            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
++                view: depth_view,
++                depth_ops: Some(wgpu::Operations {
++                    load: wgpu::LoadOp::Clear(0.0),
++                    store: wgpu::StoreOp::Discard,
++                }),
++                stencil_ops: None,
++            }),
 +            ..Default::default()
 +        })
 +    }
@@ -857,7 +932,7 @@ index 49c58fb..55e6a3b 100644
 +        let Some(frame_texture) = frame_texture else {
 +            return;
 +        };
-+        let device = Arc::clone(&self.resources.device);
++        let device = Arc::clone(&self.resources().device);
 +        let format = self.target_format;
 +        self.backdrop_blur
 +            .get_or_insert_with(|| BackdropBlurRenderer::new(&device, format))
@@ -867,7 +942,7 @@ index 49c58fb..55e6a3b 100644
      fn write_instances(
          &mut self,
          scene: &Scene,
-@@ -2430,14 +2513,13 @@ impl WgpuHeadlessRenderer {
+@@ -2367,14 +2480,13 @@ impl WgpuHeadlessRenderer {
      fn render(&mut self, scene: &Scene, size: Size<DevicePixels>) -> anyhow::Result<()> {
          self.check_gpu_errors()?;
          self.ensure_render_target(size)?;
@@ -881,12 +956,12 @@ index 49c58fb..55e6a3b 100644
 +            .ok_or_else(|| anyhow::anyhow!("Headless render target was not created"))?;
 +        let (view, texture) = (target.view.clone(), target.texture.clone());
          self.core
--            .render_frame(scene, &view, size, false, wgpu::Color::BLACK)?;
-+            .render_frame(scene, &view, Some(&texture), size, false, wgpu::Color::BLACK)?;
+-            .render_frame(scene, &view, size, wgpu::Color::BLACK)?;
++            .render_frame(scene, &view, Some(&texture), size, wgpu::Color::BLACK)?;
          Ok(())
      }
  
-@@ -2723,6 +2805,102 @@ mod tests {
+@@ -2652,6 +2764,102 @@ mod tests {
          Ok(())
      }
  
