@@ -17,6 +17,7 @@ which crates.io doesn't carry, as a Git dependency).
 | [stylo](stylo) 0.22.0 | prefers-reduced-motion and prefers-contrast media features |
 | [stylo_atoms](stylo_atoms) 0.22.0 | Atoms for those media features |
 | [stylo_derive](stylo_derive) 0.22.0 | ToCss explicit error type |
+| [wasm_thread](wasm_thread) 0.3.3 | No `eval` (strict content security policies) |
 
 Each folder has the crate (`crate/`), its patches, its license and a README.
 A folder with an `UPSTREAM` file takes its crate from a Git commit rather
