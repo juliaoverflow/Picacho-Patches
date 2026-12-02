@@ -17,107 +17,61 @@ fn is_entry_component_char(c: u8) -> bool {
     c < 0x80 && c > 0x19 && c != b'*' && c != b'%' && c != b'/'
 }
 
-enum EntryParseStage<'a> {
-    PrivateShared(usize),
-    Admin(usize),
-    VendorComment(usize),
-    Path(usize),
-    Done(usize),
-    Fail(nom::Err<&'a [u8]>),
-}
-
-fn check_private_shared(i: &[u8]) -> EntryParseStage {
-    if i.starts_with(b"/private") {
-        EntryParseStage::VendorComment(8)
-    } else if i.starts_with(b"/shared") {
-        EntryParseStage::Admin(7)
+// An entry name (RFC 5464 §3.2): `/private` or `/shared`, then one or more
+// `/`-separated components of entry-component characters (no empty
+// component, so no `//` and no trailing `/`). Upstream took only the
+// entries RFC 5464 itself names (`/shared/admin`, `…/comment`,
+// `…/vendor/…`) and failed the whole command on others, such as
+// IMAPSIEVE's `/shared/imapsieve/script` (RFC 6785 §3.1) or FILTERS'
+// `/private/filters/values/…` (RFC 5466 §3.1); Picacho patch 0010 takes
+// any well-formed path. The scope is matched without regard to case.
+fn valid_entry_name(name: &[u8]) -> bool {
+    let scoped = |scope: &[u8]| {
+        name.len() > scope.len()
+            && name[..scope.len()].eq_ignore_ascii_case(scope)
+            && name[scope.len()] == b'/'
+    };
+    let path = if scoped(b"/private") {
+        &name[8..]
+    } else if scoped(b"/shared") {
+        &name[7..]
     } else {
-        EntryParseStage::Fail(nom::Err::Error(
-            b"Entry Name doesn't start with /private or /shared",
-        ))
-    }
-}
-
-fn check_admin(i: &[u8], l: usize) -> EntryParseStage {
-    if i[l..].starts_with(b"/admin") {
-        EntryParseStage::Path(l + 6)
-    } else {
-        EntryParseStage::VendorComment(l)
-    }
-}
-
-fn check_vendor_comment(i: &[u8], l: usize) -> EntryParseStage {
-    if i[l..].starts_with(b"/comment") {
-        EntryParseStage::Path(l + 8)
-    } else if i[l..].starts_with(b"/vendor") {
-        //make sure vendor name is present
-        if i.len() < l + 9 || i[l + 7] != b'/' || !is_entry_component_char(i[l + 8]) {
-            EntryParseStage::Fail(nom::Err::Incomplete(nom::Needed::Unknown))
-        } else {
-            EntryParseStage::Path(l + 7)
-        }
-    } else {
-        EntryParseStage::Fail(nom::Err::Error(
-            b"Entry name is not continued with /admin, /vendor or /comment",
-        ))
-    }
-}
-
-fn check_path(i: &[u8], l: usize) -> EntryParseStage {
-    if i.len() == l || i[l] == b' ' || i[l] == b'\r' {
-        return EntryParseStage::Done(l);
-    } else if i[l] != b'/' {
-        return EntryParseStage::Fail(nom::Err::Error(b"Entry name path is corrupted"));
-    }
-    for j in 1..(i.len() - l) {
-        if !is_entry_component_char(i[l + j]) {
-            return EntryParseStage::Path(l + j);
-        }
-    }
-    EntryParseStage::Done(i.len())
-}
-
-fn check_entry_name(i: &[u8]) -> IResult<&[u8], &[u8]> {
-    let mut stage = EntryParseStage::PrivateShared(0);
-    loop {
-        match stage {
-            EntryParseStage::PrivateShared(_) => {
-                stage = check_private_shared(i);
-            }
-            EntryParseStage::Admin(l) => {
-                stage = check_admin(i, l);
-            }
-            EntryParseStage::VendorComment(l) => {
-                stage = check_vendor_comment(i, l);
-            }
-            EntryParseStage::Path(l) => {
-                stage = check_path(i, l);
-            }
-            EntryParseStage::Done(l) => {
-                return Ok((&i[l..], &i[..l]));
-            }
-            EntryParseStage::Fail(nom::Err::Error(err_msg)) => {
-                return std::result::Result::Err(nom::Err::Error((
-                    err_msg,
-                    nom::error::ErrorKind::Verify,
-                )));
-            }
-            EntryParseStage::Fail(nom::Err::Incomplete(reason)) => {
-                return std::result::Result::Err(nom::Err::Incomplete(reason));
-            }
-            _ => panic!("Entry name verification failure"),
-        }
-    }
+        return false;
+    };
+    // `path` starts with '/': each component follows one.
+    path[1..]
+        .split(|c| *c == b'/')
+        .all(|component| !component.is_empty() && component.iter().all(|c| is_entry_component_char(*c)))
 }
 
 fn entry_name(i: &[u8]) -> IResult<&[u8], &[u8]> {
-    let astring_res = astring(i)?;
-    check_entry_name(astring_res.1)?;
-    Ok(astring_res)
+    let (rest, name) = astring(i)?;
+    if valid_entry_name(name) {
+        Ok((rest, name))
+    } else {
+        Err(nom::Err::Error((i, nom::error::ErrorKind::Verify)))
+    }
 }
 
+// Entry names are 7-bit (`valid_entry_name`), so always UTF-8.
 fn slice_to_str(i: &[u8]) -> &str {
-    str::from_utf8(i).unwrap()
+    str::from_utf8(i).unwrap_or_default()
+}
+
+// A quoted string's contents with its escapes (`\"`, `\\`) undone.
+fn unescape(quoted: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(quoted.len());
+    let mut bytes = quoted.iter();
+    while let Some(&b) = bytes.next() {
+        if b == b'\\' {
+            if let Some(&next) = bytes.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(b);
+        }
+    }
+    out
 }
 
 named!(nil_value<Option<String>>, do_parse!(
@@ -125,9 +79,19 @@ named!(nil_value<Option<String>>, do_parse!(
         (None)
 ));
 
+// A value: a quoted string, its escapes undone, or a literal (RFC 5464
+// §4.4: `value = nstring / literal8`), literal8's `~{n}` too. Values are
+// meant to be UTF-8; others are kept with their bad bytes replaced
+// (Picacho patch 0010), where upstream panicked.
 named!(string_value<Option<String>>, do_parse!(
-    value: map!(alt!(quoted | literal), slice_to_str) >>
-        (Some(value.to_string()))
+    value: alt!(
+        map!(quoted, unescape) |
+        map!(preceded!(opt!(tag!("~")), literal), <[u8]>::to_vec)
+    ) >>
+        (Some(match String::from_utf8(value) {
+            Ok(text) => text,
+            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+        }))
 ));
 
 named!(keyval_list<Vec<Metadata>>, do_parse!(
@@ -145,11 +109,14 @@ named!(entry_list<Vec<&str>>, do_parse!(
         (list)
 ));
 
-named!(metadata_common<&[u8]>, do_parse!(
+// The mailbox is an astring (RFC 5464 §4.4.1: `mailbox`); upstream took
+// only a quoted string, so an atom or a literal (and, unchecked, a name
+// that isn't UTF-8) failed. Picacho patch 0010.
+named!(metadata_common<&str>, do_parse!(
     tag_no_case!("METADATA ") >>
-        mbox: quoted >>
+        mbox: astring_utf8 >>
         tag!(" ") >>
-        (mbox)
+        (if mbox.eq_ignore_ascii_case("INBOX") { "INBOX" } else { mbox })
 ));
 
 // [RFC5464 - 4.4.1 METADATA Response with values]
@@ -157,7 +124,7 @@ named!(metadata_solicited<Response>, do_parse!(
     mbox: metadata_common >>
     tail: keyval_list >>
         (Response::MailboxData(MailboxDatum::MetadataSolicited {
-            mailbox:slice_to_str(mbox), values:tail
+            mailbox: mbox, values: tail
         }))
 ));
 
@@ -166,7 +133,7 @@ named!(metadata_unsolicited<Response>, do_parse!(
     mbox: metadata_common >>
         tail: entry_list >>
         (Response::MailboxData(MailboxDatum::MetadataUnsolicited {
-            mailbox:slice_to_str(mbox), values:tail
+            mailbox: mbox, values: tail
         }))
 ));
 
@@ -191,33 +158,61 @@ mod tests {
     }
 
     #[test]
-    fn test_solicited_fail_2() {
-        match metadata_solicited(b"METADATA \"\" (/shared/asdfg \"asdf\")\r\n") {
-            Err(_) => {}
-            _ => panic!(
-                "Error required when in entry name /shared \
-                 is not continued with /admin, /comment or /vendor"
-            ),
+    fn test_solicited_fail_malformed_entries() {
+        for entry in [
+            &b"/shared"[..],
+            b"/private/",
+            b"/shared//comment",
+            b"/shared/comment/",
+            b"/shared/com*ment",
+            b"/private/a%b",
+            b"/sharedx/comment",
+            b"/public/comment",
+            b"\"/shared/caf\xc3\xa9\"",
+        ] {
+            let mut line = b"METADATA \"\" (".to_vec();
+            line.extend_from_slice(entry);
+            line.extend_from_slice(b" \"asdf\")\r\n");
+            if let Ok(r) = metadata_solicited(&line) {
+                panic!("entry {:?} should be refused: {:?}", String::from_utf8_lossy(entry), r);
+            }
         }
     }
 
+    // Entries other RFCs define, and any well-formed path, are taken
+    // (Picacho patch 0010); so are an atom or a literal for the mailbox.
     #[test]
-    fn test_solicited_fail_3() {
-        match metadata_solicited(b"METADATA \"\" (/private/admin \"asdf\")\r\n") {
-            Err(_) => {}
-            _ => panic!(
-                "Error required when in entry name /private \
-                 is not continued with /comment or /vendor"
-            ),
+    fn test_solicited_other_entries() {
+        match metadata_solicited(
+            b"METADATA INBOX (/shared/imapsieve/script \"filter\" \
+              /private/filters/values/inv NIL /Shared/Admin {3}\r\na\"b \
+              /private/comment \"say \\\"hi\\\" \\\\o/\" /private/vendor/x ~{2}\r\n\xff!)\r\n",
+        ) {
+            Ok((i, Response::MailboxData(MailboxDatum::MetadataSolicited { mailbox, values }))) => {
+                assert_eq!(i, b"\r\n");
+                assert_eq!(mailbox, "INBOX");
+                let got: Vec<(&str, Option<&str>)> =
+                    values.iter().map(|m| (m.entry.as_str(), m.value.as_deref())).collect();
+                assert_eq!(got, [
+                    ("/shared/imapsieve/script", Some("filter")),
+                    ("/private/filters/values/inv", None),
+                    ("/Shared/Admin", Some("a\"b")),
+                    ("/private/comment", Some("say \"hi\" \\o/")),
+                    ("/private/vendor/x", Some("\u{fffd}!")),
+                ]);
+            }
+            rsp => panic!("unexpected response {:?}", rsp),
         }
-    }
-
-    #[test]
-    fn test_solicited_fail_4() {
-        match metadata_solicited(b"METADATA \"\" (/shared/vendor \"asdf\")\r\n") {
-            Err(_) => {}
-            _ => panic!("Error required when vendor name is not provided."),
+        match metadata_unsolicited(b"METADATA {5}\r\nWork. /shared/imapsieve/script\r\n") {
+            Ok((i, Response::MailboxData(MailboxDatum::MetadataUnsolicited { mailbox, values }))) => {
+                assert_eq!(i, b"\r\n");
+                assert_eq!(mailbox, "Work.");
+                assert_eq!(values, ["/shared/imapsieve/script"]);
+            }
+            rsp => panic!("unexpected response {:?}", rsp),
         }
+        // A mailbox name that isn't UTF-8 is refused, not a panic.
+        assert!(metadata_solicited(b"METADATA \"\xff\" (/shared/comment NIL)\r\n").is_err());
     }
 
     #[test]

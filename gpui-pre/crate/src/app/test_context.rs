@@ -1028,6 +1028,39 @@ impl VisualTestContext {
         self.simulate_window_resize(self.window, size)
     }
 
+    /// Simulates assistive technology (a screen reader) connecting to this
+    /// window: the next frames build its accessibility tree.
+    pub fn simulate_a11y_activation(&mut self) {
+        self.cx.test_window(self.window).simulate_a11y_activation();
+        self.run_until_parked();
+    }
+
+    /// Simulates assistive technology disconnecting from this window.
+    pub fn simulate_a11y_deactivation(&mut self) {
+        self.cx
+            .test_window(self.window)
+            .simulate_a11y_deactivation();
+        self.run_until_parked();
+    }
+
+    /// Simulates assistive technology requesting `action` of the node `target`.
+    pub fn simulate_a11y_action(
+        &mut self,
+        target: accesskit::NodeId,
+        action: accesskit::Action,
+        data: Option<accesskit::ActionData>,
+    ) {
+        self.cx
+            .test_window(self.window)
+            .simulate_a11y_action(accesskit::ActionRequest {
+                action,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: target,
+                data,
+            });
+        self.run_until_parked();
+    }
+
     /// Simulates a change in whether the platform is presenting this window.
     pub fn simulate_visibility_change(&self, visibility: WindowVisibility) {
         self.simulate_window_visibility_change(self.window, visibility);

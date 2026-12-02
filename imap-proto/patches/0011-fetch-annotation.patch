@@ -1,0 +1,196 @@
+Picacho patch 0011: FETCH's ANNOTATION item (ANNOTATE, RFC 5257 §4.4) parses as AttributeValue::Annotation, entries with their attributes and values (literal8 too), or only their names where a server reports a change; without it, imap 2.4 fails the command.
+
+diff --git a/src/parser/extensions.rs b/src/parser/extensions.rs
+index 052d871..130f6ac 100644
+--- a/src/parser/extensions.rs
++++ b/src/parser/extensions.rs
+@@ -6,6 +6,9 @@
+ //! - RFC 8970 (PREVIEW): `PREVIEW "text"` / `PREVIEW NIL`.
+ //! - RFC 8514 (SAVEDATE): `SAVEDATE "date"` / `SAVEDATE NIL`.
+ //! - RFC 3516 (BINARY): `BINARY[1.2]<0> ~{n}` and `BINARY.SIZE[1.2] n`.
++//! - RFC 5257 (ANNOTATE): a message's `ANNOTATION (entry (attrib value …) …)`,
++//!   or `ANNOTATION (entry …)` naming entries that changed (Picacho patch
++//!   0011).
+ //! - RFC 7162 (QRESYNC): an unsolicited `VANISHED uids` is reported as
+ //!   `Response::Expunge(0)` (0 is never a sequence number), which `imap`
+ //!   treats as unilateral data rather than the server leaving. The earlier
+@@ -14,6 +17,7 @@
+ // rustfmt doesn't do a very good job on nom parser invocations.
+ #![cfg_attr(rustfmt, rustfmt_skip)]
+ 
++use std::borrow::Cow;
+ use std::str;
+ 
+ use crate::core::*;
+@@ -106,6 +110,70 @@ named!(pub (crate) msg_att_binary_size<AttributeValue>, do_parse!(
+     (AttributeValue::BinarySize { section, size })
+ ));
+ 
++// ----- ANNOTATE (RFC 5257 §4.4, Picacho patch 0011) -----
++//
++// msg-att-dynamic =/ "ANNOTATION" SP
++//                    ( "(" entry-att *(SP entry-att) ")" /
++//                      "(" entry *(SP entry) ")" )
++// entry-att       = entry SP "(" att-value *(SP att-value) ")"
++// att-value       = attrib SP value
++// entry, attrib   = string        ; servers send entries as atoms too
++// value           = nstring / literal8
++
++// A quoted string's contents with its escapes (`\"`, `\\`) undone; borrowed
++// where it has none.
++fn unescaped(quoted: &[u8]) -> Cow<[u8]> {
++    if !quoted.contains(&b'\\') {
++        return Cow::Borrowed(quoted);
++    }
++    let mut out = Vec::with_capacity(quoted.len());
++    let mut bytes = quoted.iter();
++    while let Some(&b) = bytes.next() {
++        if b == b'\\' {
++            if let Some(&next) = bytes.next() {
++                out.push(next);
++            }
++        } else {
++            out.push(b);
++        }
++    }
++    Cow::Owned(out)
++}
++
++named!(annotation_value<Option<Cow<[u8]>>>, alt!(
++    map!(nil, |_| None) |
++    map!(quoted, |q| Some(unescaped(q))) |
++    map!(literal8, |d| Some(Cow::Borrowed(d)))
++));
++
++named!(annotation_att_value<(&str, Option<Cow<[u8]>>)>, do_parse!(
++    attrib: astring_utf8 >>
++    tag!(" ") >>
++    value: annotation_value >>
++    ((attrib, value))
++));
++
++named!(annotation_entry_att<AnnotationEntry>, do_parse!(
++    entry: astring_utf8 >>
++    tag!(" ") >>
++    values: parenthesized_nonempty_list!(annotation_att_value) >>
++    (AnnotationEntry { entry, values })
++));
++
++named!(annotation_entry<AnnotationEntry>, map!(
++    astring_utf8,
++    |entry| AnnotationEntry { entry, values: Vec::new() }
++));
++
++named!(pub (crate) msg_att_annotation<AttributeValue>, do_parse!(
++    tag_no_case!("ANNOTATION ") >>
++    entries: alt!(
++        parenthesized_nonempty_list!(annotation_entry_att) |
++        parenthesized_nonempty_list!(annotation_entry)
++    ) >>
++    (AttributeValue::Annotation(entries))
++));
++
+ // An unsolicited VANISHED (no EARLIER): reported as an expunge of
+ // sequence number 0, which `imap` passes on as unilateral data.
+ named!(pub (crate) resp_vanished_now<Response>, do_parse!(
+@@ -117,6 +185,7 @@ named!(pub (crate) resp_vanished_now<Response>, do_parse!(
+ 
+ #[cfg(test)]
+ mod tests {
++    use std::borrow::Cow;
+     use crate::parser::parse_response;
+     use crate::types::*;
+ 
+@@ -138,6 +207,48 @@ mod tests {
+         assert!(attributes.contains(&AttributeValue::BinarySize { section: vec![2], size: 1024 }));
+     }
+ 
++    #[test]
++    fn annotation_fetch_attribute() {
++        let data = b"* 3 FETCH (UID 7 ANNOTATION (/comment (\"value.priv\" {9}\r\nCall\r\nBo! \"value.shared\" NIL) \"/altsubject\" (\"value.shared\" \"say \\\"hi\\\"\" \"value.priv\" ~{2}\r\n\xff\x00)) FLAGS (\\Seen))\r\n";
++        let (rest, response) = parse_response(data).unwrap();
++        assert!(rest.is_empty());
++        let Response::Fetch(3, attributes) = response else { panic!("not a fetch") };
++        assert_eq!(attributes, [
++            AttributeValue::Uid(7),
++            AttributeValue::Annotation(vec![
++                AnnotationEntry {
++                    entry: "/comment",
++                    values: vec![
++                        ("value.priv", Some(Cow::Borrowed(&b"Call\r\nBo!"[..]))),
++                        ("value.shared", None),
++                    ],
++                },
++                AnnotationEntry {
++                    entry: "/altsubject",
++                    values: vec![
++                        ("value.shared", Some(Cow::Owned(b"say \"hi\"".to_vec()))),
++                        ("value.priv", Some(Cow::Borrowed(&b"\xff\x00"[..]))),
++                    ],
++                },
++            ]),
++            AttributeValue::Flags(vec!["\\Seen"]),
++        ]);
++        // An unsolicited change names the entries only (RFC 5257 §4.4).
++        let (_, response) = parse_response(b"* 4 FETCH (ANNOTATION (/comment /flags/important) UID 9)\r\n").unwrap();
++        let Response::Fetch(4, attributes) = response else { panic!("not a fetch") };
++        assert_eq!(attributes[0], AttributeValue::Annotation(vec![
++            AnnotationEntry { entry: "/comment", values: vec![] },
++            AnnotationEntry { entry: "/flags/important", values: vec![] },
++        ]));
++        // Until the literal has arrived, more is needed.
++        assert!(matches!(
++            parse_response(b"* 3 FETCH (ANNOTATION (/comment (\"value.priv\" {9}\r\nCa"),
++            Err(nom::Err::Incomplete(_))
++        ));
++        // An empty list isn't an annotation.
++        assert!(parse_response(b"* 3 FETCH (ANNOTATION ())\r\n").is_err());
++    }
++
+     #[test]
+     fn extension_untagged_data() {
+         for line in [
+diff --git a/src/parser/rfc3501.rs b/src/parser/rfc3501.rs
+index 4a28d54..813fef8 100644
+--- a/src/parser/rfc3501.rs
++++ b/src/parser/rfc3501.rs
+@@ -450,6 +450,7 @@ named!(msg_att<AttributeValue>, alt!(
+     extensions::msg_att_save_date |
+     extensions::msg_att_binary_size |
+     extensions::msg_att_binary |
++    extensions::msg_att_annotation |
+     msg_att_rfc822 |
+     msg_att_rfc822_header |
+     msg_att_rfc822_size |
+diff --git a/src/types.rs b/src/types.rs
+index f6b4704..13f6e31 100644
+--- a/src/types.rs
++++ b/src/types.rs
+@@ -170,6 +170,8 @@ pub enum AttributeValue<'a> {
+         section: Vec<u32>,
+         size: u32,
+     },
++    /// RFC 5257 (Picacho patch 0011): a message's annotations.
++    Annotation(Vec<AnnotationEntry<'a>>),
+     Rfc822(Option<&'a [u8]>),
+     Rfc822Header(Option<&'a [u8]>),
+     Rfc822Size(u32),
+@@ -177,6 +179,18 @@ pub enum AttributeValue<'a> {
+     Uid(u32),
+ }
+ 
++/// One entry of a message's `ANNOTATION` FETCH item (RFC 5257 §4.4;
++/// Picacho patch 0011), such as `/comment` or `/flags/important`.
++#[derive(Debug, Eq, PartialEq)]
++pub struct AnnotationEntry<'a> {
++    pub entry: &'a str,
++    /// Its attributes (`value.priv`, `value.shared`, `size.priv`…) and
++    /// their values (`None`: NIL), quoted strings' escapes undone. Empty
++    /// where the server only names an entry that changed (the form sent
++    /// unasked).
++    pub values: Vec<(&'a str, Option<std::borrow::Cow<'a, [u8]>>)>,
++}
++
+ #[allow(clippy::large_enum_variant)]
+ #[derive(Debug, Eq, PartialEq)]
+ pub enum BodyStructure<'a> {

@@ -6,6 +6,8 @@ mod deferred;
 mod div;
 mod image_cache;
 mod img;
+#[cfg(test)]
+mod layout_direction_tests;
 mod list;
 mod surface;
 mod svg;

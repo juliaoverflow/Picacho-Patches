@@ -9,11 +9,15 @@ which crates.io doesn't carry, as a Git dependency).
 | [blitz-dom](blitz-dom) 0.3.0-beta.6 | Tables restacked for narrow screens; text selection hit where it is painted; blocks in tables; email legacy attributes; media device pixel ratio; reduced motion and contrast preferences |
 | [blitz-paint](blitz-paint) 0.3.0-beta.6 | Inline gradient backgrounds; anonymous table rows; SVG image layers |
 | [fcm_receiver_rs](fcm_receiver_rs) `fc43098` | Android messaging tokens use the Firebase installation ID and auth token; received messages are acknowledged, so they aren't delivered again |
-| [gpui-component](gpui-component) 0.11.0 | Window resize edges over the content |
-| [gpui-pre](gpui-pre) 0.3.14 | Backdrop blur primitive |
+| [gpui-base](gpui-base) 0.11.0 | Arrow keys follow the text's direction |
+| [gpui-component](gpui-component) 0.11.0 | Window resize edges over the content; inputs in right-to-left windows |
+| [gpui-pre](gpui-pre) 0.3.14 | Backdrop blur primitive; right-to-left layouts and bidirectional text; nested synthetic accessibility nodes, and test windows that act as a screen reader; live regions (`aria_live`, `aria_atomic`, `aria_busy`) |
 | [gpui-pre-wgpu](gpui-pre-wgpu) 0.3.14 | Backdrop blur in the wgpu renderer |
-| [gpui-mobile](gpui-mobile) `5f6afdb` | Builds against gpui-pre 0.3.14; iOS refresh interval; password keyboard |
-| [imap-proto](imap-proto) 0.10.2 | Gmail FETCH attributes; unmodeled untagged data; builds as a patched dependency; extension data (thread/email ids, PREVIEW, SAVEDATE, BINARY, ESEARCH, SORT, THREAD, VANISHED); IMAP4rev2-only servers; UIDONLY's UIDFETCH |
+| [gpui-pre-windows](gpui-pre-windows) 0.3.14 | Right-to-left text laid out from the right |
+| [gpui-mobile](gpui-mobile) `5f6afdb` | Builds against gpui-pre 0.3.14; iOS refresh interval; password keyboard; iOS strings; iOS multiple windows (iPad scenes) |
+| [imap](imap) 2.4.1 | Responses read whole by their literals' sizes and parsed once (not again after every line) |
+| [imap-proto](imap-proto) 0.10.2 | Gmail FETCH attributes; unmodeled untagged data; builds as a patched dependency; extension data (thread/email ids, PREVIEW, SAVEDATE, BINARY, ESEARCH, SORT, THREAD, VANISHED); IMAP4rev2-only servers; UIDONLY's UIDFETCH; STATUS=SIZE and URLAUTH; literals in extension replies; STATUS APPENDLIMIT; any METADATA entry; FETCH ANNOTATION; STATUS MAILBOXID |
+| [mac-notification-sys](mac-notification-sys) 0.6.15 | Notifications answered by a callback rather than a waiting thread each |
 | [stylo](stylo) 0.24.0 | prefers-reduced-motion and prefers-contrast media features |
 | [stylo_atoms](stylo_atoms) 0.24.0 | Atoms for those media features |
 | [stylo_derive](stylo_derive) 0.24.0 | ToCss explicit error type |

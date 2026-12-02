@@ -146,8 +146,8 @@ unsafe fn create_picker(
             "iOS does not support mixed file and directory selection"
         ));
     }
-    let app: *mut AnyObject = msg_send![class!(UIApplication), sharedApplication];
-    let window: *mut AnyObject = msg_send![app, keyWindow];
+    // The scene the person is using (an iPad shows several).
+    let window = super::util::key_window();
     if window.is_null() {
         return Err(anyhow!("No active iOS window to present a document picker"));
     }

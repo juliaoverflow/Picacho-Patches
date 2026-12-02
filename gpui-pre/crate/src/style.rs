@@ -312,6 +312,13 @@ pub struct Style {
     /// The grid location of this element
     pub grid_location: Option<GridLocation>,
 
+    /// The direction this element and its descendants are laid out in, when
+    /// it differs from its parent's (by default, the window's: see
+    /// [`App::set_layout_direction`](crate::App::set_layout_direction)).
+    /// Right to left mirrors the element's children within it, its own
+    /// borders, corners and shadows, and its text's alignment.
+    pub layout_direction: Option<LayoutDirection>,
+
     /// Whether to draw a red debugging outline around this element
     #[cfg(debug_assertions)]
     pub debug: bool,
@@ -416,6 +423,42 @@ pub enum TextOverflow {
     /// of the string (e.g., "long fi…name.rs"). Useful for filenames where both the prefix
     /// and the extension are important context.
     TruncateMiddle(SharedString),
+}
+
+/// The direction elements are laid out in, and text aligned to, as the
+/// language of the interface reads: left to right (English, Spanish) or
+/// right to left (Arabic, Hebrew, Persian).
+///
+/// Right to left mirrors the layout: each element's children are placed
+/// from its right edge, so a row's first child is its rightmost; padding,
+/// margins and absolute insets given for the left apply on the right;
+/// borders, corners and shadows swap sides; and text aligned left (the
+/// default) is aligned right. Text itself is never mirrored: its characters
+/// are ordered by the Unicode Bidirectional Algorithm in either direction.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum LayoutDirection {
+    /// From left to right.
+    #[default]
+    LeftToRight,
+    /// From right to left: mirrored.
+    RightToLeft,
+}
+
+impl LayoutDirection {
+    /// Whether this is right to left.
+    pub fn is_rtl(self) -> bool {
+        self == Self::RightToLeft
+    }
+
+    /// The alignment `align` (given for left-to-right layouts) has in this
+    /// direction: left and right swap in right-to-left layouts.
+    pub fn text_align(self, align: TextAlign) -> TextAlign {
+        match (self, align) {
+            (Self::RightToLeft, TextAlign::Left) => TextAlign::Right,
+            (Self::RightToLeft, TextAlign::Right) => TextAlign::Left,
+            (_, align) => align,
+        }
+    }
 }
 
 /// How to align text within the element
@@ -617,6 +660,32 @@ impl Hash for HighlightStyle {
 }
 
 impl Style {
+    /// This style as painted in a right-to-left layout: borders, corner
+    /// radii and shadow offsets swap sides, and linear gradients run
+    /// mirrored. (Padding, margins and insets need nothing: the layout
+    /// mirrors the boxes they place.)
+    pub fn mirror_horizontally(&mut self) {
+        std::mem::swap(&mut self.border_widths.left, &mut self.border_widths.right);
+        let Corners {
+            top_left,
+            top_right,
+            bottom_right,
+            bottom_left,
+        } = self.corner_radii;
+        self.corner_radii = Corners {
+            top_left: top_right,
+            top_right: top_left,
+            bottom_right: bottom_left,
+            bottom_left: bottom_right,
+        };
+        for shadow in &mut self.box_shadow {
+            shadow.offset.x = -shadow.offset.x;
+        }
+        if let Some(Fill::Color(background)) = self.background.as_mut() {
+            background.mirror_horizontally();
+        }
+    }
+
     /// Returns true if the style is visible and the background is opaque.
     pub fn has_opaque_background(&self) -> bool {
         self.background
@@ -812,6 +881,7 @@ impl Default for Style {
             grid_rows: None,
             grid_cols: None,
             grid_location: None,
+            layout_direction: None,
 
             #[cfg(debug_assertions)]
             debug: false,

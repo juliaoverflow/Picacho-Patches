@@ -71,6 +71,55 @@ in octets, in STATUS and LIST-STATUS replies. Untagged `GENURLAUTH` and
 Picacho can't add up storage on servers without QUOTA, or have its outgoing
 server fetch a message it filed (BURL).
 
+### 0008 Literals in extension replies
+
+`resp_other` reads the rest of an extension's untagged reply with
+`other_text`, which keeps each literal (`{n}`, `{n+}` and literal8's `~{n}`,
+RFC 9051 §4.3, RFC 3516) whole with the lines it spans, and is Incomplete
+until the literal and the rest of its line have arrived. Upstream's text
+ended at the first CRLF, so a literal (a NAMESPACE prefix, an ID value, an
+ACL identifier) cut the reply short, and `imap` 2.4 failed the command on
+the literal's bytes. A reply whose literal isn't UTF-8 is
+`Response::OtherBytes` rather than refused, so the session stays in step;
+a size no memory could hold is an error, not a wait.
+
+### 0009 APPENDLIMIT in STATUS
+
+`StatusAttribute::AppendLimit(Option<u64>)`: STATUS's `APPENDLIMIT n` or
+`APPENDLIMIT NIL` (RFC 7889 §4), which a server listing `APPENDLIMIT`
+without a number sends for each mailbox's own limit. Without it, that reply
+ends the session.
+
+### 0010 METADATA entries
+
+`src/parser/rfc5464.rs`: any well-formed `/shared/…` or `/private/…` entry
+(RFC 5464 §3.2: components of entry-component characters, no empty one) is
+taken, not only `/shared/admin`, `…/comment` and `…/vendor/…`; IMAPSIEVE's
+`/shared/imapsieve/script` (RFC 6785) and FILTERS' `/private/filters/…`
+(RFC 5466) failed the whole command. The mailbox is an astring (an atom or
+a literal too, and a name that isn't UTF-8 is refused instead of
+panicking); quoted values have their escapes undone, literal8 values are
+read, and a value that isn't UTF-8 has its bad bytes replaced instead of
+panicking.
+
+### 0011 FETCH ANNOTATION
+
+`AttributeValue::Annotation(Vec<AnnotationEntry>)` in
+`src/parser/extensions.rs`: FETCH's `ANNOTATION` item (ANNOTATE, RFC 5257
+§4.4), each entry with its attributes and values (`value.priv`,
+`value.shared`…; NIL, quoted with escapes undone, literal or literal8), or
+only the entries' names, as a server reports a change. Without it, `imap`
+2.4 fails the command that hears one.
+
+### 0012 MAILBOXID in STATUS
+
+`StatusAttribute::MailboxId(String)`: STATUS's `MAILBOXID (id)` (OBJECTID,
+RFC 8474 §4.1), in STATUS and LIST-STATUS replies, so a folder's permanent
+id comes with the listing and a rename made by another client is caught
+there. The id is 1 to 255 objectid characters (letters, digits, `-`, `_`);
+a longer run is refused as soon as its 256th character arrives rather than
+waited on. Without it, a reply carrying MAILBOXID ends the session.
+
 Remove these patches when Picacho moves to an `imap`/`imap-proto` release that
 parses this data.
 

@@ -1,0 +1,55 @@
+Picacho patch 0009: STATUS's APPENDLIMIT (RFC 7889 §4) parses as StatusAttribute::AppendLimit(Option<u64>) (None for NIL); without it a STATUS or LIST-STATUS reply carrying APPENDLIMIT fails to parse.
+
+diff --git a/src/parser/rfc3501.rs b/src/parser/rfc3501.rs
+index 12eae08..4a28d54 100644
+--- a/src/parser/rfc3501.rs
++++ b/src/parser/rfc3501.rs
+@@ -279,6 +279,13 @@ named!(status_att<StatusAttribute>, alt!(
+         tag_no_case!("SIZE ") >>
+         val: number_64 >>
+         (StatusAttribute::Size(val))
++    ) |
++    // APPENDLIMIT (RFC 7889 §4, Picacho patch 0009): the largest message
++    // this mailbox takes, or NIL for no limit.
++    do_parse!(
++        tag_no_case!("APPENDLIMIT ") >>
++        val: alt!(map!(number_64, Some) | map!(tag_no_case!("NIL"), |_| None)) >>
++        (StatusAttribute::AppendLimit(val))
+     )
+ ));
+ 
+@@ -698,6 +705,22 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn test_status_appendlimit() {
++        match parse_response(b"* STATUS INBOX (MESSAGES 3 APPENDLIMIT 1048576)\r\n") {
++            Ok((_, Response::MailboxData(MailboxDatum::Status { status, .. }))) => {
++                assert_eq!(status, [StatusAttribute::Messages(3), StatusAttribute::AppendLimit(Some(1048576))]);
++            },
++            rsp => panic!("unexpected response {:?}", rsp),
++        }
++        match parse_response(b"* STATUS Archive (APPENDLIMIT NIL)\r\n") {
++            Ok((_, Response::MailboxData(MailboxDatum::Status { status, .. }))) => {
++                assert_eq!(status, [StatusAttribute::AppendLimit(None)]);
++            },
++            rsp => panic!("unexpected response {:?}", rsp),
++        }
++    }
++
+     #[test]
+     fn test_body_structure() {
+         const RESPONSE: &[u8] = b"* 15 FETCH (BODYSTRUCTURE (\"TEXT\" \"PLAIN\" (\"CHARSET\" \"iso-8859-1\") NIL NIL \"QUOTED-PRINTABLE\" 1315 42 NIL NIL NIL NIL))\r\n";
+diff --git a/src/types.rs b/src/types.rs
+index 6bc213f..f6b4704 100644
+--- a/src/types.rs
++++ b/src/types.rs
+@@ -74,6 +74,7 @@ pub enum StatusAttribute {
+     UidValidity(u32),
+     Unseen(u32),
+     Size(u64), // RFC 8438 (Picacho patch)
++    AppendLimit(Option<u64>), // RFC 7889 (Picacho patch 0009); None: NIL
+ }
+ 
+ #[derive(Debug, Eq, PartialEq)]

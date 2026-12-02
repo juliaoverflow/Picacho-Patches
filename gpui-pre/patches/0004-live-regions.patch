@@ -1,0 +1,153 @@
+Live regions: aria_live, aria_atomic and aria_busy
+
+diff --git a/src/elements/div.rs b/src/elements/div.rs
+index 8950da8..b364905 100644
+--- a/src/elements/div.rs
++++ b/src/elements/div.rs
+@@ -1542,6 +1542,37 @@ pub trait StatefulInteractiveElement: InteractiveElement {
+         self
+     }
+ 
++    /// Make this element a live region (`aria-live`): assistive technology
++    /// announces it when it appears with a name, and again whenever its name
++    /// changes, without moving focus. [`accesskit::Live::Polite`] waits for
++    /// the screen reader to finish what it is saying; [`accesskit::Live::Assertive`]
++    /// interrupts it, for errors that need attention now.
++    ///
++    /// Descendants inherit the setting unless they set their own. A live
++    /// region is announced by its name: for a [`accesskit::Role::Label`], its
++    /// [`aria_value`][Self::aria_value]; otherwise its
++    /// [`aria_label`][Self::aria_label]. AccessKit raises the platform's event
++    /// (`NSAccessibilityAnnouncementRequestedNotification` on macOS, UIA's
++    /// `LiveRegionChanged` on Windows, AT-SPI's `Announcement` on Linux).
++    fn aria_live(mut self, live: accesskit::Live) -> Self {
++        self.interactivity().aria.live = Some(live);
++        self
++    }
++
++    /// Whether a live region is announced whole when part of it changes
++    /// (`aria-atomic`), rather than only the changed part.
++    fn aria_atomic(mut self, atomic: bool) -> Self {
++        self.interactivity().aria.atomic = Some(atomic);
++        self
++    }
++
++    /// Mark this element as being updated (`aria-busy`): assistive technology
++    /// holds back a live region's announcements until it is no longer busy.
++    fn aria_busy(mut self, busy: bool) -> Self {
++        self.interactivity().aria.busy = Some(busy);
++        self
++    }
++
+     /// Register a handler for an accessibility action on this element.
+     /// The handler is called when a screen reader requests the given action.
+     ///
+@@ -2215,6 +2246,9 @@ pub(crate) struct AriaProperties {
+     pub(crate) column_index: Option<usize>,
+     pub(crate) row_count: Option<usize>,
+     pub(crate) column_count: Option<usize>,
++    pub(crate) live: Option<accesskit::Live>,
++    pub(crate) atomic: Option<bool>,
++    pub(crate) busy: Option<bool>,
+ }
+ 
+ /// The interactivity struct. Powers all of the general-purpose
+@@ -3732,6 +3766,19 @@ impl Interactivity {
+         if let Some(count) = self.aria.column_count {
+             node.set_column_count(count);
+         }
++        if let Some(live) = self.aria.live {
++            node.set_live(live);
++        }
++        match self.aria.atomic {
++            Some(true) => node.set_live_atomic(),
++            Some(false) => node.clear_live_atomic(),
++            None => {}
++        }
++        match self.aria.busy {
++            Some(true) => node.set_busy(),
++            Some(false) => node.clear_busy(),
++            None => {}
++        }
+         if !self.click_listeners.is_empty() {
+             node.add_action(accesskit::Action::Click);
+         }
+@@ -5526,6 +5573,45 @@ mod tests {
+         assert_eq!(node.numeric_value_step(), Some(1.0));
+     }
+ 
++    #[test]
++    fn test_live_region_builders_write_live_atomic_and_busy() {
++        let mut element = div()
++            .id("announcer")
++            .role(accesskit::Role::Label)
++            .aria_value("Message sent")
++            .aria_live(accesskit::Live::Assertive)
++            .aria_atomic(true)
++            .aria_busy(true);
++        let mut node = accesskit::Node::new(accesskit::Role::Label);
++        element.interactivity().write_a11y_info(&mut node);
++        assert_eq!(node.live(), Some(accesskit::Live::Assertive));
++        assert!(node.is_live_atomic());
++        assert!(node.is_busy());
++        assert_eq!(node.value(), Some("Message sent"));
++
++        // Off again: false clears what a node had.
++        let mut element = div()
++            .id("announcer")
++            .aria_live(accesskit::Live::Polite)
++            .aria_atomic(false)
++            .aria_busy(false);
++        node.set_live_atomic();
++        node.set_busy();
++        element.interactivity().write_a11y_info(&mut node);
++        assert_eq!(node.live(), Some(accesskit::Live::Polite));
++        assert!(!node.is_live_atomic());
++        assert!(!node.is_busy());
++    }
++
++    #[test]
++    fn test_elements_without_live_settings_leave_them_unset() {
++        let mut node = accesskit::Node::new(accesskit::Role::Label);
++        Interactivity::default().write_a11y_info(&mut node);
++        assert_eq!(node.live(), None);
++        assert!(!node.is_live_atomic());
++        assert!(!node.is_busy());
++    }
++
+     /// Two focusable, clickable elements ("a" and "b") used to exercise the
+     /// Enter/Space -> synthesized click press/release pairing.
+     struct KeyboardActivationTest {
+diff --git a/src/gpui.rs b/src/gpui.rs
+index abd966d..f8d2d77 100644
+--- a/src/gpui.rs
++++ b/src/gpui.rs
+@@ -112,7 +112,7 @@ pub mod private {
+ #[cfg(any(target_os = "windows", target_os = "linux", target_family = "wasm"))]
+ pub use queue::{PriorityQueueReceiver, PriorityQueueSender};
+ 
+-pub use accesskit::{Action as AccessibleAction, Orientation, Role, Toggled};
++pub use accesskit::{Action as AccessibleAction, Live, Orientation, Role, Toggled};
+ pub use action::*;
+ pub use anyhow::Result;
+ pub use app::*;
+diff --git a/src/window/a11y/debug.rs b/src/window/a11y/debug.rs
+index ae98aa5..e013d09 100644
+--- a/src/window/a11y/debug.rs
++++ b/src/window/a11y/debug.rs
+@@ -271,6 +271,15 @@ fn node_to_json(
+     if let Some(v) = node.orientation() {
+         aria.insert("orientation".into(), json!(format!("{v:?}")));
+     }
++    if let Some(v) = node.live() {
++        aria.insert("live".into(), json!(format!("{v:?}")));
++    }
++    if node.is_live_atomic() {
++        aria.insert("atomic".into(), json!(true));
++    }
++    if node.is_busy() {
++        aria.insert("busy".into(), json!(true));
++    }
+ 
+     // Numeric properties.
+     if let Some(v) = node.numeric_value() {

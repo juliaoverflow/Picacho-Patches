@@ -1,0 +1,265 @@
+Nested synthetic accessibility nodes; test windows act as a screen reader
+
+diff --git a/src/app/test_context.rs b/src/app/test_context.rs
+index df3cce6..1b848ad 100644
+--- a/src/app/test_context.rs
++++ b/src/app/test_context.rs
+@@ -1028,6 +1028,39 @@ impl VisualTestContext {
+         self.simulate_window_resize(self.window, size)
+     }
+ 
++    /// Simulates assistive technology (a screen reader) connecting to this
++    /// window: the next frames build its accessibility tree.
++    pub fn simulate_a11y_activation(&mut self) {
++        self.cx.test_window(self.window).simulate_a11y_activation();
++        self.run_until_parked();
++    }
++
++    /// Simulates assistive technology disconnecting from this window.
++    pub fn simulate_a11y_deactivation(&mut self) {
++        self.cx
++            .test_window(self.window)
++            .simulate_a11y_deactivation();
++        self.run_until_parked();
++    }
++
++    /// Simulates assistive technology requesting `action` of the node `target`.
++    pub fn simulate_a11y_action(
++        &mut self,
++        target: accesskit::NodeId,
++        action: accesskit::Action,
++        data: Option<accesskit::ActionData>,
++    ) {
++        self.cx
++            .test_window(self.window)
++            .simulate_a11y_action(accesskit::ActionRequest {
++                action,
++                target_tree: accesskit::TreeId::ROOT,
++                target_node: target,
++                data,
++            });
++        self.run_until_parked();
++    }
++
+     /// Simulates a change in whether the platform is presenting this window.
+     pub fn simulate_visibility_change(&self, visibility: WindowVisibility) {
+         self.simulate_window_visibility_change(self.window, visibility);
+diff --git a/src/platform/test/window.rs b/src/platform/test/window.rs
+index 32b2304..2d542da 100644
+--- a/src/platform/test/window.rs
++++ b/src/platform/test/window.rs
+@@ -65,6 +65,9 @@ pub(crate) struct TestWindowState {
+     decorations: Decorations,
+     external_drag_files: Vec<(PathBuf, bool)>,
+     start_external_drag_result: bool,
++    /// The accessibility adapter's callbacks, for tests to act as a screen
++    /// reader (`simulate_a11y_activation`, `simulate_a11y_action`).
++    a11y_callbacks: Option<Arc<crate::A11yCallbacks>>,
+ }
+ 
+ #[derive(Clone)]
+@@ -147,6 +150,7 @@ impl TestWindow {
+             decorations: Decorations::default(),
+             external_drag_files: Vec::new(),
+             start_external_drag_result: false,
++            a11y_callbacks: None,
+         })))
+     }
+     pub fn simulate_close(&self) {
+@@ -179,6 +183,32 @@ impl TestWindow {
+         self.0.lock().frame_scheduled
+     }
+ 
++    /// Simulates assistive technology (a screen reader) connecting: from the
++    /// next frame on, the window builds its accessibility tree, which
++    /// `Window::debug_a11y_tree_json` shows.
++    pub fn simulate_a11y_activation(&self) {
++        let callbacks = self.0.lock().a11y_callbacks.clone();
++        if let Some(callbacks) = callbacks {
++            let _ = (callbacks.activation)();
++        }
++    }
++
++    /// Simulates assistive technology disconnecting.
++    pub fn simulate_a11y_deactivation(&self) {
++        let callbacks = self.0.lock().a11y_callbacks.clone();
++        if let Some(callbacks) = callbacks {
++            (callbacks.deactivation)();
++        }
++    }
++
++    /// Simulates assistive technology requesting an action of a node.
++    pub fn simulate_a11y_action(&self, request: accesskit::ActionRequest) {
++        let callbacks = self.0.lock().a11y_callbacks.clone();
++        if let Some(callbacks) = callbacks {
++            (callbacks.action)(request);
++        }
++    }
++
+     pub fn simulate_visibility_change(&self, visibility: WindowVisibility) {
+         let callback = {
+             let mut state = self.0.lock();
+@@ -379,6 +409,10 @@ impl TestWindow {
+ }
+ 
+ impl PlatformWindow for TestWindow {
++    fn a11y_init(&self, callbacks: crate::A11yCallbacks) {
++        self.0.lock().a11y_callbacks = Some(Arc::new(callbacks));
++    }
++
+     fn visual_viewport_bounds(&self) -> Bounds<Pixels> {
+         let state = self.0.lock();
+         state
+diff --git a/src/window/a11y.rs b/src/window/a11y.rs
+index 5b63821..448ced9 100644
+--- a/src/window/a11y.rs
++++ b/src/window/a11y.rs
+@@ -304,6 +304,9 @@ impl A11y {
+ pub struct A11ySubtreeBuilder<'a> {
+     parent_id: NodeId,
+     nodes: &'a mut A11yNodeBuilder,
++    /// Where each synthetic node pushed by this builder sits in
++    /// `nodes.all_nodes`, so that [`Self::push_child_of`] can nest under it.
++    pushed: FxHashMap<NodeId, usize>,
+     /// Provenance of the real element whose `a11y_synthetic_children` is
+     /// running.
+     #[cfg(debug_assertions)]
+@@ -315,6 +318,7 @@ impl<'a> A11ySubtreeBuilder<'a> {
+         Self {
+             parent_id,
+             nodes,
++            pushed: FxHashMap::default(),
+             #[cfg(debug_assertions)]
+             creator: debug::NodeCreator::default(),
+         }
+@@ -345,21 +349,53 @@ impl<'a> A11ySubtreeBuilder<'a> {
+     /// in which case the node is discarded.
+     pub fn push_child(&mut self, id: NodeId, node: accesskit::Node) -> bool {
+         let pushed = self.nodes.push_leaf(id, node);
+-        #[cfg(debug_assertions)]
+         if pushed {
+-            self.nodes.record_node_info(
+-                id,
+-                debug::NodeDebugInfo {
+-                    synthetic: true,
+-                    view: self.creator.view,
+-                    element_id: self.creator.element_id.clone(),
+-                    source_location: self.creator.source_location,
+-                },
++            self.record(id);
++        }
++        pushed
++    }
++
++    /// Append a synthetic node as the last child of `parent`, which is either
++    /// this element's node or a synthetic node pushed earlier by this same
++    /// builder ([`Self::push_child`] or `push_child_of`). This lets one
++    /// element present a nested structure (for example a document's lists,
++    /// tables and their cells), parents pushed before their children.
++    ///
++    /// Returns `false`, discarding the node, if `parent` is neither, or if a
++    /// node with this id is already present in the tree.
++    pub fn push_child_of(&mut self, parent: NodeId, id: NodeId, node: accesskit::Node) -> bool {
++        if parent == self.parent_id {
++            return self.push_child(id, node);
++        }
++        let Some(&index) = self.pushed.get(&parent) else {
++            debug_assert!(
++                false,
++                "push_child_of: {parent:?} is not a node pushed by this builder"
+             );
++            return false;
++        };
++        let pushed = self.nodes.push_nested_leaf(index, id, node);
++        if pushed {
++            self.record(id);
+         }
+         pushed
+     }
+ 
++    /// Remembers where the synthetic node just pushed is.
++    fn record(&mut self, id: NodeId) {
++        self.pushed.insert(id, self.nodes.all_nodes.len() - 1);
++        #[cfg(debug_assertions)]
++        self.nodes.record_node_info(
++            id,
++            debug::NodeDebugInfo {
++                synthetic: true,
++                view: self.creator.view,
++                element_id: self.creator.element_id.clone(),
++                source_location: self.creator.source_location,
++            },
++        );
++    }
++
+     /// A mutable reference to the parent node.
+     pub fn parent_node(&mut self) -> &mut accesskit::Node {
+         self.nodes
+@@ -456,6 +492,19 @@ impl A11yNodeBuilder {
+         true
+     }
+ 
++    /// Add a leaf node as the last child of the finished node at `index` in
++    /// `all_nodes` (a synthetic node pushed earlier this frame).
++    ///
++    /// Returns `true` if the node was successfully pushed.
++    fn push_nested_leaf(&mut self, index: usize, id: NodeId, node: accesskit::Node) -> bool {
++        if index >= self.all_nodes.len() || !self.can_push(id) {
++            return false;
++        }
++        self.all_nodes[index].1.push_child(id);
++        self.all_nodes.push((id, node));
++        true
++    }
++
+     pub(crate) fn current_node_mut(&mut self) -> Option<&mut accesskit::Node> {
+         self.nodes_stack.last_mut()
+     }
+@@ -879,6 +928,47 @@ mod tests {
+         a11y.nodes.pop(); // container
+     }
+ 
++    #[test]
++    fn synthetic_children_nest() {
++        use super::A11ySubtreeBuilder;
++        let mut builder = new_builder();
++        let element = NodeId(1);
++        assert!(builder.push(element, test_node()));
++        let (list, item, text, other) = (NodeId(2), NodeId(3), NodeId(4), NodeId(5));
++        {
++            let mut sub = A11ySubtreeBuilder::new(element, &mut builder);
++            assert!(sub.push_child(list, test_node()));
++            assert!(sub.push_child_of(list, item, test_node()));
++            assert!(sub.push_child_of(item, text, test_node()));
++            assert!(sub.push_child_of(element, other, test_node()));
++        }
++        builder.pop(); // element
++        let update = builder.finalize();
++        let children = |id: NodeId| -> Vec<NodeId> {
++            update
++                .nodes
++                .iter()
++                .find(|(n, _)| *n == id)
++                .map(|(_, node)| node.children().to_vec())
++                .unwrap()
++        };
++        assert_eq!(children(element), [list, other]);
++        assert_eq!(children(list), [item]);
++        assert_eq!(children(item), [text]);
++        assert!(children(text).is_empty());
++    }
++
++    #[test]
++    #[cfg_attr(debug_assertions, should_panic(expected = "not a node pushed"))]
++    fn synthetic_children_nest_only_under_their_own() {
++        use super::A11ySubtreeBuilder;
++        let mut builder = new_builder();
++        assert!(builder.push(NodeId(1), test_node()));
++        let mut sub = A11ySubtreeBuilder::new(NodeId(1), &mut builder);
++        // Not pushed by this builder: refused.
++        assert!(!sub.push_child_of(NodeId(9), NodeId(2), test_node()));
++    }
++
+     // Node A is focused; node C (a child of the unfocused node B) claims the
+     // active descendant. The final tree must still report A as focused.
+     #[test]

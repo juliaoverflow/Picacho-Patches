@@ -1,0 +1,2931 @@
+Right-to-left layouts (LayoutDirection, mirrored) and bidirectional text (wrapped in the text's order, rows reordered for display)
+
+diff --git a/Cargo.toml b/Cargo.toml
+index b37d3f9..0ed9992 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -558,6 +558,9 @@ version = "0.11"
+ [dependencies.ttf-parser]
+ version = "0.25"
+ 
++[dependencies.unicode-bidi]
++version = "0.3.18"
++
+ [dependencies.unicode-segmentation]
+ version = "1.10"
+ 
+diff --git a/src/app.rs b/src/app.rs
+index 9e64eae..6ec4b51 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -42,6 +42,7 @@ pub use visual_test_context::*;
+ 
+ #[cfg(any(feature = "inspector", debug_assertions))]
+ use crate::InspectorElementRegistry;
++use crate::LayoutDirection;
+ use crate::asset_cache::CachedLoad;
+ use crate::subscription::SingleSubscriberSet;
+ use crate::{
+@@ -975,6 +976,7 @@ pub struct App {
+     pub(crate) mode: GpuiMode,
+     pub(crate) cursor_hide_mode: CursorHideMode,
+     pub(crate) reduce_motion: bool,
++    pub(crate) layout_direction: LayoutDirection,
+     /// Origin of the shared clock that phase-locks synced repeating animations.
+     pub(crate) synced_animation_epoch: Instant,
+     power_mode: PowerMode,
+@@ -1093,6 +1095,7 @@ impl App {
+                 quitting: false,
+                 cursor_hide_mode: CursorHideMode::default(),
+                 reduce_motion: false,
++                layout_direction: LayoutDirection::default(),
+                 synced_animation_epoch,
+                 power_mode,
+                 accessibility_force_disabled: false,
+@@ -1421,6 +1424,22 @@ impl App {
+         }
+     }
+ 
++    /// The direction windows lay their elements out in: see
++    /// [`LayoutDirection`]. Left to right unless set.
++    pub fn layout_direction(&self) -> LayoutDirection {
++        self.layout_direction
++    }
++
++    /// Lays every window out in `direction` from its next frame (elements
++    /// can choose their own with [`Styled::layout_direction`]). Set it from
++    /// the language the interface is shown in.
++    pub fn set_layout_direction(&mut self, direction: LayoutDirection) {
++        if self.layout_direction != direction {
++            self.layout_direction = direction;
++            self.refresh_windows();
++        }
++    }
++
+     /// Schedules all windows in the application to be redrawn. This can be called
+     /// multiple times in an update cycle and still result in a single redraw.
+     pub fn refresh_windows(&mut self) {
+diff --git a/src/color.rs b/src/color.rs
+index 3bd893f..574f894 100644
+--- a/src/color.rs
++++ b/src/color.rs
+@@ -855,6 +855,18 @@ pub fn solid_background(color: impl Into<Hsla>) -> Background {
+     }
+ }
+ 
++impl Background {
++    /// This background as drawn in a right-to-left layout: a linear
++    /// gradient's angle is mirrored (a gradient running to the right runs
++    /// to the left); other backgrounds are symmetric.
++    pub fn mirror_horizontally(&mut self) {
++        if self.tag == BackgroundTag::LinearGradient {
++            self.gradient_angle_or_pattern_height =
++                (360. - self.gradient_angle_or_pattern_height).rem_euclid(360.);
++        }
++    }
++}
++
+ /// Creates a LinearGradient background color.
+ ///
+ /// The gradient line's angle of direction. A value of `0.` is equivalent to top; increasing values rotate clockwise from there.
+diff --git a/src/elements/anchored.rs b/src/elements/anchored.rs
+index 63a07b0..54a3169 100644
+--- a/src/elements/anchored.rs
++++ b/src/elements/anchored.rs
+@@ -165,17 +165,40 @@ impl Element for Anchored {
+             .reduce(|acc, bounds| acc.union(&bounds))
+             .unwrap();
+ 
+-        let anchor_position = match self.placement {
++        // Right to left, the element is placed as the mirror image of where
++        // it would be left to right: a dropdown's left edge under its
++        // button's left edge has its right edge under the button's right,
++        // and a submenu opens to the left of its row.
++        let rtl = window.layout_direction().is_rtl();
++        let (self_anchor, self_placement, self_offset) = if rtl {
++            let placement = match self.placement {
++                Placement::Attached { target, corner } => Placement::Attached {
++                    target,
++                    corner: corner.other_side_along(Axis::Horizontal),
++                },
++                placement => placement,
++            };
++            (
++                self.anchor.other_side_along(Axis::Horizontal),
++                placement,
++                self.offset.map(|offset| point(-offset.x, offset.y)),
++            )
++        } else {
++            (self.anchor, self.placement, self.offset)
++        };
++
++        let anchor_position = match self_placement {
+             Placement::InPlace => None,
+             Placement::At(position) => Some(position),
+             Placement::Attached { target, corner } => Some(target.corner(corner)),
+         };
+         let (origin, mut desired) = self.position_mode.get_position_and_bounds(
+             anchor_position,
+-            self.anchor,
++            self_anchor,
+             children_bounds.size,
+             bounds,
+-            self.offset,
++            self_offset,
++            rtl,
+         );
+ 
+         let limits = Bounds {
+@@ -183,7 +206,7 @@ impl Element for Anchored {
+             size: window.viewport_size(),
+         };
+ 
+-        if let Placement::Attached { target, mut corner } = self.placement {
++        if let Placement::Attached { target, mut corner } = self_placement {
+             // Compare against the window edges, not the snap margin, so an element that
+             // already fits doesn't move. The client inset doesn't count as room either,
+             // since on Linux it's the window's transparent shadow.
+@@ -198,8 +221,8 @@ impl Element for Anchored {
+                         + (bounds.bottom() - visible.bottom()).max(px(0.))
+                 }
+             };
+-            let mut anchor = self.anchor;
+-            let mut offset = self.offset.unwrap_or_default();
++            let mut anchor = self_anchor;
++            let mut offset = self_offset.unwrap_or_default();
+             for axis in [Axis::Horizontal, Axis::Vertical] {
+                 let corner_side = side_along(corner, axis);
+                 let is_outside_target = corner_side != Ordering::Equal
+@@ -221,6 +244,7 @@ impl Element for Anchored {
+                     children_bounds.size,
+                     bounds,
+                     Some(flipped_offset),
++                    rtl,
+                 );
+                 if overflow_along(flipped, axis) < overflow {
+                     corner = flipped_corner;
+@@ -230,7 +254,7 @@ impl Element for Anchored {
+                 }
+             }
+         } else if self.fit_mode == AnchoredFitMode::SwitchAnchor {
+-            let mut anchor = self.anchor;
++            let mut anchor = self_anchor;
+ 
+             if desired.left() < limits.left() || desired.right() > limits.right() {
+                 let switched = Bounds::from_anchor_and_size(
+@@ -345,6 +369,10 @@ pub enum AnchoredPositionMode {
+ }
+ 
+ impl AnchoredPositionMode {
++    /// Where the element goes, its `anchor` corner at `anchor_position`
++    /// (by default, where it is laid out). Right to left (`rtl`), where it
++    /// is laid out starts at its top right corner, and positions relative
++    /// to it (`Local`) are measured from there leftwards.
+     fn get_position_and_bounds(
+         &self,
+         anchor_position: Option<Point<Pixels>>,
+@@ -352,22 +380,30 @@ impl AnchoredPositionMode {
+         size: Size<Pixels>,
+         bounds: Bounds<Pixels>,
+         offset: Option<Point<Pixels>>,
++        rtl: bool,
+     ) -> (Point<Pixels>, Bounds<Pixels>) {
+         let offset = offset.unwrap_or_default();
++        let laid_out = if rtl {
++            bounds.top_right()
++        } else {
++            bounds.origin
++        };
+ 
+         match self {
+             AnchoredPositionMode::Window => {
+-                let anchor_position = anchor_position.unwrap_or(bounds.origin);
++                let anchor_position = anchor_position.unwrap_or(laid_out);
+                 let bounds = Bounds::from_anchor_and_size(anchor, anchor_position + offset, size);
+                 (anchor_position, bounds)
+             }
+             AnchoredPositionMode::Local => {
+                 let anchor_position = anchor_position.unwrap_or_default();
+-                let bounds = Bounds::from_anchor_and_size(
+-                    anchor,
+-                    bounds.origin + anchor_position + offset,
+-                    size,
+-                );
++                let relative = if rtl {
++                    point(-anchor_position.x, anchor_position.y)
++                } else {
++                    anchor_position
++                };
++                let bounds =
++                    Bounds::from_anchor_and_size(anchor, laid_out + relative + offset, size);
+                 (anchor_position, bounds)
+             }
+         }
+diff --git a/src/elements/div.rs b/src/elements/div.rs
+index 754a975..8950da8 100644
+--- a/src/elements/div.rs
++++ b/src/elements/div.rs
+@@ -2447,7 +2447,8 @@ impl Interactivity {
+             |element_state, window| {
+                 let mut element_state =
+                     element_state.map(|element_state| element_state.unwrap_or_default());
+-                let style = self.compute_style_internal(None, element_state.as_mut(), window, cx);
++                let mut style =
++                    self.compute_style_internal(None, element_state.as_mut(), window, cx);
+ 
+                 if let Some(element_state) = element_state.as_mut() {
+                     if let Some(clicked_state) = element_state.clicked_state.as_ref() {
+@@ -2474,24 +2475,29 @@ impl Interactivity {
+                     }
+                 }
+ 
+-                window.with_text_style(style.text_style().cloned(), |window| {
+-                    window.with_content_mask(
+-                        style.overflow_mask(bounds, window.rem_size()),
+-                        |window| {
+-                            let hitbox = if self.should_insert_hitbox(&style, window, cx) {
+-                                Some(window.insert_hitbox(bounds, self.hitbox_behavior))
+-                            } else {
+-                                None
+-                            };
++                window.with_layout_direction(style.layout_direction, |window| {
++                    if window.layout_direction().is_rtl() {
++                        style.mirror_horizontally();
++                    }
++                    window.with_text_style(style.text_style().cloned(), |window| {
++                        window.with_content_mask(
++                            style.overflow_mask(bounds, window.rem_size()),
++                            |window| {
++                                let hitbox = if self.should_insert_hitbox(&style, window, cx) {
++                                    Some(window.insert_hitbox(bounds, self.hitbox_behavior))
++                                } else {
++                                    None
++                                };
+ 
+-                            let scroll_offset =
+-                                self.clamp_scroll_position(bounds, &style, window, cx);
+-                            let result = window.with_element_opacity(style.opacity, |window| {
+-                                f(&style, scroll_offset, hitbox, window, cx)
+-                            });
+-                            (result, element_state)
+-                        },
+-                    )
++                                let scroll_offset =
++                                    self.clamp_scroll_position(bounds, &style, window, cx);
++                                let result = window.with_element_opacity(style.opacity, |window| {
++                                    f(&style, scroll_offset, hitbox, window, cx)
++                                });
++                                (result, element_state)
++                            },
++                        )
++                    })
+                 })
+             },
+         )
+@@ -2587,12 +2593,17 @@ impl Interactivity {
+                 scroll_offset.y = scroll_offset.y.clamp(-scroll_max.y, px(0.));
+             }
+ 
++            let right_to_left = window.layout_direction().is_rtl();
+             if let Some(mut scroll_handle_state) = tracked_scroll_handle {
+                 scroll_handle_state.max_offset = scroll_max;
+                 scroll_handle_state.bounds = bounds;
++                scroll_handle_state.right_to_left = right_to_left;
+             }
+ 
+-            *scroll_offset
++            // The offset is from the content's start: its right edge in a
++            // right-to-left box, whose content overflows to the left and so
++            // moves right as it scrolls.
++            mirror_scroll_offset(*scroll_offset, right_to_left)
+         } else {
+             Point::default()
+         }
+@@ -2623,7 +2634,8 @@ impl Interactivity {
+                 let mut element_state =
+                     element_state.map(|element_state| element_state.unwrap_or_default());
+ 
+-                let style = self.compute_style_internal(hitbox, element_state.as_mut(), window, cx);
++                let mut style =
++                    self.compute_style_internal(hitbox, element_state.as_mut(), window, cx);
+ 
+                 #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
+                 if let Some(debug_selector) = &self.debug_selector {
+@@ -2643,94 +2655,106 @@ impl Interactivity {
+                     tab_group = self.tab_index;
+                 }
+ 
+-                window.with_element_opacity(style.opacity, |window| {
+-                    style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
+-                        window.with_text_style(style.text_style().cloned(), |window| {
+-                            window.with_content_mask(
+-                                style.overflow_mask(bounds, window.rem_size()),
+-                                |window| {
+-                                    window.with_tab_group(tab_group, |window| {
+-                                        // Register the container's own focus handle *inside* its
+-                                        // tab group, so that focusing the container and then
+-                                        // calling `focus_next` descends into this group's first
+-                                        // item. Inserting it before `with_tab_group` would give the
+-                                        // container a shallower tab path than its children; with
+-                                        // sibling groups every container would then sort ahead of
+-                                        // every item, and `focus_next` from a container would jump
+-                                        // to the first item in the whole window instead of its own.
+-                                        if let Some(focus_handle) = &self.tracked_focus_handle {
+-                                            window.next_frame.tab_stops.insert(focus_handle);
+-                                        }
+-                                        if let Some(hitbox) = hitbox {
+-                                            #[cfg(debug_assertions)]
+-                                            self.paint_debug_info(
+-                                                global_id, hitbox, &style, window, cx,
+-                                            );
+-
+-                                            if let Some(drag) = cx.active_drag.as_ref() {
+-                                                if let Some(mouse_cursor) = drag.cursor_style {
+-                                                    window.set_window_cursor_style(mouse_cursor);
++                window.with_layout_direction(style.layout_direction, |window| {
++                    if window.layout_direction().is_rtl() {
++                        style.mirror_horizontally();
++                    }
++                    window.with_element_opacity(style.opacity, |window| {
++                        style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
++                            window.with_text_style(style.text_style().cloned(), |window| {
++                                window.with_content_mask(
++                                    style.overflow_mask(bounds, window.rem_size()),
++                                    |window| {
++                                        window.with_tab_group(tab_group, |window| {
++                                            // Register the container's own focus handle *inside* its
++                                            // tab group, so that focusing the container and then
++                                            // calling `focus_next` descends into this group's first
++                                            // item. Inserting it before `with_tab_group` would give the
++                                            // container a shallower tab path than its children; with
++                                            // sibling groups every container would then sort ahead of
++                                            // every item, and `focus_next` from a container would jump
++                                            // to the first item in the whole window instead of its own.
++                                            if let Some(focus_handle) = &self.tracked_focus_handle {
++                                                window.next_frame.tab_stops.insert(focus_handle);
++                                            }
++                                            if let Some(hitbox) = hitbox {
++                                                #[cfg(debug_assertions)]
++                                                self.paint_debug_info(
++                                                    global_id, hitbox, &style, window, cx,
++                                                );
++
++                                                if let Some(drag) = cx.active_drag.as_ref() {
++                                                    if let Some(mouse_cursor) = drag.cursor_style {
++                                                        window
++                                                            .set_window_cursor_style(mouse_cursor);
++                                                    }
++                                                } else {
++                                                    if let Some(mouse_cursor) = style.mouse_cursor {
++                                                        window
++                                                            .set_cursor_style(mouse_cursor, hitbox);
++                                                    }
+                                                 }
+-                                            } else {
+-                                                if let Some(mouse_cursor) = style.mouse_cursor {
+-                                                    window.set_cursor_style(mouse_cursor, hitbox);
++
++                                                if let Some(group) = self.group.clone() {
++                                                    GroupHitboxes::push(group, hitbox.id, cx);
+                                                 }
+-                                            }
+ 
+-                                            if let Some(group) = self.group.clone() {
+-                                                GroupHitboxes::push(group, hitbox.id, cx);
+-                                            }
++                                                if let Some(area) = self.window_control {
++                                                    window.insert_window_control_hitbox(
++                                                        area,
++                                                        hitbox.clone(),
++                                                    );
++                                                }
+ 
+-                                            if let Some(area) = self.window_control {
+-                                                window.insert_window_control_hitbox(
+-                                                    area,
+-                                                    hitbox.clone(),
++                                                self.paint_mouse_listeners(
++                                                    hitbox,
++                                                    element_state.as_mut(),
++                                                    window,
++                                                    cx,
++                                                );
++                                                self.paint_scroll_listener(
++                                                    hitbox, &style, window, cx,
+                                                 );
+                                             }
+ 
+-                                            self.paint_mouse_listeners(
+-                                                hitbox,
+-                                                element_state.as_mut(),
+-                                                window,
+-                                                cx,
+-                                            );
+-                                            self.paint_scroll_listener(hitbox, &style, window, cx);
+-                                        }
+-
+-                                        self.paint_keyboard_listeners(window, cx);
+-
+-                                        if window.a11y.is_active() {
+-                                            if let Some(global_id) = global_id {
+-                                                if !self.a11y_action_listeners.is_empty() {
+-                                                    let node_id = global_id.accesskit_node_id();
+-                                                    for (action, listener) in
+-                                                        self.a11y_action_listeners.drain(..)
+-                                                    {
+-                                                        window.on_a11y_action(
+-                                                            node_id, action, listener,
+-                                                        );
++                                            self.paint_keyboard_listeners(window, cx);
++
++                                            if window.a11y.is_active() {
++                                                if let Some(global_id) = global_id {
++                                                    if !self.a11y_action_listeners.is_empty() {
++                                                        let node_id = global_id.accesskit_node_id();
++                                                        for (action, listener) in
++                                                            self.a11y_action_listeners.drain(..)
++                                                        {
++                                                            window.on_a11y_action(
++                                                                node_id, action, listener,
++                                                            );
++                                                        }
+                                                     }
+                                                 }
+                                             }
+-                                        }
+-
+-                                        f(&style, window, cx);
+ 
+-                                        if let Some(_hitbox) = hitbox {
+-                                            #[cfg(any(feature = "inspector", debug_assertions))]
+-                                            window.insert_inspector_hitbox(
+-                                                _hitbox.id,
+-                                                _inspector_id,
+-                                                cx,
+-                                            );
++                                            f(&style, window, cx);
++
++                                            if let Some(_hitbox) = hitbox {
++                                                #[cfg(any(
++                                                    feature = "inspector",
++                                                    debug_assertions
++                                                ))]
++                                                window.insert_inspector_hitbox(
++                                                    _hitbox.id,
++                                                    _inspector_id,
++                                                    cx,
++                                                );
+ 
+-                                            if let Some(group) = self.group.as_ref() {
+-                                                GroupHitboxes::pop(group, cx);
++                                                if let Some(group) = self.group.as_ref() {
++                                                    GroupHitboxes::pop(group, cx);
++                                                }
+                                             }
+-                                        }
+-                                    })
+-                                },
+-                            );
++                                        })
++                                    },
++                                );
++                            });
+                         });
+                     });
+                 });
+@@ -3445,6 +3469,7 @@ impl Interactivity {
+             let line_height = window.line_height();
+             let hitbox = hitbox.clone();
+             let current_view = window.current_view();
++            let right_to_left = window.layout_direction().is_rtl();
+             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
+                     let mut scroll_offset = scroll_offset.borrow_mut();
+@@ -3486,7 +3511,14 @@ impl Interactivity {
+                         }
+                     }
+                     scroll_offset.y += delta_y;
+-                    scroll_offset.x += delta_x;
++                    // Offsets count from the content's start, on the right
++                    // of a right-to-left box: content moved right (a
++                    // positive delta) is scrolled back toward its start.
++                    if right_to_left {
++                        scroll_offset.x -= delta_x;
++                    } else {
++                        scroll_offset.x += delta_x;
++                    }
+                     if *scroll_offset != old_scroll_offset {
+                         cx.notify(current_view);
+                     }
+@@ -4325,6 +4357,20 @@ struct ScrollHandleState {
+     scroll_to_bottom: bool,
+     overflow: Point<Overflow>,
+     active_item: Option<ScrollActiveItem>,
++    /// Whether the element is laid out right to left, its offset counted
++    /// from its content's right edge (see [`ScrollHandle::offset`]).
++    right_to_left: bool,
++}
++
++/// How far a scroll `offset` (counted from the content's start) moves the
++/// content: right to left, the content starts on the right and moves right
++/// as it scrolls.
++pub(crate) fn mirror_scroll_offset(offset: Point<Pixels>, right_to_left: bool) -> Point<Pixels> {
++    if right_to_left {
++        point(-offset.x, offset.y)
++    } else {
++        offset
++    }
+ }
+ 
+ #[derive(Default, Debug, Clone, Copy)]
+@@ -4358,7 +4404,10 @@ impl ScrollHandle {
+         Self(Rc::default())
+     }
+ 
+-    /// Get the current scroll offset.
++    /// Get the current scroll offset: how far the content has scrolled
++    /// from its start, as a negative distance. In a right-to-left element
++    /// the start is the content's right edge, and a horizontal offset of
++    /// `-x` moves the content `x` to the right.
+     pub fn offset(&self) -> Point<Pixels> {
+         *self.0.borrow().offset.borrow()
+     }
+@@ -4469,15 +4518,24 @@ impl ScrollHandle {
+                 }
+ 
+                 if state.overflow.x == Overflow::Scroll {
++                    // Worked out as the content moves, then counted from
++                    // its start (`mirror_scroll_offset`).
++                    let rtl = state.right_to_left;
++                    let mut shift = mirror_scroll_offset(*scroll_offset, rtl).x;
+                     let child_width = bounds.size.width;
+                     let viewport_width = state.bounds.size.width;
+                     if child_width > viewport_width {
+-                        scroll_offset.x = state.bounds.left() - bounds.left();
+-                    } else if bounds.left() + scroll_offset.x < state.bounds.left() {
+-                        scroll_offset.x = state.bounds.left() - bounds.left();
+-                    } else if bounds.right() + scroll_offset.x > state.bounds.right() {
+-                        scroll_offset.x = state.bounds.right() - bounds.right();
++                        shift = if rtl {
++                            state.bounds.right() - bounds.right()
++                        } else {
++                            state.bounds.left() - bounds.left()
++                        };
++                    } else if bounds.left() + shift < state.bounds.left() {
++                        shift = state.bounds.left() - bounds.left();
++                    } else if bounds.right() + shift > state.bounds.right() {
++                        shift = state.bounds.right() - bounds.right();
+                     }
++                    scroll_offset.x = if rtl { -shift } else { shift };
+                 }
+                 None
+             }
+diff --git b/src/elements/layout_direction_tests.rs b/src/elements/layout_direction_tests.rs
+new file mode 100644
+index 0000000..cefb637
+--- /dev/null
++++ b/src/elements/layout_direction_tests.rs
+@@ -0,0 +1,244 @@
++//! Right-to-left layouts: mirrored boxes, the direction elements see, and
++//! the things that follow it (scrolling, anchored elements, styles).
++
++use crate::{
++    AnyElement, App, Bounds, Context, Corners, InteractiveElement as _, IntoElement,
++    LayoutDirection, ParentElement as _, Pixels, Render, ScrollHandle,
++    StatefulInteractiveElement as _, Style, Styled as _, TestAppContext, Window, anchored, canvas,
++    deferred, div, point, px, size,
++};
++use std::{cell::RefCell, rc::Rc};
++
++type Seen = Rc<RefCell<Vec<(Bounds<Pixels>, LayoutDirection)>>>;
++
++/// A box `width` wide and 10 tall that notes where it was placed and the
++/// direction it was drawn in.
++fn probe(seen: &Seen, width: f32) -> impl IntoElement {
++    let seen = seen.clone();
++    div().w(px(width)).h(px(10.)).flex_shrink_0().child(
++        canvas(
++            move |bounds, window, _| {
++                seen.borrow_mut().push((bounds, window.layout_direction()));
++            },
++            |_, _, _, _| {},
++        )
++        .size_full(),
++    )
++}
++
++fn draw(
++    cx: &mut TestAppContext,
++    direction: LayoutDirection,
++    build: impl FnOnce(&mut Window, &mut App) -> AnyElement,
++) {
++    cx.update(|cx| cx.set_layout_direction(direction));
++    cx.add_empty_window()
++        .draw(point(px(0.), px(0.)), size(px(100.), px(100.)), build);
++}
++
++/// A window's view showing what `build` makes, 100 pixels square.
++struct Harness(Box<dyn Fn() -> AnyElement>);
++
++impl Render for Harness {
++    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++        div().w(px(100.)).h(px(100.)).child((self.0)())
++    }
++}
++
++fn draw_in_view(
++    cx: &mut TestAppContext,
++    direction: LayoutDirection,
++    build: impl Fn() -> AnyElement + 'static,
++) {
++    cx.update(|cx| cx.set_layout_direction(direction));
++    cx.add_window_view(move |_, _| Harness(Box::new(build)));
++}
++
++fn row(seen: &Seen) -> AnyElement {
++    div()
++        .w(px(100.))
++        .flex()
++        .pl(px(10.))
++        .gap(px(5.))
++        .child(probe(seen, 20.))
++        .child(probe(seen, 30.))
++        .into_any_element()
++}
++
++#[crate::test]
++fn left_to_right_rows_are_unchanged(cx: &mut TestAppContext) {
++    let seen = Seen::default();
++    draw(cx, LayoutDirection::LeftToRight, |_, _| row(&seen));
++    let seen = seen.borrow();
++    assert_eq!(seen[0].0.origin.x, px(10.));
++    assert_eq!(seen[1].0.origin.x, px(35.));
++    assert!(seen.iter().all(|(_, d)| *d == LayoutDirection::LeftToRight));
++}
++
++#[crate::test]
++fn right_to_left_rows_are_mirrored(cx: &mut TestAppContext) {
++    let seen = Seen::default();
++    draw(cx, LayoutDirection::RightToLeft, |_, _| row(&seen));
++    let seen = seen.borrow();
++    // The first child is the rightmost, the left padding on the right.
++    assert_eq!(seen[0].0.origin.x, px(70.));
++    assert_eq!(seen[0].0.size.width, px(20.));
++    assert_eq!(seen[1].0.origin.x, px(35.));
++    assert!(seen.iter().all(|(_, d)| *d == LayoutDirection::RightToLeft));
++}
++
++#[crate::test]
++fn an_element_can_keep_left_to_right_in_a_right_to_left_window(cx: &mut TestAppContext) {
++    let seen = Seen::default();
++    draw(cx, LayoutDirection::RightToLeft, |_, _| {
++        div()
++            .w(px(100.))
++            .flex()
++            .child(probe(&seen, 20.))
++            .child(
++                div()
++                    .layout_ltr()
++                    .w(px(60.))
++                    .flex()
++                    .child(probe(&seen, 10.))
++                    .child(probe(&seen, 10.)),
++            )
++            .into_any_element()
++    });
++    let seen = seen.borrow();
++    assert_eq!(seen[0].0.origin.x, px(80.));
++    assert_eq!(seen[0].1, LayoutDirection::RightToLeft);
++    // The island sits mirrored (from 20 to 80), its children left to right.
++    assert_eq!(seen[1].0.origin.x, px(20.));
++    assert_eq!(seen[2].0.origin.x, px(30.));
++    assert_eq!(seen[1].1, LayoutDirection::LeftToRight);
++}
++
++#[crate::test]
++fn absolute_insets_are_mirrored(cx: &mut TestAppContext) {
++    let seen = Seen::default();
++    draw(cx, LayoutDirection::RightToLeft, |_, _| {
++        div()
++            .relative()
++            .w(px(100.))
++            .h(px(50.))
++            .child(
++                div()
++                    .absolute()
++                    .left(px(5.))
++                    .top_0()
++                    .child(probe(&seen, 20.)),
++            )
++            .into_any_element()
++    });
++    assert_eq!(seen.borrow()[0].0.origin.x, px(75.));
++}
++
++#[crate::test]
++fn deferred_elements_keep_their_direction(cx: &mut TestAppContext) {
++    let seen = Seen::default();
++    let shown = seen.clone();
++    draw_in_view(cx, LayoutDirection::LeftToRight, move || {
++        div()
++            .layout_rtl()
++            .w(px(100.))
++            .child(deferred(probe(&shown, 20.)))
++            .into_any_element()
++    });
++    assert_eq!(seen.borrow()[0].1, LayoutDirection::RightToLeft);
++}
++
++#[crate::test]
++fn anchored_elements_open_the_other_way(cx: &mut TestAppContext) {
++    let seen = Seen::default();
++    draw(cx, LayoutDirection::RightToLeft, |_, _| {
++        div()
++            .w(px(100.))
++            .h(px(100.))
++            .child(
++                anchored()
++                    .position(point(px(60.), px(10.)))
++                    .child(probe(&seen, 20.)),
++            )
++            .into_any_element()
++    });
++    // Its top right corner (rather than top left) at the position.
++    assert_eq!(seen.borrow()[0].0.origin.x, px(40.));
++}
++
++#[crate::test]
++fn anchored_elements_stay_where_they_are_laid_out(cx: &mut TestAppContext) {
++    for (direction, x) in [
++        (LayoutDirection::LeftToRight, px(0.)),
++        (LayoutDirection::RightToLeft, px(80.)),
++    ] {
++        let seen = Seen::default();
++        draw(cx, direction, |_, _| {
++            div()
++                .w(px(100.))
++                .h(px(100.))
++                .child(anchored().child(probe(&seen, 20.)))
++                .into_any_element()
++        });
++        assert_eq!(seen.borrow()[0].0.origin.x, x, "{direction:?}");
++    }
++}
++
++#[crate::test]
++fn right_to_left_boxes_scroll_right(cx: &mut TestAppContext) {
++    // Offsets count from the content's start in either direction; the
++    // content (200 wide in 100) is placed where it scrolled to.
++    for (direction, wanted, expected, left) in [
++        (LayoutDirection::LeftToRight, px(50.), px(0.), px(0.)),
++        (LayoutDirection::LeftToRight, px(-50.), px(-50.), px(-50.)),
++        (LayoutDirection::RightToLeft, px(50.), px(0.), px(-100.)),
++        (LayoutDirection::RightToLeft, px(-50.), px(-50.), px(-50.)),
++        (LayoutDirection::RightToLeft, px(-500.), px(-100.), px(0.)),
++    ] {
++        let handle = ScrollHandle::new();
++        handle.set_offset(point(wanted, px(0.)));
++        let seen = Seen::default();
++        let (shown, scrolled) = (seen.clone(), handle.clone());
++        draw_in_view(cx, direction, move || {
++            div()
++                .id("scroller")
++                .w(px(100.))
++                .flex()
++                .overflow_x_scroll()
++                .track_scroll(&scrolled)
++                .child(probe(&shown, 200.))
++                .into_any_element()
++        });
++        assert_eq!(handle.offset().x, expected, "{direction:?} {wanted:?}");
++        assert_eq!(seen.borrow()[0].0.left(), left, "{direction:?} {wanted:?}");
++    }
++}
++
++#[test]
++fn mirrored_styles_swap_sides() {
++    let mut style = Style::default();
++    style.border_widths.left = px(1.).into();
++    style.corner_radii = Corners {
++        top_left: px(4.).into(),
++        ..Default::default()
++    };
++    style.box_shadow = vec![crate::BoxShadow::new(px(2.), px(3.), crate::black())];
++    style.mirror_horizontally();
++    assert_eq!(style.border_widths.right, px(1.).into());
++    assert_eq!(style.border_widths.left, px(0.).into());
++    assert_eq!(style.corner_radii.top_right, px(4.).into());
++    assert_eq!(style.box_shadow[0].offset, point(px(-2.), px(3.)));
++}
++
++#[test]
++fn text_alignment_follows_the_direction() {
++    use crate::TextAlign;
++    let rtl = LayoutDirection::RightToLeft;
++    assert_eq!(rtl.text_align(TextAlign::Left), TextAlign::Right);
++    assert_eq!(rtl.text_align(TextAlign::Right), TextAlign::Left);
++    assert_eq!(rtl.text_align(TextAlign::Center), TextAlign::Center);
++    assert_eq!(
++        LayoutDirection::LeftToRight.text_align(TextAlign::Left),
++        TextAlign::Left
++    );
++}
+diff --git a/src/elements/mod.rs b/src/elements/mod.rs
+index 8a2a1b7..943d760 100644
+--- a/src/elements/mod.rs
++++ b/src/elements/mod.rs
+@@ -6,6 +6,8 @@ mod deferred;
+ mod div;
+ mod image_cache;
+ mod img;
++#[cfg(test)]
++mod layout_direction_tests;
+ mod list;
+ mod surface;
+ mod svg;
+diff --git a/src/elements/svg.rs b/src/elements/svg.rs
+index 8183abe..9fe2479 100644
+--- a/src/elements/svg.rs
++++ b/src/elements/svg.rs
+@@ -23,6 +23,7 @@ pub struct Svg {
+     external_path: Option<SharedString>,
+     data: Option<Arc<[u8]>>,
+     data_path: Option<SharedString>,
++    mirror_in_rtl: bool,
+ }
+ 
+ /// Create a new SVG element.
+@@ -35,6 +36,7 @@ pub fn svg() -> Svg {
+         external_path: None,
+         data: None,
+         data_path: None,
++        mirror_in_rtl: false,
+     }
+ }
+ 
+@@ -71,6 +73,15 @@ impl Svg {
+         self
+     }
+ 
++    /// Draws the SVG mirrored (flipped horizontally) where it's laid out
++    /// right to left: for icons that point the way the text reads, such as
++    /// back and forward arrows, chevrons or a reply's arrow. Its
++    /// transformation is mirrored with it, so it turns the other way.
++    pub fn mirror_in_rtl(mut self, mirror: bool) -> Self {
++        self.mirror_in_rtl = mirror;
++        self
++    }
++
+     /// Continuously animate the SVG between two transformations, phase-locked to the
+     /// app's shared animation clock like [`crate::Animation::repeat_synced`].
+     ///
+@@ -157,13 +168,22 @@ impl Element for Svg {
+             |style, window, cx| {
+                 let center = bounds.center();
+                 let scale_factor = window.scale_factor();
+-                let animation = self
+-                    .transformation
++                let timed_transformation =
++                    if self.mirror_in_rtl && window.layout_direction().is_rtl() {
++                        Some(
++                            self.transformation
++                                .unwrap_or_else(|| Transformation::default().into())
++                                .mirrored(),
++                        )
++                    } else {
++                        self.transformation
++                    };
++                let animation = timed_transformation
+                     .filter(|timed| timed.is_animated() && !cx.reduce_motion())
+                     .map(|timed| SpriteAnimation::new(timed, center, scale_factor));
+                 // Without an animation, such as with reduced motion, the SVG is
+                 // drawn at its starting transformation.
+-                let pose = self.transformation.map(|timed| timed.from);
++                let pose = timed_transformation.map(|timed| timed.from);
+                 let transformation = pose
+                     .map(|pose| pose.into_matrix(center, scale_factor))
+                     .unwrap_or_default();
+@@ -322,6 +342,18 @@ impl Transformation {
+         self
+     }
+ 
++    /// This transformation's mirror image: the SVG drawn flipped
++    /// horizontally around its center, then scaled, turned (the other way)
++    /// and moved (the other way) as this transformation would.
++    pub fn mirrored(self) -> Self {
++        Self {
++            scale: size(-self.scale.width, self.scale.height),
++            translate: point(-self.translate.x, self.translate.y),
++            rotate: radians(-self.rotate.0),
++            alpha: self.alpha,
++        }
++    }
++
+     pub(crate) fn into_matrix(
+         self,
+         center: Point<Pixels>,
+@@ -385,6 +417,13 @@ pub struct TimedTransformation {
+ }
+ 
+ impl TimedTransformation {
++    /// Both ends of this animation mirrored: see [`Transformation::mirrored`].
++    pub fn mirrored(mut self) -> Self {
++        self.from = self.from.mirrored();
++        self.to = self.to.mirrored();
++        self
++    }
++
+     /// Create a timed transformation that repeats every `period`. It animates
+     /// nothing until [`Self::from`] and [`Self::to`] differ.
+     pub fn new(period: Duration) -> Self {
+diff --git a/src/elements/text.rs b/src/elements/text.rs
+index 1c9f660..2dc0575 100644
+--- a/src/elements/text.rs
++++ b/src/elements/text.rs
+@@ -1,8 +1,8 @@
+ use crate::{
+     ActiveTooltip, AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId,
+     HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
+-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextOverflow,
+-    TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrappedLine,
++    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Size, TextAlign,
++    TextOverflow, TextRun, TextStyle, TooltipId, TruncateFrom, WhiteSpace, Window, WrappedLine,
+     WrappedLineLayout, register_tooltip_mouse_handlers, set_tooltip_on_window,
+ };
+ use anyhow::Context as _;
+@@ -273,10 +273,10 @@ impl Element for &'static str {
+         _inspector_id: Option<&InspectorElementId>,
+         bounds: Bounds<Pixels>,
+         text_layout: &mut Self::RequestLayoutState,
+-        _window: &mut Window,
++        window: &mut Window,
+         _cx: &mut App,
+     ) {
+-        text_layout.prepaint(bounds, self)
++        text_layout.prepaint(bounds, self, window)
+     }
+ 
+     fn paint(
+@@ -339,10 +339,10 @@ impl Element for SharedString {
+         _inspector_id: Option<&InspectorElementId>,
+         bounds: Bounds<Pixels>,
+         text_layout: &mut Self::RequestLayoutState,
+-        _window: &mut Window,
++        window: &mut Window,
+         _cx: &mut App,
+     ) {
+-        text_layout.prepaint(bounds, self.as_ref())
++        text_layout.prepaint(bounds, self.as_ref(), window)
+     }
+ 
+     fn paint(
+@@ -557,10 +557,10 @@ impl Element for StyledText {
+         _inspector_id: Option<&InspectorElementId>,
+         bounds: Bounds<Pixels>,
+         _: &mut Self::RequestLayoutState,
+-        _window: &mut Window,
++        window: &mut Window,
+         _cx: &mut App,
+     ) {
+-        self.layout.prepaint(bounds, &self.text)
++        self.layout.prepaint(bounds, &self.text, window)
+     }
+ 
+     fn paint(
+@@ -596,6 +596,8 @@ struct TextLayoutInner {
+     truncate_width: Option<Pixels>,
+     size: Option<Size<Pixels>>,
+     bounds: Option<Bounds<Pixels>>,
++    /// How the lines are aligned, in the direction they're laid out in.
++    align: TextAlign,
+ }
+ 
+ impl TextLayout {
+@@ -732,6 +734,7 @@ impl TextLayout {
+                         truncate_width,
+                         size: Some(Size::default()),
+                         bounds: None,
++                        align: TextAlign::Left,
+                     });
+                     return Size::default();
+                 };
+@@ -751,6 +754,7 @@ impl TextLayout {
+                     truncate_width,
+                     size: Some(size),
+                     bounds: None,
++                    align: TextAlign::Left,
+                 });
+ 
+                 size
+@@ -758,13 +762,16 @@ impl TextLayout {
+         })
+     }
+ 
+-    fn prepaint(&self, bounds: Bounds<Pixels>, text: &str) {
++    fn prepaint(&self, bounds: Bounds<Pixels>, text: &str, window: &Window) {
+         let mut element_state = self.0.borrow_mut();
+         let element_state = element_state
+             .as_mut()
+             .with_context(|| format!("measurement has not been performed on {text}"))
+             .unwrap();
+         element_state.bounds = Some(bounds);
++        // As aligned in the direction the text is laid out in (see
++        // `Window::text_style`), kept for hit testing.
++        element_state.align = window.text_style().text_align;
+     }
+ 
+     fn paint(&self, text: &str, window: &mut Window, cx: &mut App) {
+@@ -801,29 +808,15 @@ impl TextLayout {
+ 
+         let line_height = element_state.line_height;
+         let mut line_origin = bounds.origin;
+-        let text_style = window.text_style();
++        let align = element_state.align;
+         for line in &element_state.lines {
+             if matches!(pass, TextPaintPass::All | TextPaintPass::Background) {
+-                line.paint_background(
+-                    line_origin,
+-                    line_height,
+-                    text_style.text_align,
+-                    Some(bounds),
+-                    window,
+-                    cx,
+-                )
+-                .log_err();
++                line.paint_background(line_origin, line_height, align, Some(bounds), window, cx)
++                    .log_err();
+             }
+             if matches!(pass, TextPaintPass::All | TextPaintPass::Foreground) {
+-                line.paint(
+-                    line_origin,
+-                    line_height,
+-                    text_style.text_align,
+-                    Some(bounds),
+-                    window,
+-                    cx,
+-                )
+-                .log_err();
++                line.paint(line_origin, line_height, align, Some(bounds), window, cx)
++                    .log_err();
+             }
+             line_origin.y += line.size(line_height).height;
+         }
+@@ -854,7 +847,12 @@ impl TextLayout {
+                 line_start_ix += line.len() + 1;
+             } else {
+                 let position_within_line = position - line_origin;
+-                match line.index_for_position(position_within_line, line_height) {
++                match line.layout.aligned_index_for_position(
++                    position_within_line,
++                    line_height,
++                    element_state.align,
++                    bounds.size.width,
++                ) {
+                     Ok(index_within_line) => return Ok(line_start_ix + index_within_line),
+                     Err(index_within_line) => return Err(line_start_ix + index_within_line),
+                 }
+@@ -888,7 +886,15 @@ impl TextLayout {
+                 continue;
+             } else {
+                 let ix_within_line = index - line_start_ix;
+-                return Some(line_origin + line.position_for_index(ix_within_line, line_height)?);
++                return Some(
++                    line_origin
++                        + line.layout.aligned_position_for_index(
++                            ix_within_line,
++                            line_height,
++                            element_state.align,
++                            bounds.size.width,
++                        )?,
++                );
+             }
+         }
+ 
+diff --git a/src/elements/uniform_list.rs b/src/elements/uniform_list.rs
+index ad31cda..5240541 100644
+--- a/src/elements/uniform_list.rs
++++ b/src/elements/uniform_list.rs
+@@ -467,7 +467,10 @@ impl Element for UniformList {
+                                 }
+                             }
+                         }
+-                        scroll_offset = *updated_scroll_offset
++                        scroll_offset = super::div::mirror_scroll_offset(
++                            *updated_scroll_offset,
++                            window.layout_direction().is_rtl(),
++                        );
+                     }
+ 
+                     let scroll_top = -scroll_offset.y.to_f64();
+@@ -496,8 +499,16 @@ impl Element for UniformList {
+                     window.with_content_mask(Some(content_mask), |window| {
+                         for (mut item, ix) in items.into_iter().zip(visible_range.clone()) {
+                             let item_top = item_height_f64 * ix as f64 - scroll_top;
+-                            let item_origin = padded_bounds.origin
+-                                + point(scroll_offset.x, Pixels::from(item_top));
++                            // Items as wide as the list and what it scrolled
++                            // past: right to left, they reach past its right
++                            // edge by that much, starting at its left.
++                            let item_x = if window.layout_direction().is_rtl() {
++                                Pixels::ZERO
++                            } else {
++                                scroll_offset.x
++                            };
++                            let item_origin =
++                                padded_bounds.origin + point(item_x, Pixels::from(item_top));
+ 
+                             let available_width = if can_scroll_horizontally {
+                                 padded_bounds.size.width + scroll_offset.x.abs()
+diff --git a/src/style.rs b/src/style.rs
+index 323c79e..9315425 100644
+--- a/src/style.rs
++++ b/src/style.rs
+@@ -312,6 +312,13 @@ pub struct Style {
+     /// The grid location of this element
+     pub grid_location: Option<GridLocation>,
+ 
++    /// The direction this element and its descendants are laid out in, when
++    /// it differs from its parent's (by default, the window's: see
++    /// [`App::set_layout_direction`](crate::App::set_layout_direction)).
++    /// Right to left mirrors the element's children within it, its own
++    /// borders, corners and shadows, and its text's alignment.
++    pub layout_direction: Option<LayoutDirection>,
++
+     /// Whether to draw a red debugging outline around this element
+     #[cfg(debug_assertions)]
+     pub debug: bool,
+@@ -418,6 +425,42 @@ pub enum TextOverflow {
+     TruncateMiddle(SharedString),
+ }
+ 
++/// The direction elements are laid out in, and text aligned to, as the
++/// language of the interface reads: left to right (English, Spanish) or
++/// right to left (Arabic, Hebrew, Persian).
++///
++/// Right to left mirrors the layout: each element's children are placed
++/// from its right edge, so a row's first child is its rightmost; padding,
++/// margins and absolute insets given for the left apply on the right;
++/// borders, corners and shadows swap sides; and text aligned left (the
++/// default) is aligned right. Text itself is never mirrored: its characters
++/// are ordered by the Unicode Bidirectional Algorithm in either direction.
++#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
++pub enum LayoutDirection {
++    /// From left to right.
++    #[default]
++    LeftToRight,
++    /// From right to left: mirrored.
++    RightToLeft,
++}
++
++impl LayoutDirection {
++    /// Whether this is right to left.
++    pub fn is_rtl(self) -> bool {
++        self == Self::RightToLeft
++    }
++
++    /// The alignment `align` (given for left-to-right layouts) has in this
++    /// direction: left and right swap in right-to-left layouts.
++    pub fn text_align(self, align: TextAlign) -> TextAlign {
++        match (self, align) {
++            (Self::RightToLeft, TextAlign::Left) => TextAlign::Right,
++            (Self::RightToLeft, TextAlign::Right) => TextAlign::Left,
++            (_, align) => align,
++        }
++    }
++}
++
+ /// How to align text within the element
+ #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+ pub enum TextAlign {
+@@ -617,6 +660,32 @@ impl Hash for HighlightStyle {
+ }
+ 
+ impl Style {
++    /// This style as painted in a right-to-left layout: borders, corner
++    /// radii and shadow offsets swap sides, and linear gradients run
++    /// mirrored. (Padding, margins and insets need nothing: the layout
++    /// mirrors the boxes they place.)
++    pub fn mirror_horizontally(&mut self) {
++        std::mem::swap(&mut self.border_widths.left, &mut self.border_widths.right);
++        let Corners {
++            top_left,
++            top_right,
++            bottom_right,
++            bottom_left,
++        } = self.corner_radii;
++        self.corner_radii = Corners {
++            top_left: top_right,
++            top_right: top_left,
++            bottom_right: bottom_left,
++            bottom_left: bottom_right,
++        };
++        for shadow in &mut self.box_shadow {
++            shadow.offset.x = -shadow.offset.x;
++        }
++        if let Some(Fill::Color(background)) = self.background.as_mut() {
++            background.mirror_horizontally();
++        }
++    }
++
+     /// Returns true if the style is visible and the background is opaque.
+     pub fn has_opaque_background(&self) -> bool {
+         self.background
+@@ -812,6 +881,7 @@ impl Default for Style {
+             grid_rows: None,
+             grid_cols: None,
+             grid_location: None,
++            layout_direction: None,
+ 
+             #[cfg(debug_assertions)]
+             debug: false,
+diff --git a/src/styled.rs b/src/styled.rs
+index aa77a20..f2a6db3 100644
+--- a/src/styled.rs
++++ b/src/styled.rs
+@@ -1,9 +1,9 @@
+ use crate::{
+     self as gpui, AbsoluteLength, AlignContent, AlignItems, AlignSelf, BorderStyle, CursorStyle,
+     DefiniteLength, Display, Fill, FlexDirection, FlexWrap, Font, FontFeatures, FontStyle,
+-    FontWeight, GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent, Length,
+-    SharedString, StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow,
+-    TextStyleRefinement, UnderlineStyle, WhiteSpace, px, relative, rems,
++    FontWeight, GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent,
++    LayoutDirection, Length, SharedString, StrikethroughStyle, StyleRefinement, TextAlign,
++    TextOverflow, TextStyleRefinement, UnderlineStyle, WhiteSpace, px, relative, rems,
+ };
+ pub use gpui_macros::{
+     border_style_methods, box_shadow_style_methods, cursor_style_methods, margin_style_methods,
+@@ -134,6 +134,27 @@ pub trait Styled: Sized {
+         self.text_align(TextAlign::Right)
+     }
+ 
++    /// Lays this element and its descendants out in `direction`, whatever
++    /// the direction around it: see [`LayoutDirection`].
++    fn layout_direction(mut self, direction: LayoutDirection) -> Self {
++        self.style().layout_direction = Some(direction);
++        self
++    }
++
++    /// Lays this element and its descendants out from left to right, even
++    /// in a right-to-left window: for what reads the same in every
++    /// language, such as a text editor's line numbers or a media player's
++    /// timeline.
++    fn layout_ltr(self) -> Self {
++        self.layout_direction(LayoutDirection::LeftToRight)
++    }
++
++    /// Lays this element and its descendants out from right to left
++    /// (mirrored), even in a left-to-right window.
++    fn layout_rtl(self) -> Self {
++        self.layout_direction(LayoutDirection::RightToLeft)
++    }
++
+     /// Sets the truncate to prevent text from wrapping and truncate overflowing text with an ellipsis (…) if needed.
+     /// [Docs](https://tailwindcss.com/docs/text-overflow#truncate)
+     fn truncate(self) -> Self {
+diff --git a/src/taffy.rs b/src/taffy.rs
+index 7c12b5c..34cb6c5 100644
+--- a/src/taffy.rs
++++ b/src/taffy.rs
+@@ -1,6 +1,6 @@
+ use crate::{
+-    AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, Pixels, Point, Size,
+-    Style, Window, size,
++    AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, LayoutDirection, Length,
++    Pixels, Point, Size, Style, Window, size,
+     util::{
+         ceil_to_device_pixel, round_half_toward_zero, round_stroke_to_device_pixel,
+         round_to_device_pixel,
+@@ -35,6 +35,11 @@ pub struct TaffyLayoutEngine {
+     absolute_outer_origins: FxHashMap<LayoutId, Point<f32>>,
+     computed_layouts: FxHashSet<LayoutId>,
+     layout_bounds_scratch_space: Vec<LayoutId>,
++    /// The nodes whose style chose a layout direction.
++    chosen_directions: FxHashMap<LayoutId, LayoutDirection>,
++    /// Each node's layout direction (its own choice, else its parent's),
++    /// cached with its absolute bounds.
++    absolute_directions: FxHashMap<LayoutId, LayoutDirection>,
+ }
+ 
+ const EXPECT_MESSAGE: &str = "we should avoid taffy layout errors by construction if possible";
+@@ -49,6 +54,8 @@ impl TaffyLayoutEngine {
+             absolute_outer_origins: FxHashMap::default(),
+             computed_layouts: FxHashSet::default(),
+             layout_bounds_scratch_space: Vec::new(),
++            chosen_directions: FxHashMap::default(),
++            absolute_directions: FxHashMap::default(),
+         }
+     }
+ 
+@@ -57,6 +64,8 @@ impl TaffyLayoutEngine {
+         self.absolute_layout_bounds.clear();
+         self.absolute_outer_origins.clear();
+         self.computed_layouts.clear();
++        self.chosen_directions.clear();
++        self.absolute_directions.clear();
+     }
+ 
+     pub fn request_layout(
+@@ -68,7 +77,7 @@ impl TaffyLayoutEngine {
+     ) -> LayoutId {
+         let taffy_style = style.to_taffy(rem_size, scale_factor);
+ 
+-        if children.is_empty() {
++        let id: LayoutId = if children.is_empty() {
+             self.taffy
+                 .new_leaf(taffy_style)
+                 .expect(EXPECT_MESSAGE)
+@@ -79,7 +88,11 @@ impl TaffyLayoutEngine {
+                 .new_with_children(taffy_style, LayoutId::to_taffy_slice(children))
+                 .expect(EXPECT_MESSAGE)
+                 .into()
++        };
++        if let Some(direction) = style.layout_direction {
++            self.chosen_directions.insert(id, direction);
+         }
++        id
+     }
+ 
+     pub fn request_measured_layout(
+@@ -100,10 +113,15 @@ impl TaffyLayoutEngine {
+         #[cfg(feature = "stacker")]
+         let measure = StackSafe::new(measure);
+ 
+-        self.taffy
++        let id: LayoutId = self
++            .taffy
+             .new_leaf_with_context(taffy_style, NodeContext { measure })
+             .expect(EXPECT_MESSAGE)
+-            .into()
++            .into();
++        if let Some(direction) = style.layout_direction {
++            self.chosen_directions.insert(id, direction);
++        }
++        id
+     }
+ 
+     /// Treats any `auto` dimension of the given node's style as filling `size`.
+@@ -208,6 +226,7 @@ impl TaffyLayoutEngine {
+             while let Some(id) = stack.pop() {
+                 self.absolute_layout_bounds.remove(&id);
+                 self.absolute_outer_origins.remove(&id);
++                self.absolute_directions.remove(&id);
+                 stack.extend(
+                     self.taffy
+                         .children(id.into())
+@@ -353,7 +372,26 @@ impl TaffyLayoutEngine {
+     // snapped independently, but the raw content-box origin can carry a
+     // 1dp residual into descendants.
+ 
+-    pub fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
++    // Right-to-left layouts
++    //
++    // Taffy has no notion of direction: it places every child from its
++    // parent's left edge. A parent laid out right to left has its children
++    // mirrored within its border box here, as their absolute origins are
++    // computed: a child `x` from the parent's left edge and `width` wide is
++    // placed `x` from its right edge instead (at `parent_width - x - width`).
++    // Since every level mirrors within its parent, a whole right-to-left
++    // subtree is the mirror image of its left-to-right layout, with padding,
++    // margins, gaps, insets and flex order all reversed, while sizes are
++    // unchanged. A node's direction is its style's, else its parent's; a
++    // node without a parent (a window's root, or an element laid out on its
++    // own such as a list's item) takes the direction it is drawn in.
++
++    pub fn layout_bounds(
++        &mut self,
++        id: LayoutId,
++        scale_factor: f32,
++        context_direction: LayoutDirection,
++    ) -> Bounds<Pixels> {
+         if let Some(layout) = self.absolute_layout_bounds.get(&id).cloned() {
+             return layout;
+         }
+@@ -363,20 +401,49 @@ impl TaffyLayoutEngine {
+         let layout_size = layout.size;
+         let parent = self.taffy.parent(id.0);
+ 
+-        let absolute_outer_origin = match parent {
++        // Left to right throughout (no element chose a direction), nothing
++        // is mirrored and no node's direction needs keeping.
++        let directed = context_direction.is_rtl() || !self.chosen_directions.is_empty();
++        let (absolute_outer_origin, inherited_direction) = match parent {
+             Some(parent_id) => {
+                 let parent_id = LayoutId::from(parent_id);
+-                self.layout_bounds(parent_id, scale_factor);
++                self.layout_bounds(parent_id, scale_factor, context_direction);
+                 let parent_origin = *self
+                     .absolute_outer_origins
+                     .get(&parent_id)
+                     .expect("parent absolute outer origin should be cached");
+-                parent_origin + Point::from(layout_location)
++                let parent_direction = if directed {
++                    self.absolute_directions
++                        .get(&parent_id)
++                        .copied()
++                        .unwrap_or(context_direction)
++                } else {
++                    LayoutDirection::LeftToRight
++                };
++                let mut location = Point::from(layout_location);
++                if parent_direction.is_rtl() {
++                    let parent_width = self
++                        .taffy
++                        .layout(parent_id.into())
++                        .expect(EXPECT_MESSAGE)
++                        .size
++                        .width;
++                    location.x = parent_width - location.x - layout_size.width;
++                }
++                (parent_origin + location, parent_direction)
+             }
+-            None => Point::from(layout_location),
++            None => (Point::from(layout_location), context_direction),
+         };
+         self.absolute_outer_origins
+             .insert(id, absolute_outer_origin);
++        if directed {
++            let direction = self
++                .chosen_directions
++                .get(&id)
++                .copied()
++                .unwrap_or(inherited_direction);
++            self.absolute_directions.insert(id, direction);
++        }
+ 
+         let absolute_far = absolute_outer_origin + Point::from(Size::from(layout_size));
+         let snapped_bounds = Bounds::from_corners(
+diff --git a/src/text_system/line.rs b/src/text_system/line.rs
+index 1b0c8e6..7fe3ecd 100644
+--- a/src/text_system/line.rs
++++ b/src/text_system/line.rs
+@@ -547,8 +547,10 @@ fn paint_line(
+         let padding_top = (line_height - layout.ascent - layout.descent) / 2.;
+         let baseline_offset = point(px(0.), padding_top + layout.ascent);
+         let underline_y_offset = underline_y_offset(line_height, layout.ascent, layout.descent);
++        let all_decoration_runs = decoration_runs;
+         let mut decoration_runs = decoration_runs.iter();
+         let mut wraps = wrap_boundaries.iter().peekable();
++        let mut run_start = 0;
+         let mut run_end = 0;
+         let mut color = black();
+         let mut current_underline: Option<(Point<Pixels>, UnderlineStyle, Range<usize>)> = None;
+@@ -633,6 +635,14 @@ fn paint_line(
+                 let mut finished_underline: Option<(Point<Pixels>, UnderlineStyle, Range<usize>)> =
+                     None;
+                 let mut finished_strikethrough: Option<(Point<Pixels>, StrikethroughStyle)> = None;
++                // Right-to-left text is laid out with its characters in
++                // reverse: a glyph before the current style run looks for
++                // its run from the first.
++                if glyph.index < run_start {
++                    decoration_runs = all_decoration_runs.iter();
++                    run_start = 0;
++                    run_end = 0;
++                }
+                 if glyph.index >= run_end {
+                     let mut style_run = decoration_runs.next();
+ 
+@@ -647,6 +657,7 @@ fn paint_line(
+ 
+                     if let Some(style_run) = style_run {
+                         let style_run_start = run_end;
++                        run_start = style_run_start;
+                         if let Some((_, underline_style, underline_range)) = &mut current_underline
+                         {
+                             if style_run.underline.as_ref() != Some(underline_style) {
+@@ -688,6 +699,7 @@ fn paint_line(
+                         run_end += style_run.len as usize;
+                         color = style_run.color;
+                     } else {
++                        run_start = layout.len;
+                         run_end = layout.len;
+                         finished_underline = current_underline.take();
+                         finished_strikethrough = current_strikethrough.take();
+@@ -807,8 +819,10 @@ fn paint_line_background(
+     cx: &mut App,
+ ) -> Result<()> {
+     window.paint_layer(|window| {
++        let all_decoration_runs = decoration_runs;
+         let mut decoration_runs = decoration_runs.iter();
+         let mut wraps = wrap_boundaries.iter().peekable();
++        let mut run_start = 0;
+         let mut run_end = 0;
+         let mut current_background: Option<(Point<Pixels>, Hsla)> = None;
+         let text_system = cx.text_system().clone();
+@@ -866,6 +880,12 @@ fn paint_line_background(
+                 prev_glyph_position = glyph.position;
+ 
+                 let mut finished_background: Option<(Point<Pixels>, Hsla)> = None;
++                // As in `paint_line`, for right-to-left text.
++                if glyph.index < run_start {
++                    decoration_runs = all_decoration_runs.iter();
++                    run_start = 0;
++                    run_end = 0;
++                }
+                 if glyph.index >= run_end {
+                     let mut style_run = decoration_runs.next();
+ 
+@@ -879,6 +899,7 @@ fn paint_line_background(
+                     }
+ 
+                     if let Some(style_run) = style_run {
++                        run_start = run_end;
+                         if let Some((_, background_color)) = &mut current_background
+                             && style_run.background_color.as_ref() != Some(background_color)
+                         {
+@@ -892,6 +913,7 @@ fn paint_line_background(
+                         }
+                         run_end += style_run.len as usize;
+                     } else {
++                        run_start = layout.len;
+                         run_end = layout.len;
+                         finished_background = current_background.take();
+                     }
+@@ -1269,6 +1291,7 @@ mod tests {
+                             glyph_ix: 2,
+                         }]),
+                         wrap_width: Some(px(16.)),
++                        bidi_rows: None,
+                     }),
+                     text: line.text,
+                     decoration_runs: line.decoration_runs.into_vec(),
+diff --git a/src/text_system/line_layout.rs b/src/text_system/line_layout.rs
+index 21fadbe..b181a17 100644
+--- a/src/text_system/line_layout.rs
++++ b/src/text_system/line_layout.rs
+@@ -1,4 +1,6 @@
+-use crate::{FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, point, px};
++use crate::{
++    FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, TextAlign, point, px,
++};
+ use collections::{FxHashMap, FxHashSet};
+ use itertools::Itertools;
+ use smallvec::SmallVec;
+@@ -77,6 +79,12 @@ impl LineLayout {
+     /// closest_index_for_x returns the character boundary closest to the given x coordinate
+     /// (e.g. to handle aligning up/down arrow keys)
+     pub fn closest_index_for_x(&self, x: Pixels) -> usize {
++        if !self.is_in_logical_order() {
++            let glyphs = self.glyphs().collect::<Vec<_>>();
++            let rtl = infer_right_to_left(&glyphs);
++            return BidiCarets::new(&glyphs, Pixels::ZERO, self.width, self.len, rtl)
++                .closest_index_for_x(x);
++        }
+         let mut prev_index = 0;
+         let mut prev_x = px(0.);
+ 
+@@ -107,6 +115,12 @@ impl LineLayout {
+ 
+     /// The x position of the character at the given index
+     pub fn x_for_index(&self, index: usize) -> Pixels {
++        if !self.is_in_logical_order() {
++            let glyphs = self.glyphs().collect::<Vec<_>>();
++            let rtl = infer_right_to_left(&glyphs);
++            return BidiCarets::new(&glyphs, Pixels::ZERO, self.width, self.len, rtl)
++                .x_for_index(index);
++        }
+         for run in &self.runs {
+             for glyph in &run.glyphs {
+                 if glyph.index >= index {
+@@ -117,6 +131,23 @@ impl LineLayout {
+         self.width
+     }
+ 
++    /// The glyphs of every run, in the order they're laid out (left to
++    /// right, as painted).
++    pub fn glyphs(&self) -> impl Iterator<Item = &ShapedGlyph> {
++        self.runs.iter().flat_map(|run| run.glyphs.iter())
++    }
++
++    /// Whether the glyphs' text indices never decrease from left to right:
++    /// false where right-to-left text was reordered for display.
++    fn is_in_logical_order(&self) -> bool {
++        let mut previous = 0;
++        self.glyphs().all(|glyph| {
++            let in_order = glyph.index >= previous;
++            previous = glyph.index;
++            in_order
++        })
++    }
++
+     /// The corresponding Font at the given index
+     pub fn font_id_for_index(&self, index: usize) -> Option<FontId> {
+         for run in &self.runs {
+@@ -303,6 +334,36 @@ pub struct WrappedLineLayout {
+ 
+     /// The width of the line, if it was wrapped
+     pub wrap_width: Option<Pixels>,
++
++    /// Where its rows start in the text, when it has right-to-left text
++    /// and was wrapped: each row was then laid out on its own, so the
++    /// glyphs of the unwrapped layout are those of each row in turn.
++    pub(crate) bidi_rows: Option<BidiRows>,
++}
++
++/// The rows of a wrapped line with right-to-left text. Such a line is
++/// wrapped in logical order (the text's), then each row is reordered for
++/// display on its own (UAX #9, rule L2), so a right-to-left paragraph's
++/// first row holds its first words, at the right.
++#[derive(Clone, Debug, Default)]
++pub(crate) struct BidiRows {
++    /// Where each row after the first starts in the text.
++    starts: SmallVec<[usize; 1]>,
++    /// Whether the paragraph reads right to left.
++    rtl: bool,
++}
++
++/// One row of a wrapped line: the text it shows, and where it starts and
++/// ends in the line's unwrapped layout (whose glyphs are each row's in
++/// turn).
++#[derive(Clone, Debug, PartialEq)]
++pub struct WrappedRow {
++    /// The range of the line's text the row holds.
++    pub text: Range<usize>,
++    /// Where the row starts in the unwrapped layout.
++    pub start_x: Pixels,
++    /// Where the row ends in the unwrapped layout.
++    pub end_x: Pixels,
+ }
+ 
+ /// A boundary at which a line was wrapped
+@@ -392,6 +453,9 @@ impl WrappedLineLayout {
+         closest: bool,
+     ) -> Result<usize, usize> {
+         let wrapped_line_ix = (position.y / line_height) as usize;
++        if let Some(bidi) = &self.bidi_rows {
++            return self.bidi_index_for_position(bidi, wrapped_line_ix, position.x, closest);
++        }
+ 
+         let wrapped_line_start_index;
+         let wrapped_line_start_x;
+@@ -445,6 +509,17 @@ impl WrappedLineLayout {
+ 
+     /// Returns the pixel position for the given byte index.
+     pub fn position_for_index(&self, index: usize, line_height: Pixels) -> Option<Point<Pixels>> {
++        if let Some(bidi) = &self.bidi_rows {
++            if index > self.len() {
++                return None;
++            }
++            // An index where a row starts is the end of the row before, as
++            // below.
++            let row = bidi.starts.partition_point(|start| *start < index);
++            let carets = self.row_carets(bidi, row);
++            let x = carets.x_for_index(index) - carets.start_x;
++            return Some(point(x, row as f32 * line_height));
++        }
+         let mut line_start_ix = 0;
+         let line_end_indices = self
+             .wrap_boundaries
+@@ -472,6 +547,471 @@ impl WrappedLineLayout {
+ 
+         None
+     }
++
++    /// The rows this line is shown in, top to bottom. Right-to-left text
++    /// is reordered within each row, so where a row starts in the text
++    /// isn't its first glyph's index: ask here rather than of the glyph at
++    /// a wrap boundary.
++    pub fn rows(&self) -> Vec<WrappedRow> {
++        let starts: SmallVec<[usize; 4]> = match &self.bidi_rows {
++            Some(bidi) => bidi.starts.iter().copied().collect(),
++            None => self
++                .wrap_boundaries
++                .iter()
++                .map(|boundary| {
++                    self.unwrapped_layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index
++                })
++                .collect(),
++        };
++        (0..=self.wrap_boundaries.len())
++            .map(|row| {
++                let start = row.checked_sub(1).map_or(0, |previous| starts[previous]);
++                let end = starts.get(row).copied().unwrap_or(self.len());
++                let (start_x, end_x) = self.row_x_range(row);
++                WrappedRow {
++                    text: start..end.max(start),
++                    start_x,
++                    end_x,
++                }
++            })
++            .collect()
++    }
++
++    /// [`Self::index_for_position`] for a line painted with `align` within
++    /// `align_width` (see [`TextAlign`]), each row placed as it's painted.
++    pub fn aligned_index_for_position(
++        &self,
++        mut position: Point<Pixels>,
++        line_height: Pixels,
++        align: TextAlign,
++        align_width: Pixels,
++    ) -> Result<usize, usize> {
++        let row = ((position.y / line_height).max(0.) as usize).min(self.wrap_boundaries.len());
++        position.x -= self.row_alignment_offset(row, align, align_width);
++        self.index_for_position(position, line_height)
++    }
++
++    /// [`Self::position_for_index`] for a line painted with `align` within
++    /// `align_width` (see [`TextAlign`]).
++    pub fn aligned_position_for_index(
++        &self,
++        index: usize,
++        line_height: Pixels,
++        align: TextAlign,
++        align_width: Pixels,
++    ) -> Option<Point<Pixels>> {
++        let mut position = self.position_for_index(index, line_height)?;
++        let row =
++            ((position.y / line_height).round().max(0.) as usize).min(self.wrap_boundaries.len());
++        position.x += self.row_alignment_offset(row, align, align_width);
++        Some(position)
++    }
++
++    /// How far `align` moves row `row` from the left, as painting does.
++    fn row_alignment_offset(&self, row: usize, align: TextAlign, align_width: Pixels) -> Pixels {
++        let (start_x, end_x) = self.row_x_range(row);
++        let row_width = end_x - start_x;
++        match align {
++            TextAlign::Left => Pixels::ZERO,
++            TextAlign::Center => (align_width - row_width) / 2.,
++            TextAlign::Right => align_width - row_width,
++        }
++    }
++
++    /// The glyph at `boundary`, counted over every run.
++    fn flat_glyph_index(&self, boundary: WrapBoundary) -> usize {
++        self.unwrapped_layout.runs[..boundary.run_ix]
++            .iter()
++            .map(|run| run.glyphs.len())
++            .sum::<usize>()
++            + boundary.glyph_ix
++    }
++
++    fn boundary_x(&self, boundary: WrapBoundary) -> Pixels {
++        self.unwrapped_layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix]
++            .position
++            .x
++    }
++
++    /// Where row `row` starts and ends in the unwrapped layout.
++    fn row_x_range(&self, row: usize) -> (Pixels, Pixels) {
++        let start = match row.checked_sub(1) {
++            Some(previous) => self
++                .wrap_boundaries
++                .get(previous)
++                .map_or(self.unwrapped_layout.width, |b| self.boundary_x(*b)),
++            None => Pixels::ZERO,
++        };
++        let end = self
++            .wrap_boundaries
++            .get(row)
++            .map_or(self.unwrapped_layout.width, |b| self.boundary_x(*b));
++        (start, end.max(start))
++    }
++
++    /// Caret positions within row `row` of a line with right-to-left text.
++    fn row_carets(&self, bidi: &BidiRows, row: usize) -> BidiCarets {
++        let total = self.unwrapped_layout.glyphs().count();
++        let first = match row.checked_sub(1) {
++            Some(previous) => self
++                .wrap_boundaries
++                .get(previous)
++                .map_or(total, |b| self.flat_glyph_index(*b)),
++            None => 0,
++        };
++        let end = self
++            .wrap_boundaries
++            .get(row)
++            .map_or(total, |b| self.flat_glyph_index(*b));
++        let glyphs = self
++            .unwrapped_layout
++            .glyphs()
++            .skip(first)
++            .take(end.saturating_sub(first))
++            .collect::<Vec<_>>();
++        let (start_x, end_x) = self.row_x_range(row);
++        let logical_end = bidi.starts.get(row).copied().unwrap_or(self.len());
++        BidiCarets::new(&glyphs, start_x, end_x, logical_end, bidi.rtl)
++    }
++
++    fn bidi_index_for_position(
++        &self,
++        bidi: &BidiRows,
++        row: usize,
++        x: Pixels,
++        closest: bool,
++    ) -> Result<usize, usize> {
++        if row > self.wrap_boundaries.len() {
++            return Err(self.len());
++        }
++        let row_start = match row.checked_sub(1) {
++            Some(previous) => bidi.starts.get(previous).copied().unwrap_or(self.len()),
++            None => 0,
++        };
++        let row_end = bidi.starts.get(row).copied().unwrap_or(self.len());
++        let carets = self.row_carets(bidi, row);
++        let x = x + carets.start_x;
++        // Before a row's left edge is its end in right-to-left text.
++        let (left, right) = if bidi.rtl {
++            (row_end, row_start)
++        } else {
++            (row_start, row_end)
++        };
++        if x < carets.start_x {
++            Err(left)
++        } else if x >= carets.end_x {
++            Err(right)
++        } else if closest {
++            Ok(carets.closest_index_for_x(x))
++        } else {
++            carets.index_for_x(x).ok_or(right)
++        }
++    }
++}
++
++/// Where a caret goes between the characters of text laid out in visual
++/// order, which right-to-left runs reverse: a character's leading edge is
++/// its left in left-to-right runs and its right in right-to-left runs.
++struct BidiCarets {
++    /// Each character (cluster) laid out, by its index in the text.
++    clusters: Vec<Cluster>,
++    start_x: Pixels,
++    end_x: Pixels,
++    /// The index after the last character.
++    end_index: usize,
++    rtl: bool,
++}
++
++#[derive(Clone, Copy, Debug)]
++struct Cluster {
++    index: usize,
++    left: Pixels,
++    right: Pixels,
++    rtl: bool,
++}
++
++impl BidiCarets {
++    /// `glyphs` in the order they're laid out, between `start_x` and
++    /// `end_x`, in a paragraph that reads right to left if `rtl`.
++    fn new(
++        glyphs: &[&ShapedGlyph],
++        start_x: Pixels,
++        end_x: Pixels,
++        end_index: usize,
++        rtl: bool,
++    ) -> Self {
++        // Consecutive glyphs of one character (a base and its marks) are
++        // one cluster, as wide as the space up to the next.
++        let mut groups: Vec<(usize, Pixels)> = Vec::with_capacity(glyphs.len());
++        for glyph in glyphs {
++            match groups.last_mut() {
++                Some((index, left)) if *index == glyph.index => {
++                    *left = (*left).min(glyph.position.x)
++                }
++                _ => groups.push((glyph.index, glyph.position.x)),
++            }
++        }
++        let mut clusters = Vec::with_capacity(groups.len());
++        for (k, &(index, left)) in groups.iter().enumerate() {
++            let next = groups.get(k + 1);
++            let previous = k.checked_sub(1).map(|k| groups[k]);
++            let right = next.map_or(end_x, |next| next.1).max(left);
++            // A character is in a right-to-left run if the text's order runs
++            // backwards around it.
++            let cluster_rtl = match (previous, next) {
++                (_, Some(next)) if next.0 != index => next.0 < index,
++                (Some(previous), _) if previous.0 != index => previous.0 > index,
++                _ => rtl,
++            };
++            clusters.push(Cluster {
++                index,
++                left,
++                right,
++                rtl: cluster_rtl,
++            });
++        }
++        clusters.sort_by_key(|cluster| cluster.index);
++        clusters.dedup_by(|later, earlier| {
++            if later.index == earlier.index {
++                earlier.left = earlier.left.min(later.left);
++                earlier.right = earlier.right.max(later.right);
++                true
++            } else {
++                false
++            }
++        });
++        Self {
++            clusters,
++            start_x,
++            end_x,
++            end_index,
++            rtl,
++        }
++    }
++
++    /// Where the caret before the character at `index` goes.
++    fn x_for_index(&self, index: usize) -> Pixels {
++        match self
++            .clusters
++            .binary_search_by_key(&index, |cluster| cluster.index)
++        {
++            Ok(found) => {
++                let cluster = self.clusters[found];
++                if cluster.rtl {
++                    cluster.right
++                } else {
++                    cluster.left
++                }
++            }
++            // After the character before it (or inside its cluster).
++            Err(0) => {
++                if self.rtl {
++                    self.end_x
++                } else {
++                    self.start_x
++                }
++            }
++            Err(after) => {
++                let cluster = self.clusters[after - 1];
++                if cluster.rtl {
++                    cluster.left
++                } else {
++                    cluster.right
++                }
++            }
++        }
++    }
++
++    /// The index whose caret position is closest to `x`.
++    fn closest_index_for_x(&self, x: Pixels) -> usize {
++        let mut best = (Pixels::MAX, if self.rtl { self.end_index } else { 0 });
++        let mut consider = |position: Pixels, index: usize| {
++            let distance = (position - x).abs();
++            if distance < best.0 {
++                best = (distance, index);
++            }
++        };
++        for (k, cluster) in self.clusters.iter().enumerate() {
++            let next_index = self
++                .clusters
++                .get(k + 1)
++                .map_or(self.end_index, |next| next.index);
++            let (leading, trailing) = if cluster.rtl {
++                (cluster.right, cluster.left)
++            } else {
++                (cluster.left, cluster.right)
++            };
++            consider(leading, cluster.index);
++            consider(trailing, next_index);
++        }
++        best.1
++    }
++
++    /// The index of the character drawn at `x`.
++    fn index_for_x(&self, x: Pixels) -> Option<usize> {
++        self.clusters
++            .iter()
++            .find(|cluster| cluster.left <= x && x < cluster.right)
++            .map(|cluster| cluster.index)
++    }
++}
++
++/// Whether `glyphs` (in the order laid out) belong to a right-to-left
++/// paragraph: one whose leftmost character comes after its rightmost.
++fn infer_right_to_left(glyphs: &[&ShapedGlyph]) -> bool {
++    match (glyphs.first(), glyphs.last()) {
++        (Some(first), Some(last)) => first.index > last.index,
++        _ => false,
++    }
++}
++
++/// Bidirectional formatting characters: the marks (LRM, RLM, ALM),
++/// embeddings, overrides and isolates. They have no appearance, but a font
++/// without them draws them as boxes.
++pub(crate) fn is_bidi_control(c: char) -> bool {
++    matches!(
++        c,
++        '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
++    )
++}
++
++/// Whether `text` has anything the Unicode Bidirectional Algorithm
++/// reorders: right-to-left letters, Arabic digits, or right-to-left
++/// embeddings, overrides and isolates.
++pub(crate) fn has_right_to_left(text: &str) -> bool {
++    use unicode_bidi::BidiClass::*;
++    !text.is_ascii()
++        && text
++            .chars()
++            .any(|c| matches!(unicode_bidi::bidi_class(c), R | AL | AN | RLE | RLO | RLI))
++}
++
++/// Removes the glyphs whose text index `remove` picks from `layout`, with
++/// the space they took, so what follows them moves back. Linear but for
++/// sorting, however many there are (mail can be full of them).
++fn remove_glyphs(layout: &mut LineLayout, mut remove: impl FnMut(usize) -> bool) {
++    let mut removed: Vec<Pixels> = Vec::new();
++    for run in &mut layout.runs {
++        run.glyphs.retain(|glyph| {
++            let keep = !remove(glyph.index);
++            if !keep {
++                removed.push(glyph.position.x);
++            }
++            keep
++        });
++    }
++    if removed.is_empty() {
++        return;
++    }
++    layout.runs.retain(|run| !run.glyphs.is_empty());
++    let mut kept: Vec<Pixels> = layout.glyphs().map(|glyph| glyph.position.x).collect();
++    kept.sort_by(|a, b| a.0.total_cmp(&b.0));
++    removed.sort_by(|a, b| a.0.total_cmp(&b.0));
++    removed.dedup();
++    // Each removed glyph took the space up to the next glyph (removed or
++    // kept) on its right; none where a kept glyph sits at the same place.
++    // `shifts` holds where each space starts and how much space is taken
++    // up to and including it, left to right.
++    let mut shifts: Vec<(Pixels, Pixels)> = Vec::with_capacity(removed.len());
++    let mut total = Pixels::ZERO;
++    for (k, &x) in removed.iter().enumerate() {
++        let next_kept = kept.partition_point(|kept_x| *kept_x <= x);
++        if next_kept > 0 && kept[next_kept - 1] == x {
++            continue;
++        }
++        let next = kept
++            .get(next_kept)
++            .copied()
++            .into_iter()
++            .chain(removed.get(k + 1).copied())
++            .reduce(Pixels::min)
++            .unwrap_or(layout.width);
++        if next > x {
++            total += next - x;
++            shifts.push((x, total));
++        }
++    }
++    if shifts.is_empty() {
++        return;
++    }
++    for run in &mut layout.runs {
++        for glyph in &mut run.glyphs {
++            // Everything removed left of it moves it back.
++            let before = shifts.partition_point(|(x, _)| *x < glyph.position.x);
++            if before > 0 {
++                glyph.position.x -= shifts[before - 1].1;
++            }
++        }
++    }
++    layout.width = (layout.width - total).max(Pixels::ZERO);
++}
++
++/// Removes the glyphs of `text`'s bidirectional formatting characters
++/// from its layout: some fonts draw them.
++fn remove_bidi_controls(layout: &mut LineLayout, text: &str) {
++    if text.is_ascii() || !text.contains(is_bidi_control) {
++        return;
++    }
++    remove_glyphs(layout, |index| {
++        text.get(index..)
++            .and_then(|rest| rest.chars().next())
++            .is_some_and(is_bidi_control)
++    });
++}
++
++/// Puts `layout`'s glyphs in the order they're placed, left to right, as
++/// painting and measuring expect: some platforms give a right-to-left
++/// run's glyphs in the text's order.
++fn sort_glyphs_left_to_right(layout: &mut LineLayout) {
++    let mut previous = Pixels::MIN;
++    let in_order = layout.glyphs().all(|glyph| {
++        let in_order = glyph.position.x >= previous;
++        previous = glyph.position.x;
++        in_order
++    });
++    if in_order {
++        return;
++    }
++    let mut glyphs: Vec<(FontId, ShapedGlyph)> = layout
++        .runs
++        .drain(..)
++        .flat_map(|run| {
++            let font_id = run.font_id;
++            run.glyphs.into_iter().map(move |glyph| (font_id, glyph))
++        })
++        .collect();
++    glyphs.sort_by(|a, b| a.1.position.x.0.total_cmp(&b.1.position.x.0));
++    for (font_id, glyph) in glyphs {
++        match layout.runs.last_mut() {
++            Some(run) if run.font_id == font_id => run.glyphs.push(glyph),
++            _ => layout.runs.push(ShapedRun {
++                font_id,
++                glyphs: vec![glyph],
++            }),
++        }
++    }
++}
++
++/// The font runs of `runs` that fall within `range` of the text.
++fn clip_font_runs(runs: &[FontRun], range: Range<usize>) -> SmallVec<[FontRun; 4]> {
++    let mut clipped = SmallVec::new();
++    let mut offset = 0;
++    for run in runs {
++        let run_start = offset;
++        offset += run.len;
++        let start = run_start.max(range.start);
++        let end = offset.min(range.end);
++        if start < end {
++            clipped.push(FontRun {
++                len: end - start,
++                font_id: run.font_id,
++            });
++        }
++        if offset >= range.end {
++            break;
++        }
++    }
++    clipped
+ }
+ 
+ pub(crate) struct LineLayoutCache {
+@@ -632,21 +1172,40 @@ impl LineLayoutCache {
+         } else {
+             drop(state);
+             let text = SharedString::from(text);
+-            let unwrapped_layout = self.layout_line::<&SharedString>(&text, font_size, runs, None);
+-            let wrap_boundaries = if let Some(wrap_width) = wrap_width {
+-                unwrapped_layout.compute_wrap_boundaries(
++            let mut unwrapped_layout =
++                self.layout_line::<&SharedString>(&text, font_size, runs, None);
++            let mut bidi_rows = None;
++            let wrap_boundaries = match wrap_width {
++                Some(wrap_width) if has_right_to_left(&text) => {
++                    match self.wrap_bidi(
++                        &text,
++                        font_size,
++                        runs,
++                        &unwrapped_layout,
++                        wrap_width,
++                        max_lines,
++                    ) {
++                        Some((rows_layout, boundaries, rows)) => {
++                            unwrapped_layout = Arc::new(rows_layout);
++                            bidi_rows = Some(rows);
++                            boundaries
++                        }
++                        None => SmallVec::new(),
++                    }
++                }
++                Some(wrap_width) => unwrapped_layout.compute_wrap_boundaries(
+                     text.as_ref(),
+                     wrap_width,
+                     max_lines,
+                     &mut self.wrap_scratch.borrow_mut(),
+-                )
+-            } else {
+-                SmallVec::new()
++                ),
++                None => SmallVec::new(),
+             };
+             let layout = Arc::new(WrappedLineLayout {
+                 unwrapped_layout,
+                 wrap_boundaries,
+                 wrap_width,
++                bidi_rows,
+             });
+             let key = Arc::new(CacheKey {
+                 text,
+@@ -707,6 +1266,10 @@ impl LineLayoutCache {
+             let mut layout = self
+                 .platform_text_system
+                 .layout_line(&text, font_size, runs);
++            remove_bidi_controls(&mut layout, &text);
++            if has_right_to_left(&text) {
++                sort_glyphs_left_to_right(&mut layout);
++            }
+ 
+             if let Some(force_width) = force_width {
+                 apply_force_width_to_layout(&mut layout, force_width);
+@@ -726,6 +1289,165 @@ impl LineLayoutCache {
+         }
+     }
+ 
++    /// Wraps a line with right-to-left text at `wrap_width`: by its
++    /// characters' widths in `unwrapped` (laid out whole), in the text's
++    /// order, at its line break opportunities; then lays each row out on
++    /// its own, reordered for display in the paragraph's direction. The
++    /// rows' glyphs follow one another in the layout returned, as a wrapped
++    /// line's do. `None` when the line fits.
++    fn wrap_bidi(
++        &self,
++        text: &str,
++        font_size: Pixels,
++        runs: &[FontRun],
++        unwrapped: &LineLayout,
++        wrap_width: Pixels,
++        max_lines: Option<usize>,
++    ) -> Option<(LineLayout, SmallVec<[WrapBoundary; 1]>, BidiRows)> {
++        // Each character's width: the space up to the glyph on its right.
++        let mut placed: Vec<(Pixels, usize)> = unwrapped
++            .glyphs()
++            .map(|glyph| (glyph.position.x, glyph.index))
++            .collect();
++        placed.sort_by(|a, b| a.0.0.total_cmp(&b.0.0));
++        let mut widths: Vec<(usize, Pixels)> = placed
++            .iter()
++            .enumerate()
++            .map(|(k, &(x, index))| {
++                let next = placed.get(k + 1).map_or(unwrapped.width, |next| next.0);
++                (index, (next - x).max(Pixels::ZERO))
++            })
++            .collect();
++        widths.sort_by_key(|(index, _)| *index);
++        widths.dedup_by(|later, earlier| {
++            if later.0 == earlier.0 {
++                earlier.1 += later.1;
++                true
++            } else {
++                false
++            }
++        });
++
++        let breaks: Vec<usize> = LineWrapper::break_indices(text).collect();
++        let breaks_at = |index: usize| breaks.binary_search(&index).is_ok();
++        let mut starts: SmallVec<[usize; 4]> = SmallVec::new();
++        let mut row_start = 0;
++        let mut row_width = Pixels::ZERO;
++        let mut candidate = None;
++        for k in 0..widths.len() {
++            let (index, width) = widths[k];
++            if k > row_start && breaks_at(index) {
++                candidate = Some(k);
++            }
++            // Spaces at a row's end hang past it.
++            let hangs = text[index..]
++                .chars()
++                .next()
++                .is_some_and(char::is_whitespace);
++            if !hangs && k > row_start && row_width + width > wrap_width {
++                if max_lines.is_some_and(|max| starts.len() + 1 >= max) {
++                    break;
++                }
++                let start = candidate.take().unwrap_or(k);
++                starts.push(start);
++                row_start = start;
++                row_width = widths[start..k].iter().map(|(_, width)| *width).sum();
++                if k > row_start && breaks_at(index) {
++                    candidate = Some(k);
++                }
++            }
++            row_width += width;
++        }
++        if starts.is_empty() {
++            return None;
++        }
++
++        let rtl = unicode_bidi::get_base_direction(text) == unicode_bidi::Direction::Rtl;
++        // Each row starts with a mark of the paragraph's direction, so it
++        // is laid out in that direction whatever its own first letter.
++        let mark = if rtl { '\u{200F}' } else { '\u{200E}' };
++        let mark_len = mark.len_utf8();
++        let row_starts: SmallVec<[usize; 4]> = starts.iter().map(|&k| widths[k].0).collect();
++        let mut layout = LineLayout {
++            font_size,
++            len: text.len(),
++            ascent: unwrapped.ascent,
++            descent: unwrapped.descent,
++            ..Default::default()
++        };
++        let mut boundaries = SmallVec::new();
++        let mut rows = BidiRows {
++            starts: SmallVec::new(),
++            rtl,
++        };
++        let mut shaped = String::new();
++        let ends = row_starts.iter().copied().chain([text.len()]);
++        let row_ranges = std::iter::once(0)
++            .chain(row_starts.iter().copied())
++            .zip(ends)
++            .collect::<SmallVec<[(usize, usize); 4]>>();
++        for (row, &(start, end)) in row_ranges.iter().enumerate() {
++            let mut row_runs = clip_font_runs(runs, start..end);
++            let Some(first_run) = row_runs.first_mut() else {
++                continue;
++            };
++            first_run.len += mark_len;
++            shaped.clear();
++            shaped.push(mark);
++            shaped.push_str(&text[start..end]);
++            let mut row_layout = self
++                .platform_text_system
++                .layout_line(&shaped, font_size, &row_runs);
++            remove_glyphs(&mut row_layout, |index| {
++                index < mark_len
++                    || shaped
++                        .get(index..)
++                        .and_then(|rest| rest.chars().next())
++                        .is_some_and(is_bidi_control)
++            });
++
++            let mut glyphs: Vec<(FontId, ShapedGlyph)> = row_layout
++                .runs
++                .iter()
++                .flat_map(|run| {
++                    run.glyphs.iter().map(|glyph| {
++                        let mut glyph = glyph.clone();
++                        glyph.index = glyph.index - mark_len + start;
++                        glyph.position.x += layout.width;
++                        (run.font_id, glyph)
++                    })
++                })
++                .collect();
++            // Left to right, so a row's first glyph is its leftmost.
++            glyphs.sort_by(|a, b| a.1.position.x.0.total_cmp(&b.1.position.x.0));
++            for (k, (font_id, glyph)) in glyphs.into_iter().enumerate() {
++                if layout.runs.last().is_none_or(|run| run.font_id != font_id) {
++                    layout.runs.push(ShapedRun {
++                        font_id,
++                        glyphs: Vec::new(),
++                    });
++                }
++                let run_ix = layout.runs.len() - 1;
++                let after_glyphs = layout.runs.iter().any(|run| !run.glyphs.is_empty());
++                if k == 0 && row > 0 && after_glyphs {
++                    boundaries.push(WrapBoundary {
++                        run_ix,
++                        glyph_ix: layout.runs[run_ix].glyphs.len(),
++                    });
++                    rows.starts.push(start);
++                }
++                layout.runs[run_ix].glyphs.push(glyph);
++            }
++            layout.width += row_layout.width;
++            layout.ascent = layout.ascent.max(row_layout.ascent);
++            layout.descent = layout.descent.max(row_layout.descent);
++        }
++        if boundaries.is_empty() {
++            return None;
++        }
++        Some((layout, boundaries, rows))
++    }
++
+     fn clear_if_font_generation_changed(&self) -> usize {
+         let font_generation = self.font_generation.load(Ordering::Acquire);
+         if self.cached_font_generation.load(Ordering::Acquire) == font_generation {
+@@ -1071,4 +1793,385 @@ mod tests {
+         let positions = glyph_x_positions(&layout);
+         assert_eq!(positions, vec![0.5, 0.5]);
+     }
++
++    /// A text system that lays every character out 10 pixels wide, in the
++    /// order the Unicode Bidirectional Algorithm displays it (each line's
++    /// direction from its first strong character), as the platforms do.
++    struct BidiTextSystem;
++
++    impl PlatformTextSystem for BidiTextSystem {
++        fn add_fonts(&self, _: Vec<std::borrow::Cow<'static, [u8]>>) -> anyhow::Result<()> {
++            Ok(())
++        }
++        fn all_font_names(&self) -> Vec<String> {
++            Vec::new()
++        }
++        fn font_id(&self, _: &crate::Font) -> anyhow::Result<FontId> {
++            Ok(FontId(0))
++        }
++        fn font_metrics(&self, font_id: FontId) -> crate::FontMetrics {
++            NoopTextSystem.font_metrics(font_id)
++        }
++        fn typographic_bounds(
++            &self,
++            font_id: FontId,
++            glyph_id: GlyphId,
++        ) -> anyhow::Result<crate::Bounds<f32>> {
++            NoopTextSystem.typographic_bounds(font_id, glyph_id)
++        }
++        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> anyhow::Result<Size<f32>> {
++            NoopTextSystem.advance(font_id, glyph_id)
++        }
++        fn glyph_for_char(&self, _: FontId, _: char) -> Option<GlyphId> {
++            Some(GlyphId(1))
++        }
++        fn glyph_raster_bounds(
++            &self,
++            params: &crate::RenderGlyphParams,
++        ) -> anyhow::Result<crate::Bounds<crate::DevicePixels>> {
++            NoopTextSystem.glyph_raster_bounds(params)
++        }
++        fn rasterize_glyph(
++            &self,
++            params: &crate::RenderGlyphParams,
++            raster_bounds: crate::Bounds<crate::DevicePixels>,
++        ) -> anyhow::Result<(Size<crate::DevicePixels>, Vec<u8>)> {
++            NoopTextSystem.rasterize_glyph(params, raster_bounds)
++        }
++        fn recommended_rendering_mode(
++            &self,
++            font_id: FontId,
++            font_size: Pixels,
++        ) -> crate::TextRenderingMode {
++            NoopTextSystem.recommended_rendering_mode(font_id, font_size)
++        }
++        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
++            let bidi = unicode_bidi::BidiInfo::new(text, None);
++            let mut glyphs = Vec::new();
++            if let Some(paragraph) = bidi.paragraphs.first() {
++                let line = paragraph.range.clone();
++                let (levels, visual_runs) = bidi.visual_runs(paragraph, line);
++                for run in visual_runs {
++                    let mut indices: Vec<usize> = text[run.clone()]
++                        .char_indices()
++                        .map(|(i, _)| run.start + i)
++                        .collect();
++                    if levels[run.start].is_rtl() {
++                        indices.reverse();
++                    }
++                    glyphs.extend(indices);
++                }
++            }
++            let font_id = runs.first().map_or(FontId(0), |run| run.font_id);
++            LineLayout {
++                font_size,
++                width: px(10. * glyphs.len() as f32),
++                ascent: px(12.),
++                descent: px(4.),
++                runs: vec![ShapedRun {
++                    font_id,
++                    glyphs: glyphs
++                        .into_iter()
++                        .enumerate()
++                        .map(|(k, index)| glyph_at(10. * k as f32, index))
++                        .collect(),
++                }],
++                len: text.len(),
++            }
++        }
++    }
++
++    fn bidi_cache() -> LineLayoutCache {
++        LineLayoutCache::new(Arc::new(BidiTextSystem), Arc::new(AtomicUsize::new(0)))
++    }
++
++    fn rows(layout: &WrappedLineLayout) -> Vec<Vec<usize>> {
++        let glyphs: Vec<usize> = layout.unwrapped_layout.glyphs().map(|g| g.index).collect();
++        let mut starts: Vec<usize> = layout
++            .wrap_boundaries
++            .iter()
++            .map(|b| layout.flat_glyph_index(*b))
++            .collect();
++        starts.insert(0, 0);
++        starts.push(glyphs.len());
++        starts
++            .windows(2)
++            .map(|w| glyphs[w[0]..w[1]].to_vec())
++            .collect()
++    }
++
++    fn one_run(text: &str) -> [FontRun; 1] {
++        [FontRun {
++            len: text.len(),
++            font_id: FontId(0),
++        }]
++    }
++
++    #[test]
++    fn right_to_left_paragraphs_wrap_in_reading_order() {
++        // Three Hebrew words of three letters (two bytes each).
++        let text = "אבג דהו זחט";
++        let layout =
++            bidi_cache().layout_wrapped_line(text, px(16.), &one_run(text), Some(px(45.)), None);
++        // The first row holds the first word, read from the right: its
++        // space (which ends the row) on the left.
++        assert_eq!(
++            rows(&layout),
++            vec![vec![6, 4, 2, 0], vec![13, 11, 9, 7], vec![18, 16, 14]]
++        );
++        assert_eq!(
++            layout.bidi_rows.as_ref().unwrap().starts.as_slice(),
++            &[7, 14]
++        );
++        assert!(layout.bidi_rows.as_ref().unwrap().rtl);
++        assert_eq!(layout.unwrapped_layout.width, px(110.));
++    }
++
++    #[test]
++    fn left_to_right_paragraphs_keep_right_to_left_words_whole() {
++        let text = "ab אבג cd ef";
++        let layout =
++            bidi_cache().layout_wrapped_line(text, px(16.), &one_run(text), Some(px(75.)), None);
++        assert!(!layout.bidi_rows.as_ref().unwrap().rtl);
++        // "ab אבג " then "cd ef": the Hebrew word reversed in place.
++        assert_eq!(
++            rows(&layout),
++            vec![vec![0, 1, 2, 7, 5, 3, 9], vec![10, 11, 12, 13, 14]]
++        );
++    }
++
++    #[test]
++    fn a_right_to_left_line_that_fits_is_left_as_laid_out() {
++        let text = "אבג דהו";
++        let layout =
++            bidi_cache().layout_wrapped_line(text, px(16.), &one_run(text), Some(px(500.)), None);
++        assert!(layout.bidi_rows.is_none());
++        assert!(layout.wrap_boundaries.is_empty());
++    }
++
++    #[test]
++    fn right_to_left_wrapping_honors_line_clamps() {
++        let text = "אבג דהו זחט";
++        let layout =
++            bidi_cache().layout_wrapped_line(text, px(16.), &one_run(text), Some(px(45.)), Some(2));
++        assert_eq!(layout.wrap_boundaries.len(), 1);
++        assert_eq!(rows(&layout)[1], vec![18, 16, 14, 13, 11, 9, 7]);
++    }
++
++    #[test]
++    fn rows_say_where_they_start_in_the_text() {
++        let text = "אבג דהו זחט";
++        let layout =
++            bidi_cache().layout_wrapped_line(text, px(16.), &one_run(text), Some(px(45.)), None);
++        let rows = layout.rows();
++        assert_eq!(
++            rows.iter().map(|r| r.text.clone()).collect::<Vec<_>>(),
++            vec![0..7, 7..14, 14..20]
++        );
++        assert_eq!((rows[1].start_x, rows[1].end_x), (px(40.), px(80.)));
++        let latin = bidi_cache().layout_wrapped_line(
++            "ab cd",
++            px(16.),
++            &one_run("ab cd"),
++            Some(px(35.)),
++            None,
++        );
++        assert_eq!(
++            latin
++                .rows()
++                .iter()
++                .map(|r| r.text.clone())
++                .collect::<Vec<_>>(),
++            vec![0..3, 3..5]
++        );
++    }
++
++    #[test]
++    fn carets_in_right_to_left_rows() {
++        let text = "אבג דהו זחט";
++        let layout =
++            bidi_cache().layout_wrapped_line(text, px(16.), &one_run(text), Some(px(45.)), None);
++        let line_height = px(20.);
++        // The text's start is at the first row's right edge, each letter's
++        // caret before it on its right.
++        assert_eq!(
++            layout.position_for_index(0, line_height),
++            Some(point(px(40.), px(0.)))
++        );
++        assert_eq!(
++            layout.position_for_index(2, line_height),
++            Some(point(px(30.), px(0.)))
++        );
++        // A row's end (its space's far side) is its left edge.
++        assert_eq!(
++            layout.position_for_index(7, line_height),
++            Some(point(px(0.), px(0.)))
++        );
++        assert_eq!(
++            layout.position_for_index(9, line_height),
++            Some(point(px(30.), px(20.)))
++        );
++        // The text's end, on the last row's left.
++        assert_eq!(
++            layout.position_for_index(text.len(), line_height),
++            Some(point(px(0.), px(40.)))
++        );
++
++        // Clicking a letter's right half puts the caret before it.
++        assert_eq!(
++            layout.closest_index_for_position(point(px(38.), px(5.)), line_height),
++            Ok(0)
++        );
++        assert_eq!(
++            layout.closest_index_for_position(point(px(32.), px(5.)), line_height),
++            Ok(2)
++        );
++        assert_eq!(
++            layout.index_for_position(point(px(25.), px(25.)), line_height),
++            Ok(9)
++        );
++        // Past a right-to-left row's right edge is its start; left of it, its end.
++        assert_eq!(
++            layout.index_for_position(point(px(60.), px(25.)), line_height),
++            Err(7)
++        );
++        assert_eq!(
++            layout.index_for_position(point(px(-5.), px(25.)), line_height),
++            Err(14)
++        );
++    }
++
++    #[test]
++    fn aligned_positions_follow_the_painted_rows() {
++        let text = "אבג דהו זחט";
++        let layout =
++            bidi_cache().layout_wrapped_line(text, px(16.), &one_run(text), Some(px(45.)), None);
++        let line_height = px(20.);
++        // Right aligned in 100 pixels, the last row (30 wide) starts at 70:
++        // its second letter's caret, on that letter's right, at 90.
++        assert_eq!(
++            layout.aligned_position_for_index(16, line_height, TextAlign::Right, px(100.)),
++            Some(point(px(90.), px(40.)))
++        );
++        assert_eq!(
++            layout.aligned_index_for_position(
++                point(px(95.), px(45.)),
++                line_height,
++                TextAlign::Right,
++                px(100.)
++            ),
++            Ok(14)
++        );
++    }
++
++    #[test]
++    fn unwrapped_right_to_left_carets() {
++        let text = "אבג";
++        let layout = BidiTextSystem.layout_line(text, px(16.), &one_run(text));
++        assert_eq!(layout.x_for_index(0), px(30.));
++        assert_eq!(layout.x_for_index(2), px(20.));
++        assert_eq!(layout.x_for_index(text.len()), px(0.));
++        assert_eq!(layout.closest_index_for_x(px(29.)), 0);
++        assert_eq!(layout.closest_index_for_x(px(1.)), text.len());
++        // Left-to-right text is unchanged.
++        let latin = BidiTextSystem.layout_line("abc", px(16.), &one_run("abc"));
++        assert_eq!(latin.x_for_index(1), px(10.));
++        assert_eq!(latin.closest_index_for_x(px(14.)), 1);
++    }
++
++    #[test]
++    fn bidi_controls_take_no_space() {
++        let cache = LineLayoutCache::new(
++            Arc::new(NoopTextSystem::new()),
++            Arc::new(AtomicUsize::new(0)),
++        );
++        let text = "a\u{2068}b\u{2069}c";
++        let isolated = cache.layout_line(text, px(16.), &one_run(text), None);
++        let plain = cache.layout_line("abc", px(16.), &one_run("abc"), None);
++        let close = |a: Pixels, b: Pixels| (a - b).abs() < px(0.01);
++        assert!(close(isolated.width, plain.width));
++        let indices: Vec<usize> = isolated.glyphs().map(|g| g.index).collect();
++        assert_eq!(indices, vec![0, 4, 8]);
++        let xs = isolated.glyphs().map(|g| g.position.x);
++        let plain_xs = plain.glyphs().map(|g| g.position.x);
++        assert!(xs.zip(plain_xs).all(|(a, b)| close(a, b)));
++    }
++
++    #[test]
++    fn removing_a_zero_width_glyph_moves_nothing() {
++        let mut layout = make_layout(vec![glyph_at(0., 0), glyph_at(10., 1), glyph_at(10., 4)]);
++        layout.width = px(20.);
++        remove_glyphs(&mut layout, |index| index == 1);
++        assert_eq!(glyph_x_positions(&layout), vec![0., 10.]);
++        assert_eq!(layout.width, px(20.));
++    }
++
++    #[test]
++    fn right_to_left_glyphs_are_put_left_to_right() {
++        let mut layout = make_layout(vec![glyph_at(20., 0), glyph_at(10., 2), glyph_at(0., 4)]);
++        sort_glyphs_left_to_right(&mut layout);
++        assert_eq!(glyph_x_positions(&layout), vec![0., 10., 20.]);
++        let indices: Vec<usize> = layout.glyphs().map(|g| g.index).collect();
++        assert_eq!(indices, vec![4, 2, 0]);
++    }
++
++    #[test]
++    fn removing_glyphs_moves_back_what_follows_them() {
++        // Boxes drawn for controls at 10 and 30 (10 wide each).
++        let mut layout = make_layout(vec![
++            glyph_at(0., 0),
++            glyph_at(10., 1),
++            glyph_at(20., 4),
++            glyph_at(30., 5),
++            glyph_at(40., 8),
++        ]);
++        layout.width = px(50.);
++        remove_glyphs(&mut layout, |index| index == 1 || index == 5);
++        assert_eq!(glyph_x_positions(&layout), vec![0., 10., 20.]);
++        assert_eq!(layout.width, px(30.));
++    }
++
++    #[test]
++    fn removing_many_glyphs_stays_fast() {
++        // Hostile text: every other character a control.
++        let count = 200_000;
++        let glyphs = (0..count).map(|k| glyph_at(k as f32, k)).collect();
++        let mut layout = make_layout(glyphs);
++        layout.width = px(count as f32);
++        let started = std::time::Instant::now();
++        remove_glyphs(&mut layout, |index| index % 2 == 1);
++        assert!(started.elapsed() < std::time::Duration::from_secs(5));
++        assert_eq!(layout.width, px(count as f32 / 2.));
++        let xs = glyph_x_positions(&layout);
++        assert_eq!(&xs[..3], &[0., 1., 2.]);
++    }
++
++    #[test]
++    fn detects_right_to_left_text() {
++        assert!(!has_right_to_left("plain ascii"));
++        assert!(!has_right_to_left("Ünïcödé 日本語"));
++        assert!(has_right_to_left("שלום"));
++        assert!(has_right_to_left("مرحبا"));
++        assert!(has_right_to_left("a\u{202B}b"));
++        assert!(is_bidi_control('\u{2068}'));
++        assert!(!is_bidi_control('a'));
++    }
++
++    #[test]
++    fn font_runs_are_clipped() {
++        let runs = [
++            FontRun {
++                len: 3,
++                font_id: FontId(1),
++            },
++            FontRun {
++                len: 4,
++                font_id: FontId(2),
++            },
++        ];
++        let clipped = clip_font_runs(&runs, 2..5);
++        assert_eq!(clipped.len(), 2);
++        assert_eq!((clipped[0].len, clipped[0].font_id), (1, FontId(1)));
++        assert_eq!((clipped[1].len, clipped[1].font_id), (2, FontId(2)));
++    }
+ }
+diff --git a/src/window.rs b/src/window.rs
+index 1adb621..2f0dd87 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -2,6 +2,7 @@
+ use crate::DebugFrameOverlayMode;
+ #[cfg(any(feature = "inspector", debug_assertions))]
+ use crate::Inspector;
++use crate::LayoutDirection;
+ #[cfg(feature = "profiler")]
+ use crate::profiler;
+ use crate::subscription::SingleSubscriberSet;
+@@ -1039,6 +1040,7 @@ pub(crate) struct DeferredDraw {
+     parent_node: DispatchNodeId,
+     element_id_stack: ElementIdStack,
+     text_style_stack: Vec<TextStyleRefinement>,
++    layout_direction_stack: Vec<LayoutDirection>,
+     content_mask: Option<ContentMask<Pixels>>,
+     rem_size: Pixels,
+     element: Option<AnyElement>,
+@@ -1253,6 +1255,11 @@ pub struct Window {
+     pub(crate) root: Option<AnyView>,
+     pub(crate) element_id_stack: ElementIdStack,
+     pub(crate) text_style_stack: Vec<TextStyleRefinement>,
++    /// The layout directions elements chose for themselves and their
++    /// descendants, innermost last (`with_layout_direction`).
++    pub(crate) layout_direction_stack: Vec<LayoutDirection>,
++    /// The app's layout direction, as of this frame.
++    base_layout_direction: LayoutDirection,
+     pub(crate) rendered_entity_stack: Vec<EntityId>,
+     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
+     pub(crate) element_opacity: f32,
+@@ -2448,6 +2455,8 @@ impl Window {
+             root: None,
+             element_id_stack: ElementIdStack::default(),
+             text_style_stack: Vec::new(),
++            layout_direction_stack: Vec::new(),
++            base_layout_direction: cx.layout_direction,
+             rendered_entity_stack: Vec::new(),
+             element_offset_stack: Vec::new(),
+             content_mask_stack: Vec::new(),
+@@ -2825,11 +2834,17 @@ impl Window {
+     }
+ 
+     /// The current text style. Which is composed of all the style refinements provided to `with_text_style`.
++    ///
++    /// Its alignment is as laid out in [`Window::layout_direction`]: text
++    /// styled to align left (the default) aligns to the start of the line,
++    /// on the right in a right-to-left layout, and text styled to align
++    /// right aligns to its end.
+     pub fn text_style(&self) -> TextStyle {
+         let mut style = TextStyle::default();
+         for refinement in &self.text_style_stack {
+             style.refine(refinement);
+         }
++        style.text_align = self.layout_direction().text_align(style.text_align);
+         style
+     }
+ 
+@@ -3852,6 +3867,12 @@ impl Window {
+         self.invalidate_entities();
+         cx.entities.clear_accessed();
+         debug_assert!(self.rendered_entity_stack.is_empty());
++        if self.base_layout_direction != cx.layout_direction {
++            self.base_layout_direction = cx.layout_direction;
++            // Nothing laid out in the other direction may be reused.
++            self.refresh();
++        }
++        self.layout_direction_stack.clear();
+         self.invalidator.set_dirty(false);
+         self.requested_autoscroll = None;
+ 
+@@ -4315,6 +4336,8 @@ impl Window {
+                         .clone_from(&deferred_draw.element_id_stack);
+                     self.text_style_stack
+                         .clone_from(&deferred_draw.text_style_stack);
++                    self.layout_direction_stack
++                        .clone_from(&deferred_draw.layout_direction_stack);
+                     (
+                         deferred_draw.element.take(),
+                         deferred_draw.parent_node,
+@@ -4356,6 +4379,7 @@ impl Window {
+ 
+             self.element_id_stack.clear();
+             self.text_style_stack.clear();
++            self.layout_direction_stack.clear();
+             round_start = round_end;
+         }
+     }
+@@ -4375,6 +4399,8 @@ impl Window {
+             let deferred_draw = &mut deferred_draws[deferred_draw_ix];
+             self.element_id_stack
+                 .clone_from(&deferred_draw.element_id_stack);
++            self.layout_direction_stack
++                .clone_from(&deferred_draw.layout_direction_stack);
+             self.next_frame
+                 .dispatch_tree
+                 .set_active_node(deferred_draw.parent_node);
+@@ -4400,6 +4426,7 @@ impl Window {
+         }
+         self.next_frame.deferred_draws = deferred_draws;
+         self.element_id_stack.clear();
++        self.layout_direction_stack.clear();
+     }
+ 
+     fn deferred_draw_traversal_order(&mut self) -> SmallVec<[usize; 8]> {
+@@ -4460,6 +4487,7 @@ impl Window {
+                     parent_node: reused_subtree.refresh_node_id(deferred_draw.parent_node),
+                     element_id_stack: deferred_draw.element_id_stack.clone(),
+                     text_style_stack: deferred_draw.text_style_stack.clone(),
++                    layout_direction_stack: deferred_draw.layout_direction_stack.clone(),
+                     content_mask: deferred_draw.content_mask,
+                     rem_size: deferred_draw.rem_size,
+                     priority: deferred_draw.priority,
+@@ -4550,6 +4578,34 @@ impl Window {
+         }
+     }
+ 
++    /// The direction the element being drawn is laid out in: the innermost
++    /// direction an element chose with [`Styled::layout_direction`], else
++    /// the app's ([`App::layout_direction`]).
++    pub fn layout_direction(&self) -> LayoutDirection {
++        self.layout_direction_stack
++            .last()
++            .copied()
++            .unwrap_or(self.base_layout_direction)
++    }
++
++    /// Calls `f` with `direction` (when given) as the direction elements
++    /// are laid out in: see [`Window::layout_direction`]. This method
++    /// should only be called as part of element drawing.
++    pub fn with_layout_direction<F, R>(&mut self, direction: Option<LayoutDirection>, f: F) -> R
++    where
++        F: FnOnce(&mut Self) -> R,
++    {
++        self.invalidator.debug_assert_paint_or_prepaint();
++        if let Some(direction) = direction {
++            self.layout_direction_stack.push(direction);
++            let result = f(self);
++            self.layout_direction_stack.pop();
++            result
++        } else {
++            f(self)
++        }
++    }
++
+     /// Updates the cursor style at the platform level. This method should only be called
+     /// during the paint phase of element drawing.
+     pub fn set_cursor_style(&mut self, style: CursorStyle, hitbox: &Hitbox) {
+@@ -4943,6 +4999,7 @@ impl Window {
+             parent_node,
+             element_id_stack: self.element_id_stack.clone(),
+             text_style_stack: self.text_style_stack.clone(),
++            layout_direction_stack: self.layout_direction_stack.clone(),
+             content_mask,
+             rem_size: self.rem_size(),
+             priority,
+@@ -5798,11 +5855,12 @@ impl Window {
+         self.invalidator.debug_assert_prepaint();
+ 
+         let scale_factor = self.scale_factor();
++        let direction = self.layout_direction();
+         let mut bounds = self
+             .layout_engine
+             .as_mut()
+             .unwrap()
+-            .layout_bounds(layout_id, scale_factor)
++            .layout_bounds(layout_id, scale_factor, direction)
+             .map(Into::into);
+         let snapped_offset = self.pixel_snap_point(self.element_offset());
+         bounds.origin += snapped_offset;

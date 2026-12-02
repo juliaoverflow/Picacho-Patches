@@ -65,6 +65,9 @@ pub(crate) struct TestWindowState {
     decorations: Decorations,
     external_drag_files: Vec<(PathBuf, bool)>,
     start_external_drag_result: bool,
+    /// The accessibility adapter's callbacks, for tests to act as a screen
+    /// reader (`simulate_a11y_activation`, `simulate_a11y_action`).
+    a11y_callbacks: Option<Arc<crate::A11yCallbacks>>,
 }
 
 #[derive(Clone)]
@@ -147,6 +150,7 @@ impl TestWindow {
             decorations: Decorations::default(),
             external_drag_files: Vec::new(),
             start_external_drag_result: false,
+            a11y_callbacks: None,
         })))
     }
     pub fn simulate_close(&self) {
@@ -177,6 +181,32 @@ impl TestWindow {
 
     pub fn frame_scheduled(&self) -> bool {
         self.0.lock().frame_scheduled
+    }
+
+    /// Simulates assistive technology (a screen reader) connecting: from the
+    /// next frame on, the window builds its accessibility tree, which
+    /// `Window::debug_a11y_tree_json` shows.
+    pub fn simulate_a11y_activation(&self) {
+        let callbacks = self.0.lock().a11y_callbacks.clone();
+        if let Some(callbacks) = callbacks {
+            let _ = (callbacks.activation)();
+        }
+    }
+
+    /// Simulates assistive technology disconnecting.
+    pub fn simulate_a11y_deactivation(&self) {
+        let callbacks = self.0.lock().a11y_callbacks.clone();
+        if let Some(callbacks) = callbacks {
+            (callbacks.deactivation)();
+        }
+    }
+
+    /// Simulates assistive technology requesting an action of a node.
+    pub fn simulate_a11y_action(&self, request: accesskit::ActionRequest) {
+        let callbacks = self.0.lock().a11y_callbacks.clone();
+        if let Some(callbacks) = callbacks {
+            (callbacks.action)(request);
+        }
     }
 
     pub fn simulate_visibility_change(&self, visibility: WindowVisibility) {
@@ -379,6 +409,10 @@ impl TestWindow {
 }
 
 impl PlatformWindow for TestWindow {
+    fn a11y_init(&self, callbacks: crate::A11yCallbacks) {
+        self.0.lock().a11y_callbacks = Some(Arc::new(callbacks));
+    }
+
     fn visual_viewport_bounds(&self) -> Bounds<Pixels> {
         let state = self.0.lock();
         state

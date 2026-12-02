@@ -467,7 +467,10 @@ impl Element for UniformList {
                                 }
                             }
                         }
-                        scroll_offset = *updated_scroll_offset
+                        scroll_offset = super::div::mirror_scroll_offset(
+                            *updated_scroll_offset,
+                            window.layout_direction().is_rtl(),
+                        );
                     }
 
                     let scroll_top = -scroll_offset.y.to_f64();
@@ -496,8 +499,16 @@ impl Element for UniformList {
                     window.with_content_mask(Some(content_mask), |window| {
                         for (mut item, ix) in items.into_iter().zip(visible_range.clone()) {
                             let item_top = item_height_f64 * ix as f64 - scroll_top;
-                            let item_origin = padded_bounds.origin
-                                + point(scroll_offset.x, Pixels::from(item_top));
+                            // Items as wide as the list and what it scrolled
+                            // past: right to left, they reach past its right
+                            // edge by that much, starting at its left.
+                            let item_x = if window.layout_direction().is_rtl() {
+                                Pixels::ZERO
+                            } else {
+                                scroll_offset.x
+                            };
+                            let item_origin =
+                                padded_bounds.origin + point(item_x, Pixels::from(item_top));
 
                             let available_width = if can_scroll_horizontally {
                                 padded_bounds.size.width + scroll_offset.x.abs()

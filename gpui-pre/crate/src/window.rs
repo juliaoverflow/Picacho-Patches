@@ -2,6 +2,7 @@
 use crate::DebugFrameOverlayMode;
 #[cfg(any(feature = "inspector", debug_assertions))]
 use crate::Inspector;
+use crate::LayoutDirection;
 #[cfg(feature = "profiler")]
 use crate::profiler;
 use crate::subscription::SingleSubscriberSet;
@@ -1039,6 +1040,7 @@ pub(crate) struct DeferredDraw {
     parent_node: DispatchNodeId,
     element_id_stack: ElementIdStack,
     text_style_stack: Vec<TextStyleRefinement>,
+    layout_direction_stack: Vec<LayoutDirection>,
     content_mask: Option<ContentMask<Pixels>>,
     rem_size: Pixels,
     element: Option<AnyElement>,
@@ -1253,6 +1255,11 @@ pub struct Window {
     pub(crate) root: Option<AnyView>,
     pub(crate) element_id_stack: ElementIdStack,
     pub(crate) text_style_stack: Vec<TextStyleRefinement>,
+    /// The layout directions elements chose for themselves and their
+    /// descendants, innermost last (`with_layout_direction`).
+    pub(crate) layout_direction_stack: Vec<LayoutDirection>,
+    /// The app's layout direction, as of this frame.
+    base_layout_direction: LayoutDirection,
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
     pub(crate) element_opacity: f32,
@@ -2448,6 +2455,8 @@ impl Window {
             root: None,
             element_id_stack: ElementIdStack::default(),
             text_style_stack: Vec::new(),
+            layout_direction_stack: Vec::new(),
+            base_layout_direction: cx.layout_direction,
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
@@ -2825,11 +2834,17 @@ impl Window {
     }
 
     /// The current text style. Which is composed of all the style refinements provided to `with_text_style`.
+    ///
+    /// Its alignment is as laid out in [`Window::layout_direction`]: text
+    /// styled to align left (the default) aligns to the start of the line,
+    /// on the right in a right-to-left layout, and text styled to align
+    /// right aligns to its end.
     pub fn text_style(&self) -> TextStyle {
         let mut style = TextStyle::default();
         for refinement in &self.text_style_stack {
             style.refine(refinement);
         }
+        style.text_align = self.layout_direction().text_align(style.text_align);
         style
     }
 
@@ -3852,6 +3867,12 @@ impl Window {
         self.invalidate_entities();
         cx.entities.clear_accessed();
         debug_assert!(self.rendered_entity_stack.is_empty());
+        if self.base_layout_direction != cx.layout_direction {
+            self.base_layout_direction = cx.layout_direction;
+            // Nothing laid out in the other direction may be reused.
+            self.refresh();
+        }
+        self.layout_direction_stack.clear();
         self.invalidator.set_dirty(false);
         self.requested_autoscroll = None;
 
@@ -4315,6 +4336,8 @@ impl Window {
                         .clone_from(&deferred_draw.element_id_stack);
                     self.text_style_stack
                         .clone_from(&deferred_draw.text_style_stack);
+                    self.layout_direction_stack
+                        .clone_from(&deferred_draw.layout_direction_stack);
                     (
                         deferred_draw.element.take(),
                         deferred_draw.parent_node,
@@ -4356,6 +4379,7 @@ impl Window {
 
             self.element_id_stack.clear();
             self.text_style_stack.clear();
+            self.layout_direction_stack.clear();
             round_start = round_end;
         }
     }
@@ -4375,6 +4399,8 @@ impl Window {
             let deferred_draw = &mut deferred_draws[deferred_draw_ix];
             self.element_id_stack
                 .clone_from(&deferred_draw.element_id_stack);
+            self.layout_direction_stack
+                .clone_from(&deferred_draw.layout_direction_stack);
             self.next_frame
                 .dispatch_tree
                 .set_active_node(deferred_draw.parent_node);
@@ -4400,6 +4426,7 @@ impl Window {
         }
         self.next_frame.deferred_draws = deferred_draws;
         self.element_id_stack.clear();
+        self.layout_direction_stack.clear();
     }
 
     fn deferred_draw_traversal_order(&mut self) -> SmallVec<[usize; 8]> {
@@ -4460,6 +4487,7 @@ impl Window {
                     parent_node: reused_subtree.refresh_node_id(deferred_draw.parent_node),
                     element_id_stack: deferred_draw.element_id_stack.clone(),
                     text_style_stack: deferred_draw.text_style_stack.clone(),
+                    layout_direction_stack: deferred_draw.layout_direction_stack.clone(),
                     content_mask: deferred_draw.content_mask,
                     rem_size: deferred_draw.rem_size,
                     priority: deferred_draw.priority,
@@ -4544,6 +4572,34 @@ impl Window {
             self.text_style_stack.push(style);
             let result = f(self);
             self.text_style_stack.pop();
+            result
+        } else {
+            f(self)
+        }
+    }
+
+    /// The direction the element being drawn is laid out in: the innermost
+    /// direction an element chose with [`Styled::layout_direction`], else
+    /// the app's ([`App::layout_direction`]).
+    pub fn layout_direction(&self) -> LayoutDirection {
+        self.layout_direction_stack
+            .last()
+            .copied()
+            .unwrap_or(self.base_layout_direction)
+    }
+
+    /// Calls `f` with `direction` (when given) as the direction elements
+    /// are laid out in: see [`Window::layout_direction`]. This method
+    /// should only be called as part of element drawing.
+    pub fn with_layout_direction<F, R>(&mut self, direction: Option<LayoutDirection>, f: F) -> R
+    where
+        F: FnOnce(&mut Self) -> R,
+    {
+        self.invalidator.debug_assert_paint_or_prepaint();
+        if let Some(direction) = direction {
+            self.layout_direction_stack.push(direction);
+            let result = f(self);
+            self.layout_direction_stack.pop();
             result
         } else {
             f(self)
@@ -4943,6 +4999,7 @@ impl Window {
             parent_node,
             element_id_stack: self.element_id_stack.clone(),
             text_style_stack: self.text_style_stack.clone(),
+            layout_direction_stack: self.layout_direction_stack.clone(),
             content_mask,
             rem_size: self.rem_size(),
             priority,
@@ -5798,11 +5855,12 @@ impl Window {
         self.invalidator.debug_assert_prepaint();
 
         let scale_factor = self.scale_factor();
+        let direction = self.layout_direction();
         let mut bounds = self
             .layout_engine
             .as_mut()
             .unwrap()
-            .layout_bounds(layout_id, scale_factor)
+            .layout_bounds(layout_id, scale_factor, direction)
             .map(Into::into);
         let snapped_offset = self.pixel_snap_point(self.element_offset());
         bounds.origin += snapped_offset;

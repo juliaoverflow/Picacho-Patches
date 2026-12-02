@@ -14,8 +14,19 @@ use uuid::Uuid;
 /// Represents an iOS display (UIScreen).
 #[derive(Debug)]
 pub(crate) struct IosDisplay {
-    /// The UIScreen object
+    /// The UIScreen object, retained: GPUI may keep a display after its
+    /// screen was disconnected (an external display unplugged).
     screen: *mut objc2::runtime::AnyObject,
+}
+
+impl Drop for IosDisplay {
+    fn drop(&mut self) {
+        if !self.screen.is_null() {
+            unsafe {
+                let _: () = msg_send![self.screen, release];
+            }
+        }
+    }
 }
 
 unsafe impl Send for IosDisplay {}
@@ -26,6 +37,26 @@ impl IosDisplay {
     pub fn main() -> Self {
         unsafe {
             let screen: *mut objc2::runtime::AnyObject = msg_send![class!(UIScreen), mainScreen];
+            Self::retaining(screen)
+        }
+    }
+
+    /// The display of `screen` (a UIScreen), or the main screen's for null.
+    pub fn for_screen(screen: *mut objc2::runtime::AnyObject) -> Self {
+        if screen.is_null() {
+            Self::main()
+        } else {
+            Self::retaining(screen)
+        }
+    }
+
+    /// Holds `screen` (null stays null: every message to it is a no-op).
+    fn retaining(screen: *mut objc2::runtime::AnyObject) -> Self {
+        if screen.is_null() {
+            return Self { screen };
+        }
+        unsafe {
+            let screen: *mut objc2::runtime::AnyObject = msg_send![screen, retain];
             Self { screen }
         }
     }
@@ -38,7 +69,7 @@ impl IosDisplay {
 
             (0..count).map(move |i| {
                 let screen: *mut objc2::runtime::AnyObject = msg_send![screens, objectAtIndex: i];
-                Self { screen }
+                Self::retaining(screen)
             })
         }
     }

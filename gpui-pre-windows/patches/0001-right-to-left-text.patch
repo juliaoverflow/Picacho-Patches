@@ -1,0 +1,154 @@
+Right-to-left paragraphs and runs laid out from the right
+
+diff --git a/Cargo.toml b/Cargo.toml
+index c23d6ac..358810f 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -103,6 +103,9 @@ default-features = false
+ [target.'cfg(target_os = "windows")'.dependencies.itertools]
+ version = "0.14.0"
+ 
++[target.'cfg(target_os = "windows")'.dependencies.unicode-bidi]
++version = "0.3.18"
++
+ [target.'cfg(target_os = "windows")'.dependencies.log]
+ version = "0.4"
+ features = ["std"]
+diff --git a/src/direct_write.rs b/src/direct_write.rs
+index 82ff963..840ed7e 100644
+--- a/src/direct_write.rs
++++ b/src/direct_write.rs
+@@ -535,6 +535,18 @@ impl DirectWriteState {
+                 layout
+             };
+ 
++            // A paragraph whose first strong character reads right to left
++            // is laid out right to left, as Core Text and cosmic-text lay
++            // it out: its first word on the right. Laid out that wide, so
++            // it's aligned to the right of the line rather than of an
++            // endless one.
++            let right_to_left =
++                unicode_bidi::get_base_direction(text) == unicode_bidi::Direction::Rtl;
++            if right_to_left {
++                text_layout.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
++                text_layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
++            }
++
+             let (ascent, descent) = {
+                 let mut first_metrics = [DWRITE_LINE_METRICS::default(); 4];
+                 let mut line_count = 0u32;
+@@ -572,6 +584,14 @@ impl DirectWriteState {
+                 break_ligatures = !break_ligatures;
+             }
+ 
++            let mut line_width = 0.0;
++            if right_to_left {
++                let mut metrics = DWRITE_TEXT_METRICS::default();
++                text_layout.GetMetrics(&mut metrics)?;
++                line_width = metrics.widthIncludingTrailingWhitespace;
++                text_layout.SetMaxWidth(line_width.max(0.0))?;
++            }
++
+             let mut runs = Vec::new();
+             let mut renderer_context = RendererContext {
+                 text_system: self,
+@@ -579,7 +599,7 @@ impl DirectWriteState {
+                 index_converter: StringIndexConverter::new(text),
+                 runs: &mut runs,
+                 layout: &text_layout,
+-                width: 0.0,
++                width: line_width,
+             };
+             text_layout.Draw(
+                 Some((&raw mut renderer_context).cast::<c_void>().cast_const()),
+@@ -1290,7 +1310,7 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
+     fn DrawGlyphRun(
+         &self,
+         clientdrawingcontext: *const ::core::ffi::c_void,
+-        _baselineoriginx: f32,
++        baselineoriginx: f32,
+         _baselineoriginy: f32,
+         _measuringmode: DWRITE_MEASURING_MODE,
+         glyphrun: *const DWRITE_GLYPH_RUN,
+@@ -1377,13 +1397,15 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
+                 context
+                     .index_converter
+                     .advance_to_utf16_ix(position as usize);
++                // Where the layout put it, which in right-to-left text isn't
++                // after what was drawn before.
+                 glyphs.push(ShapedGlyph {
+                     id: GlyphId(u32::from(space)),
+-                    position: point(px(context.width), px(0.0)),
++                    position: point(px(metrics.left), px(0.0)),
+                     index: context.index_converter.utf8_ix,
+                     is_emoji: false,
+                 });
+-                context.width += metrics.width;
++                context.width = context.width.max(metrics.left + metrics.width);
+             }
+             if !glyphs.is_empty() {
+                 context.runs.push(ShapedRun { font_id, glyphs });
+@@ -1420,9 +1442,15 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
+                 )?
+             };
+ 
++            // The run starts at its origin: its left edge, or its right
++            // edge where it reads right to left (odd bidi levels), its
++            // glyphs then placed leftwards in the text's order, each
++            // offset in the direction it reads.
++            let right_to_left = glyphrun.bidiLevel & 1 == 1;
+             let cluster_analyzer = ClusterAnalyzer::new(cluster_map, glyph_count);
+             let mut utf16_idx = desc.textPosition as usize;
+             let mut glyph_idx = 0;
++            let mut pen = baselineoriginx;
+             let mut glyphs = Vec::with_capacity(glyph_count);
+             for (cluster_utf16_len, cluster_glyph_count) in cluster_analyzer {
+                 context.index_converter.advance_to_utf16_ix(utf16_idx);
+@@ -1436,19 +1464,30 @@ impl IDWriteTextRenderer_Impl for TextRenderer_Impl {
+                     let is_emoji =
+                         color_font && is_color_glyph(font_face, id, &context.components.factory);
+                     let this_glyph_idx = glyph_idx + cluster_glyph_idx;
++                    let advance = glyph_advances[this_glyph_idx];
++                    let offset = glyph_offsets[this_glyph_idx].advanceOffset;
++                    let x = if right_to_left {
++                        pen -= advance;
++                        pen - offset
++                    } else {
++                        let x = pen + offset;
++                        pen += advance;
++                        x
++                    };
+                     glyphs.push(ShapedGlyph {
+                         id,
+-                        position: point(
+-                            px(context.width + glyph_offsets[this_glyph_idx].advanceOffset),
+-                            px(-glyph_offsets[this_glyph_idx].ascenderOffset),
+-                        ),
++                        position: point(px(x), px(-glyph_offsets[this_glyph_idx].ascenderOffset)),
+                         index: context.index_converter.utf8_ix,
+                         is_emoji,
+                     });
+-                    context.width += glyph_advances[this_glyph_idx];
+                 }
+                 glyph_idx += cluster_glyph_count;
+             }
++            context.width = context.width.max(pen).max(baselineoriginx);
++            // Left to right, as GPUI paints and measures a line's glyphs.
++            if right_to_left {
++                glyphs.reverse();
++            }
+             context.runs.push(ShapedRun { font_id, glyphs });
+         }
+         Ok(())
+@@ -1550,6 +1589,11 @@ impl<'a> StringIndexConverter<'a> {
+     }
+ 
+     fn advance_to_utf16_ix(&mut self, utf16_target: usize) {
++        // Right-to-left text draws later text first: start over.
++        if utf16_target < self.utf16_ix {
++            self.utf8_ix = 0;
++            self.utf16_ix = 0;
++        }
+         for (ix, c) in self.text[self.utf8_ix..].char_indices() {
+             if self.utf16_ix >= utf16_target {
+                 self.utf8_ix += ix;

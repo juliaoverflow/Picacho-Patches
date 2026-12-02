@@ -586,6 +586,13 @@ fn start_text_align(cx: &App) -> TextAlign {
     }
 }
 
+/// `align` (styled for a left-to-right window) as the window lays the
+/// input out: GPUI mirrors a right-to-left window, and with it what
+/// "left" means, but the input draws its own text unmirrored.
+fn window_text_align(align: TextAlign, window: &Window) -> TextAlign {
+    window.layout_direction().text_align(align)
+}
+
 impl RenderOnce for Input {
     fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         const LINE_HEIGHT: Rems = Rems(1.25);
@@ -595,6 +602,7 @@ impl RenderOnce for Input {
             .text
             .text_align
             .unwrap_or_else(|| start_text_align(cx));
+        let text_align = window_text_align(text_align, window);
         let state = self.state.clone();
         state.install_token_presentation(
             Some(self.token_renderer.unwrap_or_else(|| {
@@ -1090,6 +1098,19 @@ mod tests {
             assert_eq!(start_text_align(cx), TextAlign::Left);
             LayoutDirection::Rtl.set_global(cx);
             assert_eq!(start_text_align(cx), TextAlign::Right);
+        });
+    }
+
+    #[gpui::test]
+    fn text_align_follows_the_windows_layout_direction(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_layout_direction(gpui::LayoutDirection::RightToLeft));
+        let window = cx.add_empty_window();
+        window.update(|window, _| {
+            assert_eq!(window_text_align(TextAlign::Left, window), TextAlign::Right);
+            assert_eq!(
+                window_text_align(TextAlign::Center, window),
+                TextAlign::Center
+            );
         });
     }
 

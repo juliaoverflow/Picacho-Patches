@@ -17,10 +17,11 @@ use crate::frame_demand::FrameDemand;
 
 use gpui::{
     point, px, size, AnyWindowHandle, AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTile,
-    Bounds, Capslock, DevicePixels, DispatchEventResult, GpuSpecs, Modifiers, Pixels,
+    Bounds, Capslock, DevicePixels, DispatchEventResult, Edges, GpuSpecs, Modifiers, Pixels,
     PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PromptButton, PromptLevel, RequestFrameOptions, Scene, Size, TileId, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowParams, WindowVisibility,
+    PromptButton, PromptLevel, RequestFrameOptions, Scene, Size, TextInputStateChange, TileId,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowInsets,
+    WindowParams, WindowVisibility,
 };
 use gpui_wgpu::{wgpu, GpuContext, WgpuContext, WgpuRenderer, WgpuSurfaceConfig};
 use objc2::encode::{Encode, Encoding, RefEncode};
@@ -38,8 +39,6 @@ use std::{
     rc::Rc,
     sync::Arc,
 };
-
-const GPUI_WINDOW_IVAR: &str = "gpui_window_ptr";
 
 /// Lightweight window handle for wgpu surface creation.
 /// Stores the raw UIView pointer needed by wgpu to create a Metal surface.
@@ -71,6 +70,63 @@ impl HasDisplayHandle for RawIosWindow {
         let handle = UiKitDisplayHandle::new();
         Ok(unsafe { raw_window_handle::DisplayHandle::borrow_raw(handle.into()) })
     }
+}
+
+/// UIKit's display handle, which carries nothing: what the Metal wgpu
+/// instance is made with (no window of its own, which it would outlive).
+#[derive(Debug, Clone, Copy)]
+struct UiKitDisplay;
+
+impl HasDisplayHandle for UiKitDisplay {
+    fn display_handle(
+        &self,
+    ) -> std::result::Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError>
+    {
+        let handle = UiKitDisplayHandle::new();
+        Ok(unsafe { raw_window_handle::DisplayHandle::borrow_raw(handle.into()) })
+    }
+}
+
+/// A renderer for `raw_window`'s view. Every window shares one GPU
+/// context (device, queue, pipelines), made with the first window:
+/// `gpui_wgpu::WgpuContext::instance()` enables only Vulkan and GL, so the
+/// first window makes a Metal instance and a surface for its view, and the
+/// context from them; later windows' renderers make their surfaces from
+/// that context's instance.
+fn create_renderer(
+    raw_window: RawIosWindow,
+    config: WgpuSurfaceConfig,
+) -> anyhow::Result<WgpuRenderer> {
+    let shared = GPU_CONTEXT.with(|c| c.borrow().clone());
+    if let Some(context) = shared.filter(|c| c.borrow().is_some()) {
+        return WgpuRenderer::new(context, &raw_window, config, None);
+    }
+    let metal_instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::METAL,
+        flags: wgpu::InstanceFlags::default(),
+        backend_options: wgpu::BackendOptions::default(),
+        memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+        // Surfaces made without a raw display handle use the instance's.
+        display: Some(Box::new(UiKitDisplay)),
+    });
+    // A surface for adapter selection, which needs one to test against.
+    let window_handle = raw_window
+        .window_handle()
+        .map_err(|e| anyhow::anyhow!("iOS window handle unavailable: {e}"))?;
+    let target = wgpu::SurfaceTargetUnsafe::RawHandle {
+        raw_display_handle: None,
+        raw_window_handle: window_handle.as_raw(),
+    };
+    // Safety: the view outlives the surface, which is dropped below.
+    let surface = unsafe { metal_instance.create_surface_unsafe(target) }
+        .map_err(|e| anyhow::anyhow!("Failed to create the iOS wgpu Metal surface: {e}"))?;
+    let context = WgpuContext::new(metal_instance, &surface, &config, None)?;
+    // The renderer makes its own, from the context's instance.
+    drop(surface);
+    let gpu_context: GpuContext = Rc::new(RefCell::new(Some(context)));
+    let renderer = WgpuRenderer::new(gpu_context.clone(), &raw_window, config, None)?;
+    GPU_CONTEXT.with(|c| *c.borrow_mut() = Some(gpu_context));
+    Ok(renderer)
 }
 
 static METAL_VIEW_CLASS_REGISTERED: std::sync::Once = std::sync::Once::new();
@@ -108,16 +164,12 @@ fn register_view_controller_class() -> &'static AnyClass {
                 let _: () = msg_send![super(this, superclass), viewDidLayoutSubviews];
             }
 
-            // Notify all registered GPUI windows about the layout change.
-            if let Some(wrapper) = super::ffi::IOS_WINDOW_LIST.get() {
-                unsafe {
-                    let windows = &*wrapper.0.get();
-                    for &window_ptr in windows.iter() {
-                        if !window_ptr.is_null() {
-                            let window = &*window_ptr;
-                            window.handle_layout_change();
-                        }
-                    }
+            // Only this controller's window: each window has its own (an
+            // iPad shows several, each sized by its scene).
+            unsafe {
+                let view: *mut AnyObject = msg_send![this, view];
+                if let Some(window) = window_of_view(view) {
+                    window.handle_layout_change();
                 }
             }
         }
@@ -152,21 +204,16 @@ pub fn set_status_bar_style(style: crate::StatusBarContentStyle) {
     };
     STATUS_BAR_STYLE.store(value, std::sync::atomic::Ordering::Relaxed);
 
-    // Ask UIKit to re-query the status bar style
-    unsafe {
-        if let Some(wrapper) = super::ffi::IOS_WINDOW_LIST.get() {
-            let windows = &*wrapper.0.get();
-            if let Some(&window_ptr) = windows.last() {
-                if !window_ptr.is_null() {
-                    let window = &*window_ptr;
-                    let vc = window.view_controller;
-                    if !vc.is_null() {
-                        let _: () = msg_send![vc, setNeedsStatusBarAppearanceUpdate];
-                    }
-                }
+    // Ask UIKit to re-query the status bar style, in every window: the
+    // style is the app's (its theme), whichever scene shows it.
+    super::ffi::for_each_window(|window| {
+        let vc = window.view_controller;
+        if !vc.is_null() {
+            unsafe {
+                let _: () = msg_send![vc, setNeedsStatusBarAppearanceUpdate];
             }
         }
-    }
+    });
 }
 
 /// Register a custom UIView subclass that uses CAMetalLayer as its backing layer.
@@ -251,12 +298,12 @@ fn register_metal_view_class() -> &'static AnyClass {
                 _sel: Sel,
                 recognizer: *mut AnyObject,
             ) {
-                #[allow(deprecated)]
-                let window_ptr: *mut std::ffi::c_void = *(*this).get_ivar(GPUI_WINDOW_IVAR);
-                if window_ptr.is_null() {
+                let Some(window) = window_of_view(this) else {
+                    return;
+                };
+                if window.is_closed() {
                     return;
                 }
-                let window = &*(window_ptr as *const IosWindow);
                 let state: isize = msg_send![recognizer, state];
                 let phase = match state {
                     1 => gpui::TouchPhase::Started,
@@ -272,14 +319,12 @@ fn register_metal_view_class() -> &'static AnyClass {
                 else {
                     return;
                 };
-                if let Some(callback) = window.input_callback.borrow_mut().as_mut() {
-                    callback(PlatformInput::Pinch(gpui::PinchEvent {
-                        position: point(px(center.x as f32), px(center.y as f32)),
-                        delta,
-                        modifiers: window.modifiers.get(),
-                        phase,
-                    }));
-                }
+                window.dispatch_input(PlatformInput::Pinch(gpui::PinchEvent {
+                    position: point(px(center.x as f32), px(center.y as f32)),
+                    delta,
+                    modifiers: window.modifiers.get(),
+                    phase,
+                }));
             }
             decl.add_method(
                 sel!(gpuiPinch:),
@@ -331,8 +376,11 @@ fn register_text_input_view_class() -> &'static AnyClass {
             begin_edit(this);
             let _forwarding = ForwardingGuard(this);
 
-            let window_ptr: *mut c_void = *(*this).get_ivar(GPUI_WINDOW_IVAR);
-            if window_ptr.is_null() {
+            // Held through the edit: what it sends GPUI may close the window.
+            let Some(window) = window_of_view(this) else {
+                return;
+            };
+            if window.is_closed() {
                 return;
             }
             let marked: *mut AnyObject = msg_send![this, markedTextRange];
@@ -348,7 +396,6 @@ fn register_text_input_view_class() -> &'static AnyClass {
             let was_marked = (*this).get_ivar::<Bool>("gpui_marked_text").as_bool();
             let is_marked = !marked.is_null();
             *(*this).get_mut_ivar::<Bool>("gpui_marked_text") = Bool::new(is_marked);
-            let window = &*(window_ptr as *const IosWindow);
 
             if is_marked {
                 let selected: super::text_input::ObjcNSRange = msg_send![this, selectedRange];
@@ -466,11 +513,10 @@ fn register_text_input_view_class() -> &'static AnyClass {
             let text: *mut AnyObject = msg_send![this, text];
             let length: usize = msg_send![text, length];
             let native = length != 0 || (*this).get_ivar::<Bool>("gpui_marked_text").as_bool();
-            let window_ptr: *mut c_void = *(*this).get_ivar(GPUI_WINDOW_IVAR);
-            let gpui = if native || window_ptr.is_null() {
+            let gpui = if native {
                 None
             } else {
-                (&*(window_ptr as *const IosWindow)).selection_at_document_start()
+                window_of_view(this).and_then(|w| w.selection_at_document_start())
             };
             if let Some(at_start) = gpui {
                 return Bool::new(at_start);
@@ -491,9 +537,8 @@ fn register_text_input_view_class() -> &'static AnyClass {
             let depth = *(*this).get_ivar::<usize>("gpui_edit_depth");
             if length == 0 && depth == 0 && !(*this).get_ivar::<Bool>("gpui_marked_text").as_bool()
             {
-                let window_ptr: *mut c_void = *(*this).get_ivar(GPUI_WINDOW_IVAR);
-                if !window_ptr.is_null() {
-                    (&*(window_ptr as *const IosWindow)).handle_delete_backward();
+                if let Some(window) = window_of_view(this) {
+                    window.handle_delete_backward();
                 }
                 return;
             }
@@ -561,15 +606,12 @@ fn register_text_input_view_class() -> &'static AnyClass {
 /// Handle touch events from the GPUIMetalView
 fn handle_touches(view: *mut AnyObject, touches: *mut AnyObject, event: *mut AnyObject) {
     unsafe {
-        // Get the window pointer from the view's ivar
-        #[allow(deprecated)]
-        let window_ptr: *mut std::ffi::c_void = *(*view).get_ivar(GPUI_WINDOW_IVAR);
-        if window_ptr.is_null() {
+        // Held through every touch: one may close the window (its close
+        // button), which GPUI then destroys while this still runs.
+        let Some(window) = window_of_view(view) else {
             log::warn!("GPUI iOS: Touch event but no window pointer set");
             return;
-        }
-
-        let window = &*(window_ptr as *const IosWindow);
+        };
 
         // Get all touches from the set
         let all_touches: *mut AnyObject = msg_send![touches, allObjects];
@@ -582,10 +624,289 @@ fn handle_touches(view: *mut AnyObject, touches: *mut AnyObject, event: *mut Any
     }
 }
 
+/// The window a GPUI view (the Metal view or its text input view) belongs
+/// to, if it is still open, held for as long as the caller keeps it.
+///
+/// # Safety
+/// Main thread only; `view` is null or a live object.
+unsafe fn window_of_view(view: *mut AnyObject) -> Option<Rc<IosWindow>> {
+    if view.is_null() {
+        return None;
+    }
+    let object = unsafe { &*view };
+    // Only GPUI's own views carry the pointer; anything else has none.
+    let ivar = object.class().instance_variable(c"gpui_window_ptr")?;
+    let ptr: *mut c_void = unsafe { *ivar.load::<*mut c_void>(object) };
+    super::ffi::window_rc(ptr)
+}
+
+/// Sets (or, with null, clears) the window pointer a GPUI view carries.
+///
+/// # Safety
+/// Main thread only; `view` is null or a live GPUI view.
+unsafe fn set_window_of_view(view: *mut AnyObject, window: *const IosWindow) {
+    if view.is_null() {
+        return;
+    }
+    let object = unsafe { &mut *view };
+    if let Some(ivar) = object.class().instance_variable(c"gpui_window_ptr") {
+        unsafe { *ivar.load_mut::<*mut c_void>(object) = window as *mut c_void };
+    }
+}
+
+/// Puts a callback taken out for a call back, unless one was set meanwhile.
+fn restore<T: ?Sized>(slot: &RefCell<Option<Box<T>>>, callback: Box<T>) {
+    if let Ok(mut slot) = slot.try_borrow_mut() {
+        if slot.is_none() {
+            *slot = Some(callback);
+        }
+    }
+}
+
+/// UIEdgeInsets { top, left, bottom, right }.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct UIEdgeInsets {
+    top: f64,
+    left: f64,
+    bottom: f64,
+    right: f64,
+}
+
+unsafe impl Encode for UIEdgeInsets {
+    const ENCODING: Encoding = Encoding::Struct(
+        "UIEdgeInsets",
+        &[
+            Encoding::Double,
+            Encoding::Double,
+            Encoding::Double,
+            Encoding::Double,
+        ],
+    );
+}
+
+unsafe impl RefEncode for UIEdgeInsets {
+    const ENCODING_REF: Encoding = Encoding::Pointer(&Self::ENCODING);
+}
+
+/// `view`'s safe area insets, `(top, bottom, left, right)` in points.
+///
+/// # Safety
+/// Main thread only; `view` is a live UIView.
+unsafe fn view_safe_area(view: *mut AnyObject) -> (f32, f32, f32, f32) {
+    let insets: UIEdgeInsets = unsafe { msg_send![view, safeAreaInsets] };
+    let clean = |v: f64| {
+        if v.is_finite() {
+            v.max(0.0) as f32
+        } else {
+            0.0
+        }
+    };
+    (
+        clean(insets.top),
+        clean(insets.bottom),
+        clean(insets.left),
+        clean(insets.right),
+    )
+}
+
+/// The software keyboard as UIKit last said it would be.
+#[derive(Clone, Copy)]
+struct KeyboardFrame {
+    /// Its end frame, in its screen's coordinates.
+    frame: ObjcCGRect,
+    /// The screen it is on (the notification's object, when it is one):
+    /// only compared, never followed.
+    screen: *mut AnyObject,
+}
+
+impl KeyboardFrame {
+    /// How far the keyboard covers `view` from its bottom edge, in points: 0
+    /// when it is on another screen, beside the view, or floating (not
+    /// docked to the bottom of the view).
+    ///
+    /// # Safety
+    /// Main thread only; `view` is a live UIView.
+    unsafe fn overlap_in(&self, view: *mut AnyObject) -> f32 {
+        unsafe {
+            let host: *mut AnyObject = msg_send![view, window];
+            if host.is_null() {
+                return 0.0;
+            }
+            let screen: *mut AnyObject = msg_send![host, screen];
+            if screen.is_null() || (!self.screen.is_null() && self.screen != screen) {
+                return 0.0;
+            }
+            // In Stage Manager a window is anywhere on the screen: the
+            // frame is converted from the screen's space to the view's.
+            let space: *mut AnyObject = msg_send![screen, coordinateSpace];
+            let frame: ObjcCGRect =
+                msg_send![view, convertRect: self.frame, fromCoordinateSpace: space];
+            let bounds: ObjcCGRect = msg_send![view, bounds];
+            let left = frame.x.max(bounds.x);
+            let right = (frame.x + frame.width).min(bounds.x + bounds.width);
+            let top = frame.y.max(bounds.y);
+            let bottom = (frame.y + frame.height).min(bounds.y + bounds.height);
+            if !(right > left && bottom > top) {
+                return 0.0;
+            }
+            // Docked: it reaches the view's bottom edge.
+            if (bounds.y + bounds.height) - bottom > 1.0 {
+                return 0.0;
+            }
+            let overlap = bottom - top;
+            if overlap.is_finite() {
+                overlap.clamp(0.0, bounds.height.max(0.0)) as f32
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
+thread_local! {
+    /// The software keyboard, while it is up (or on its way up).
+    static KEYBOARD: Cell<Option<KeyboardFrame>> = const { Cell::new(None) };
+}
+
+static KEYBOARD_OBSERVERS: std::sync::Once = std::sync::Once::new();
+
+/// Watches the software keyboard once for the process: each window works
+/// out how much of it the keyboard covers (`IosWindow::update_insets`),
+/// as windows are anywhere on the screen in Stage Manager, or on another
+/// screen.
+fn ensure_keyboard_observers() {
+    KEYBOARD_OBSERVERS.call_once(|| unsafe {
+        let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
+        let change = block2::RcBlock::new(move |notification: *mut AnyObject| {
+            if notification.is_null() {
+                return;
+            }
+            let info: *mut AnyObject = msg_send![notification, userInfo];
+            if info.is_null() {
+                return;
+            }
+            let key = crate::ios::util::nsstring("UIKeyboardFrameEndUserInfoKey");
+            let value: *mut AnyObject = msg_send![info, objectForKey: key];
+            if value.is_null() {
+                return;
+            }
+            let frame: ObjcCGRect = msg_send![value, CGRectValue];
+            let object: *mut AnyObject = msg_send![notification, object];
+            let is_screen = !object.is_null() && {
+                let screen_class = class!(UIScreen);
+                let is: Bool = msg_send![object, isKindOfClass: screen_class];
+                is.as_bool()
+            };
+            KEYBOARD.with(|k| {
+                k.set(Some(KeyboardFrame {
+                    frame,
+                    screen: if is_screen { object } else { ptr::null_mut() },
+                }))
+            });
+            keyboard_moved();
+        });
+        let hide = block2::RcBlock::new(move |_notification: *mut AnyObject| {
+            KEYBOARD.with(|k| k.set(None));
+            keyboard_moved();
+        });
+        let names = [
+            ("UIKeyboardWillShowNotification", &change),
+            ("UIKeyboardWillChangeFrameNotification", &change),
+            ("UIKeyboardWillHideNotification", &hide),
+        ];
+        for (name, block) in names {
+            let name = crate::ios::util::nsstring(name);
+            let _: *mut AnyObject = msg_send![center,
+                addObserverForName: name,
+                object: ptr::null::<AnyObject>(),
+                queue: ptr::null::<AnyObject>(),
+                usingBlock: &**block
+            ];
+        }
+        // Observing for the app's lifetime.
+        std::mem::forget(change);
+        std::mem::forget(hide);
+    });
+}
+
+/// The keyboard moved: every window lays its insets out again, and the
+/// legacy keyboard height follows the window input goes to.
+fn keyboard_moved() {
+    super::ffi::for_each_window(|window| window.update_insets());
+    let height = super::ffi::focused_window().map_or(0.0, |w| w.keyboard_overlap.get());
+    crate::set_keyboard_height(height);
+}
+
+/// The most characters of a window's title its scene shows.
+const MAX_SCENE_TITLE: usize = 256;
+
+/// Window ids handed out (see [`IosWindow::id`]); 0 is never one.
+static NEXT_WINDOW_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+thread_local! {
+    /// Bumped each time a window becomes active, so the one active last
+    /// is known (see `ffi::focused_window`).
+    static ACTIVATION_SERIAL: Cell<u64> = const { Cell::new(0) };
+    /// The GPU context every window renders with: one Metal device for
+    /// the process, however many scenes show windows.
+    static GPU_CONTEXT: RefCell<Option<GpuContext>> = const { RefCell::new(None) };
+}
+
+/// What GPUI owns of an iOS window. The window itself is shared
+/// (`Rc<IosWindow>`) with whatever is running in it: GPUI drops this at
+/// the end of the update that closed the window, which may be a callback
+/// the window is still running (a touch on a close button). The native
+/// window goes away here; the rest once that call has returned.
+pub(crate) struct IosPlatformWindow(pub(crate) Rc<IosWindow>);
+
+impl std::ops::Deref for IosPlatformWindow {
+    type Target = IosWindow;
+    fn deref(&self) -> &IosWindow {
+        &self.0
+    }
+}
+
+impl Drop for IosPlatformWindow {
+    fn drop(&mut self) {
+        self.0.close_natively();
+    }
+}
+
 /// iOS Window backed by UIWindow + UIViewController.
 
 #[allow(clippy::type_complexity)]
 pub(crate) struct IosWindow {
+    /// Never reused while the process runs (see [`IosWindow::id`]).
+    id: u64,
+    /// The GPUI window this is.
+    handle: AnyWindowHandle,
+    /// The title, which the scene showing the window takes (App Exposé,
+    /// Stage Manager).
+    title: RefCell<String>,
+    /// The smallest size the window wants, which its scene is held to.
+    min_size: Option<Size<Pixels>>,
+    /// The window's scene is on screen (foreground).
+    visible: Cell<bool>,
+    /// The window is the one in front (its scene active, its UIWindow key).
+    active: Cell<bool>,
+    /// `ACTIVATION_SERIAL` when the window last became active.
+    activation_serial: Cell<u64>,
+    /// GPUI has let the window go (`IosPlatformWindow` dropped).
+    closed: Cell<bool>,
+    /// The safe area, `(top, bottom, left, right)` in points, as last laid out.
+    safe_area: Cell<(f32, f32, f32, f32)>,
+    /// How much of the window the docked software keyboard covers, from
+    /// the bottom, in points.
+    keyboard_overlap: Cell<f32>,
+    /// The next frame renders even if no view changed: the safe area or
+    /// keyboard moved, or text arrived (see `text_generation`).
+    force_render: Cell<bool>,
+    /// `TEXT_INPUT_GENERATION` as of this window's last frame.
+    text_generation: Cell<u64>,
+    /// GPUI's text focus raises and lowers the software keyboard (see
+    /// [`IosWindow::set_automatic_keyboard`]).
+    automatic_keyboard: Cell<bool>,
     /// The UIWindow object
     window: *mut AnyObject,
     /// The UIViewController
@@ -646,17 +967,41 @@ unsafe impl Sync for IosWindow {}
 
 impl Drop for IosWindow {
     fn drop(&mut self) {
-        // Remove our raw pointer from the FFI window list before the address goes
-        // away, so `gpui_ios_get_window` / the app-lifecycle iterators never touch
-        // freed memory. Pointer matches the one passed to `register_with_ffi`
-        // (the window lives at a stable address in a Box for its whole lifetime).
-        super::ffi::deregister_window(self as *const Self);
+        // Normally done as GPUI let the window go; done here otherwise.
+        self.close_natively();
+        // The surface draws into the view's layer: it goes first.
+        drop(self.renderer.lock().take());
+        unsafe {
+            if !self.text_input_view.is_null() {
+                let _: () = msg_send![self.text_input_view, removeFromSuperview];
+                let _: () = msg_send![self.text_input_view, release];
+            }
+            if !self.view.is_null() {
+                let _: () = msg_send![self.view, release];
+            }
+            if !self.view_controller.is_null() {
+                let _: () = msg_send![self.view_controller, release];
+            }
+            if !self.window.is_null() {
+                let _: () = msg_send![self.window, setHidden: true];
+                let _: () = msg_send![self.window, release];
+            }
+        }
     }
 }
 
 impl IosWindow {
-    pub fn new(handle: AnyWindowHandle, _params: WindowParams) -> anyhow::Result<Self> {
-        // Create the window on the main screen
+    pub fn new(handle: AnyWindowHandle, params: WindowParams) -> anyhow::Result<Self> {
+        // The keyboard's frame, for every window (once for the process).
+        ensure_keyboard_observers();
+        let title = params
+            .titlebar
+            .as_ref()
+            .and_then(|t| t.title.as_ref())
+            .map(|t| t.to_string())
+            .unwrap_or_default();
+        // Created on the main screen; laid out again for its scene's screen
+        // once a scene shows it (`handle_layout_change`).
         let screen = IosDisplay::main();
         let screen_bounds = screen.bounds();
         let scale_factor = screen.scale();
@@ -747,8 +1092,20 @@ impl IosWindow {
             let pixel_w = (screen_bounds_cg.width * scale) as i32;
             let pixel_h = (screen_bounds_cg.height * scale) as i32;
 
-            let _handle = handle; // consumed but not stored
             let ios_window = Self {
+                id: NEXT_WINDOW_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                handle,
+                title: RefCell::new(title),
+                min_size: params.window_min_size,
+                visible: Cell::new(false),
+                active: Cell::new(false),
+                activation_serial: Cell::new(0),
+                closed: Cell::new(false),
+                safe_area: Cell::new((0.0, 0.0, 0.0, 0.0)),
+                keyboard_overlap: Cell::new(0.0),
+                force_render: Cell::new(false),
+                text_generation: Cell::new(super::ffi::text_input_generation()),
+                automatic_keyboard: Cell::new(false),
                 window,
                 view_controller,
                 view,
@@ -777,12 +1134,7 @@ impl IosWindow {
                 renderer: Mutex::new(None),
             };
 
-            // Create the wgpu renderer using the Metal backend.
-            //
-            // `gpui_wgpu::WgpuContext::instance()` only enables Vulkan+GL,
-            // so we create our own wgpu instance with Metal enabled, build
-            // a surface from the UIView's raw window handle, construct the
-            // WgpuContext with that instance, and finally create the renderer.
+            // The wgpu renderer, on the Metal backend (see `create_renderer`).
             let config = WgpuSurfaceConfig {
                 size: size(DevicePixels(pixel_w), DevicePixels(pixel_h)),
                 transparent: false,
@@ -793,56 +1145,12 @@ impl IosWindow {
                 view: ios_window.view as *mut c_void,
             };
 
-            let metal_instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::METAL,
-                flags: wgpu::InstanceFlags::default(),
-                backend_options: wgpu::BackendOptions::default(),
-                memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
-                // wgpu 29 uses the instance display when the renderer creates
-                // a surface without an explicit raw display handle.
-                display: Some(Box::new(raw_window)),
-            });
-
-            // Build a temporary surface for WgpuContext initialisation
-            // (adapter selection needs a surface to test compatibility).
-            let window_handle = raw_window
-                .window_handle()
-                .expect("iOS window handle unavailable");
-
-            let target = wgpu::SurfaceTargetUnsafe::RawHandle {
-                raw_display_handle: None,
-                raw_window_handle: window_handle.as_raw(),
-            };
-
-            let surface_result = metal_instance.create_surface_unsafe(target);
-            match surface_result {
-                Ok(surface) => {
-                    match WgpuContext::new(metal_instance, &surface, &config, None) {
-                        Ok(context) => {
-                            // Pre-populate gpu_context so WgpuRenderer::new()
-                            // reuses our Metal-backed context (and its instance)
-                            // instead of creating a Vulkan+GL one.
-                            let gpu_context: GpuContext = Rc::new(RefCell::new(Some(context)));
-                            drop(surface); // no longer needed — new() creates its own
-
-                            match WgpuRenderer::new(gpu_context, &raw_window, config, None) {
-                                Ok(renderer) => {
-                                    log::info!("iOS wgpu renderer created (Metal)");
-                                    *ios_window.renderer.lock() = Some(renderer);
-                                }
-                                Err(e) => {
-                                    log::error!("Failed to create iOS wgpu renderer: {e:#}");
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            log::error!("Failed to create iOS WgpuContext: {e:#}");
-                        }
-                    }
+            match create_renderer(raw_window, config) {
+                Ok(renderer) => {
+                    log::info!("iOS wgpu renderer created (Metal)");
+                    *ios_window.renderer.lock() = Some(renderer);
                 }
-                Err(e) => {
-                    log::error!("Failed to create iOS wgpu Metal surface: {e:#}");
-                }
+                Err(e) => log::error!("Failed to create the iOS wgpu renderer: {e:#}"),
             }
 
             Ok(ios_window)
@@ -859,92 +1167,244 @@ impl IosWindow {
         self.view
     }
 
-    /// Register this window with the FFI layer after it's been stored.
-    /// This must be called after the window is placed at a stable address
-    /// (e.g., in a Box or Arc).
-    pub(crate) fn register_with_ffi(&self) {
-        super::ffi::register_window(self as *const Self);
-
-        // Set the window pointer on the view so touch events can find us,
-        // and on the text input view so keyboard input can find us.
+    /// Registers the window with the FFI layer once GPUI's `IosPlatformWindow`
+    /// holds it, and points its views at it so touches and typing find it.
+    pub(crate) fn register(window: &Rc<Self>) {
+        super::ffi::register_window(window);
+        let ptr = Rc::as_ptr(window);
+        // Safety: both are this window's live GPUI views.
         unsafe {
-            let window_ptr = self as *const Self as *mut std::ffi::c_void;
-            #[allow(deprecated)]
-            {
-                *(*self.view).get_mut_ivar::<*mut c_void>(GPUI_WINDOW_IVAR) = window_ptr;
-            }
-            #[allow(deprecated)]
-            {
-                *(*self.text_input_view).get_mut_ivar::<*mut c_void>(GPUI_WINDOW_IVAR) = window_ptr;
-            }
-            log::info!(
-                "GPUI iOS: Set window pointer {:p} on view {:p} and text input {:p}",
-                window_ptr,
-                self.view,
-                self.text_input_view
-            );
+            set_window_of_view(window.view, ptr);
+            set_window_of_view(window.text_input_view, ptr);
         }
-
-        // Listen for keyboard show/hide so we can expose the keyboard height.
-        self.register_keyboard_observers();
     }
 
-    /// Register for keyboard show/hide notifications so we can track the
-    /// keyboard height and allow the UI to shift content above the keyboard.
-    pub(crate) fn register_keyboard_observers(&self) {
-        unsafe {
-            let notification_center: *mut AnyObject =
-                msg_send![class!(NSNotificationCenter), defaultCenter];
-
-            let show_name = crate::ios::util::nsstring("UIKeyboardWillShowNotification");
-            let hide_name = crate::ios::util::nsstring("UIKeyboardWillHideNotification");
-
-            // Block that fires when the keyboard appears — extracts the
-            // end-frame height and stores it in the global atomic.
-            let show_block = block2::RcBlock::new(move |notification: *mut AnyObject| {
-                if notification.is_null() {
-                    return;
-                }
-                let user_info: *mut AnyObject = msg_send![notification, userInfo];
-                if user_info.is_null() {
-                    return;
-                }
-                let frame_key = crate::ios::util::nsstring("UIKeyboardFrameEndUserInfoKey");
-                let frame_value: *mut AnyObject = msg_send![user_info, objectForKey: frame_key];
-                // frame_key is autoreleased by util::nsstring — no manual release needed
-                let _ = frame_key;
-                if frame_value.is_null() {
-                    return;
-                }
-                let frame: ObjcCGRect = msg_send![frame_value, CGRectValue];
-                let height = frame.height as f32;
-                log::info!("GPUI iOS: Keyboard will show, height={}", height);
-                crate::set_keyboard_height(height);
-            });
-
-            let hide_block = block2::RcBlock::new(move |_notification: *mut AnyObject| {
-                log::info!("GPUI iOS: Keyboard will hide");
-                crate::set_keyboard_height(0.0);
-            });
-
-            let _: *mut AnyObject = msg_send![notification_center,
-                addObserverForName: show_name,
-                object: std::ptr::null::<AnyObject>(),
-                queue: std::ptr::null::<AnyObject>(),
-                usingBlock: &*show_block
-            ];
-            let _: *mut AnyObject = msg_send![notification_center,
-                addObserverForName: hide_name,
-                object: std::ptr::null::<AnyObject>(),
-                queue: std::ptr::null::<AnyObject>(),
-                usingBlock: &*hide_block
-            ];
-            // show_name and hide_name are autoreleased by util::nsstring
-
-            // Leak the blocks so they live for the app lifetime.
-            std::mem::forget(show_block);
-            std::mem::forget(hide_block);
+    /// GPUI let the window go: it leaves the FFI layer (the host is told,
+    /// and stops drawing it), its views stop reaching it, and a keyboard it
+    /// raised goes down. Its UIKit objects and renderer go once nothing is
+    /// running in it any more (`Drop`). Safe to call more than once.
+    pub(crate) fn close_natively(&self) {
+        if self.closed.replace(true) {
+            return;
         }
+        let ptr = self as *const Self;
+        super::ffi::deregister_window(ptr);
+        // The host's waker goes before the host is told: it lets go of the
+        // waker's context then, and nothing may call it afterwards.
+        self.frame_demand.set_host_waker(None);
+        super::ffi::host_closed(ptr, self.id);
+        // Safety: main thread; these are this window's own views.
+        unsafe {
+            set_window_of_view(self.view, ptr::null());
+            set_window_of_view(self.text_input_view, ptr::null());
+            if !self.text_input_view.is_null() {
+                // A deferred becomeFirstResponder (show_keyboard) must not
+                // raise the keyboard for a window that is gone.
+                let _: () = msg_send![class!(NSObject),
+                    cancelPreviousPerformRequestsWithTarget: self.text_input_view];
+                let first: Bool = msg_send![self.text_input_view, isFirstResponder];
+                if first.as_bool() {
+                    // Next turn of the run loop: resigning posts keyboard
+                    // notifications, and GPUI may be mid-update here.
+                    let _: () = msg_send![self.text_input_view,
+                        performSelector: sel!(resignFirstResponder),
+                        withObject: ptr::null::<AnyObject>(),
+                        afterDelay: 0.0_f64
+                    ];
+                }
+            }
+        }
+    }
+
+    /// The window's id: never 0, never another window's (see
+    /// `gpui_ios_window_id`).
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The GPUI window this is.
+    pub(crate) fn handle(&self) -> AnyWindowHandle {
+        self.handle
+    }
+
+    /// The smallest size the window asked for.
+    pub(crate) fn min_size(&self) -> Option<Size<Pixels>> {
+        self.min_size
+    }
+
+    /// Whether GPUI has let the window go.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.get()
+    }
+
+    /// Whether the window is active now (see `set_active`).
+    pub(crate) fn is_active_now(&self) -> bool {
+        self.active.get() && !self.closed.get()
+    }
+
+    /// When the window last became active, as a count (higher: later).
+    pub(crate) fn activation_serial(&self) -> u64 {
+        self.activation_serial.get()
+    }
+
+    /// The window's scene came on screen, or left it.
+    pub(crate) fn set_visible(&self, visible: bool) {
+        if self.closed.get() || self.visible.replace(visible) == visible {
+            return;
+        }
+        log::info!("GPUI iOS: window {} visible: {visible}", self.id);
+        if visible {
+            // Laid out while away (a resize, a rotation): drawn afresh.
+            self.force_render.set(true);
+            self.frame_demand.wake();
+        }
+        let callback = self.visibility_callback.borrow_mut().take();
+        if let Some(mut callback) = callback {
+            callback(if visible {
+                WindowVisibility::Visible
+            } else {
+                WindowVisibility::Hidden
+            });
+            restore(&self.visibility_callback, callback);
+        }
+    }
+
+    /// The window became the one in front, or stopped being it.
+    pub(crate) fn set_active(&self, active: bool) {
+        if self.closed.get() || self.active.replace(active) == active {
+            return;
+        }
+        log::info!("GPUI iOS: window {} active: {active}", self.id);
+        if active {
+            let serial = ACTIVATION_SERIAL.with(|s| {
+                let next = s.get() + 1;
+                s.set(next);
+                next
+            });
+            self.activation_serial.set(serial);
+        }
+        let callback = self.active_status_callback.borrow_mut().take();
+        if let Some(mut callback) = callback {
+            callback(active);
+            restore(&self.active_status_callback, callback);
+        }
+    }
+
+    /// Closes the window as its close button would (`gpui_ios_close_window`):
+    /// GPUI is asked first, then told to close it unless it refused and
+    /// `force` is false. Returns whether the window is closing.
+    pub(crate) fn request_close(&self, force: bool) -> bool {
+        if self.closed.get() {
+            return true;
+        }
+        let should_close = self.should_close_callback.borrow_mut().take();
+        let allowed = match should_close {
+            Some(mut callback) => {
+                let allowed = callback();
+                restore(&self.should_close_callback, callback);
+                allowed
+            }
+            None => true,
+        };
+        if !allowed && !force {
+            return false;
+        }
+        // GPUI removes the window later (it may be mid-update elsewhere).
+        let close = self.close_callback.borrow_mut().take();
+        if let Some(close) = close {
+            close();
+        }
+        true
+    }
+
+    /// Gives the window's title to the scene showing it, if one does: App
+    /// Exposé and Stage Manager show it under the window.
+    pub(crate) fn apply_scene_title(&self) {
+        if self.closed.get() || self.view.is_null() {
+            return;
+        }
+        // Safety: main thread; the view is this window's.
+        unsafe {
+            let host: *mut AnyObject = msg_send![self.view, window];
+            if host.is_null() {
+                return;
+            }
+            let scene: *mut AnyObject = msg_send![host, windowScene];
+            if scene.is_null() {
+                return;
+            }
+            // App Exposé shows a line of it: a subject of any length is
+            // cut, at a character's edge.
+            let full = self.title.borrow();
+            let cut = full
+                .char_indices()
+                .nth(MAX_SCENE_TITLE)
+                .map_or(full.as_str(), |(end, _)| &full[..end]);
+            let title = crate::ios::util::nsstring(cut);
+            let _: () = msg_send![scene, setTitle: title];
+        }
+    }
+
+    /// Whether the next frame must render even if no view changed, which
+    /// it then will (the flag is cleared).
+    pub(crate) fn take_forced_render(&self) -> bool {
+        let generation = super::ffi::text_input_generation();
+        let text = self.text_generation.replace(generation) != generation;
+        self.force_render.replace(false) || text
+    }
+
+    /// Whether text arrived since this window's last frame began.
+    pub(crate) fn text_input_pending(&self) -> bool {
+        self.text_generation.get() != super::ffi::text_input_generation() || self.force_render.get()
+    }
+
+    /// Whether GPUI's text focus raises the software keyboard (when a text
+    /// field takes focus) and lowers it (when none has it): for windows
+    /// whose app doesn't manage the keyboard itself.
+    pub fn set_automatic_keyboard(&self, on: bool) {
+        self.automatic_keyboard.set(on);
+    }
+
+    /// Sends `event` to GPUI, unless the window was closed (an earlier
+    /// event in the same batch may have closed it).
+    pub(crate) fn dispatch_input(&self, event: PlatformInput) {
+        if self.closed.get() {
+            return;
+        }
+        let callback = self.input_callback.borrow_mut().take();
+        if let Some(mut callback) = callback {
+            callback(event);
+            restore(&self.input_callback, callback);
+        }
+    }
+
+    /// Lays the window's safe area and keyboard out again, from its view and
+    /// the keyboard's last known frame. A change renders the next frame.
+    fn update_insets(&self) {
+        if self.sample_insets() {
+            self.force_render.set(true);
+            self.frame_demand.wake();
+        }
+    }
+
+    /// Reads the window's safe area and keyboard overlap again; returns
+    /// whether either changed.
+    fn sample_insets(&self) -> bool {
+        if self.closed.get() || self.view.is_null() {
+            return false;
+        }
+        // Safety: main thread; the view is this window's.
+        let (safe_area, overlap) = unsafe {
+            (
+                view_safe_area(self.view),
+                KEYBOARD
+                    .with(|k| k.get())
+                    .map_or(0.0, |k| k.overlap_in(self.view)),
+            )
+        };
+        let safe_area_moved = self.safe_area.replace(safe_area) != safe_area;
+        let keyboard_moved = (self.keyboard_overlap.replace(overlap) - overlap).abs() > 0.5;
+        safe_area_moved || keyboard_moved
     }
 
     /// The next of the stable, non-reused GPUI contact IDs.
@@ -986,7 +1446,13 @@ impl IosWindow {
         };
 
         self.mouse_position.set(position);
-        if let Some(callback) = self.input_callback.borrow_mut().as_mut() {
+        // Taken out for the call (GPUI may set another); none once closed.
+        let callback = if self.closed.get() {
+            None
+        } else {
+            self.input_callback.borrow_mut().take()
+        };
+        if let Some(mut callback) = callback {
             let event = gpui::TouchEvent {
                 id,
                 phase,
@@ -1001,6 +1467,7 @@ impl IosWindow {
                     callback(PlatformInput::Touch(event));
                 },
             );
+            restore(&self.input_callback, callback);
         }
         if matches!(phase, gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled) {
             self.active_touches.borrow_mut().remove(&key);
@@ -1013,44 +1480,11 @@ impl IosWindow {
     /// These represent the areas occupied by system UI (status bar,
     /// home indicator, camera notch) that content should avoid.
     pub fn safe_area_insets(&self) -> (f32, f32, f32, f32) {
-        if self.view.is_null() {
+        if self.view.is_null() || self.closed.get() {
             return (0.0, 0.0, 0.0, 0.0);
         }
-        unsafe {
-            // UIEdgeInsets { top, left, bottom, right } — all CGFloat
-            #[repr(C)]
-            #[derive(Debug, Clone, Copy)]
-            struct UIEdgeInsets {
-                top: f64,
-                left: f64,
-                bottom: f64,
-                right: f64,
-            }
-
-            unsafe impl Encode for UIEdgeInsets {
-                const ENCODING: Encoding = Encoding::Struct(
-                    "UIEdgeInsets",
-                    &[
-                        Encoding::Double,
-                        Encoding::Double,
-                        Encoding::Double,
-                        Encoding::Double,
-                    ],
-                );
-            }
-
-            unsafe impl RefEncode for UIEdgeInsets {
-                const ENCODING_REF: Encoding = Encoding::Pointer(&Self::ENCODING);
-            }
-
-            let insets: UIEdgeInsets = msg_send![self.view, safeAreaInsets];
-            (
-                insets.top as f32,
-                insets.bottom as f32,
-                insets.left as f32,
-                insets.right as f32,
-            )
-        }
+        // Safety: main thread; the view is this window's.
+        unsafe { view_safe_area(self.view) }
     }
 
     /// Show the software keyboard with the specified keyboard type.
@@ -1060,6 +1494,9 @@ impl IosWindow {
     /// GPUI's event dispatch while an entity lease is active (UIKit's keyboard
     /// presentation can synchronously trigger layout callbacks).
     pub fn show_keyboard_with_type(&self, keyboard_type: crate::KeyboardType) {
+        if self.closed.get() {
+            return;
+        }
         log::info!("GPUI iOS: Showing keyboard (type={:?})", keyboard_type);
         unsafe {
             use crate::KeyboardType;
@@ -1103,9 +1540,39 @@ impl IosWindow {
     /// Deferred to the next run-loop iteration (like `show_keyboard_with_type`)
     /// to avoid re-entering GPUI event dispatch.
     pub fn hide_keyboard(&self) {
+        if self.closed.get() || self.text_input_view.is_null() {
+            return;
+        }
         log::info!("GPUI iOS: Hiding keyboard");
         unsafe {
             let _: () = msg_send![self.text_input_view, gpuiResetComposition];
+            let _: () = msg_send![self.text_input_view,
+                performSelector: sel!(resignFirstResponder),
+                withObject: ptr::null::<AnyObject>(),
+                afterDelay: 0.0_f64
+            ];
+        }
+    }
+
+    /// Lowers the software keyboard on the next turn of the run loop,
+    /// composition and all: for GPUI's own focus changes, which arrive in
+    /// the middle of a frame, where the text view's callbacks into GPUI
+    /// must not run.
+    fn hide_keyboard_later(&self) {
+        if self.closed.get() || self.text_input_view.is_null() {
+            return;
+        }
+        unsafe {
+            let _: () = msg_send![class!(NSObject),
+                cancelPreviousPerformRequestsWithTarget: self.text_input_view,
+                selector: sel!(becomeFirstResponder),
+                object: ptr::null::<AnyObject>()
+            ];
+            let _: () = msg_send![self.text_input_view,
+                performSelector: sel!(gpuiResetComposition),
+                withObject: ptr::null::<AnyObject>(),
+                afterDelay: 0.0_f64
+            ];
             let _: () = msg_send![self.text_input_view,
                 performSelector: sel!(resignFirstResponder),
                 withObject: ptr::null::<AnyObject>(),
@@ -1163,9 +1630,7 @@ impl IosWindow {
                     prefer_character_input: true,
                 });
 
-                if let Some(callback) = self.input_callback.borrow_mut().as_mut() {
-                    callback(event);
-                }
+                self.dispatch_input(event);
             }
         }
     }
@@ -1194,9 +1659,7 @@ impl IosWindow {
             is_held: false,
             prefer_character_input: false,
         });
-        if let Some(callback) = self.input_callback.borrow_mut().as_mut() {
-            callback(event);
-        }
+        self.dispatch_input(event);
     }
 
     /// Whether the focused GPUI document has nothing before its caret, so a
@@ -1259,28 +1722,7 @@ impl IosWindow {
             key_code_to_key_up(key_code, modifier_flags)
         };
 
-        if let Some(callback) = self.input_callback.borrow_mut().as_mut() {
-            callback(event);
-        }
-    }
-
-    /// Notify the window of active status changes (foreground/background).
-    ///
-    /// This is called by the FFI layer when the app transitions between
-    /// foreground and background states.
-    pub fn notify_active_status_change(&self, is_active: bool) {
-        log::info!("GPUI iOS: Window active status changed to: {}", is_active);
-
-        if let Some(callback) = self.active_status_callback.borrow_mut().as_mut() {
-            callback(is_active);
-        }
-        if let Some(callback) = self.visibility_callback.borrow_mut().as_mut() {
-            callback(if is_active {
-                WindowVisibility::Visible
-            } else {
-                WindowVisibility::Hidden
-            });
-        }
+        self.dispatch_input(event);
     }
 
     /// Handle a layout change (e.g. rotation, split-screen resize).
@@ -1289,10 +1731,16 @@ impl IosWindow {
     /// Queries the current UIView bounds, updates the stored bounds/scale,
     /// reconfigures the Metal layer + wgpu surface, and fires the resize callback.
     pub fn handle_layout_change(&self) {
+        if self.closed.get() || self.view.is_null() {
+            return;
+        }
+        // The safe area moves without the size changing (the status bar, a
+        // window's controls in Stage Manager), and the keyboard's share
+        // with it.
+        self.update_insets();
         unsafe {
             let view_bounds: ObjcCGRect = msg_send![self.view, bounds];
-            let screen: *mut AnyObject = msg_send![class!(UIScreen), mainScreen];
-            let scale: core_graphics::base::CGFloat = msg_send![screen, scale];
+            let scale = self.screen_scale();
 
             let new_w = view_bounds.width as f32;
             let new_h = view_bounds.height as f32;
@@ -1300,6 +1748,9 @@ impl IosWindow {
                 return;
             }
             let new_scale = scale as f32;
+            if !(new_w.is_finite() && new_h.is_finite() && new_scale.is_finite()) {
+                return;
+            }
 
             let old_bounds = self.bounds.get();
             let old_scale = self.scale_factor.get();
@@ -1348,11 +1799,55 @@ impl IosWindow {
             if let Some(mut cb) = cb {
                 cb(new_size, new_scale);
                 // Restore the callback for future resize events.
-                let mut slot = self.resize_callback.borrow_mut();
-                if slot.is_none() {
-                    *slot = Some(cb);
+                restore(&self.resize_callback, cb);
+            }
+        }
+    }
+
+    /// The scale of the screen the window is on: its scene's (an external
+    /// display's in Stage Manager), or the main screen's before a scene
+    /// shows it.
+    ///
+    /// # Safety
+    /// Main thread only.
+    unsafe fn screen_scale(&self) -> f64 {
+        unsafe {
+            let traits: *mut AnyObject = msg_send![self.view, traitCollection];
+            if !traits.is_null() {
+                let scale: f64 = msg_send![traits, displayScale];
+                if scale.is_finite() && scale > 0.0 {
+                    return scale;
                 }
             }
+            let screen = self.screen();
+            let scale: f64 = msg_send![screen, scale];
+            if scale.is_finite() && scale > 0.0 {
+                scale
+            } else {
+                1.0
+            }
+        }
+    }
+
+    /// The screen the window is on: its scene's, or the main screen.
+    ///
+    /// # Safety
+    /// Main thread only.
+    unsafe fn screen(&self) -> *mut AnyObject {
+        unsafe {
+            if !self.view.is_null() {
+                let host: *mut AnyObject = msg_send![self.view, window];
+                if !host.is_null() {
+                    let scene: *mut AnyObject = msg_send![host, windowScene];
+                    if !scene.is_null() {
+                        let screen: *mut AnyObject = msg_send![scene, screen];
+                        if !screen.is_null() {
+                            return screen;
+                        }
+                    }
+                }
+            }
+            msg_send![class!(UIScreen), mainScreen]
         }
     }
 }
@@ -1379,7 +1874,25 @@ impl HasDisplayHandle for IosWindow {
     }
 }
 
-impl PlatformWindow for IosWindow {
+impl HasWindowHandle for IosPlatformWindow {
+    fn window_handle(
+        &self,
+    ) -> std::result::Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError>
+    {
+        self.0.window_handle()
+    }
+}
+
+impl HasDisplayHandle for IosPlatformWindow {
+    fn display_handle(
+        &self,
+    ) -> std::result::Result<raw_window_handle::DisplayHandle<'_>, raw_window_handle::HandleError>
+    {
+        self.0.display_handle()
+    }
+}
+
+impl PlatformWindow for IosPlatformWindow {
     fn on_display_changed(&self, _: Box<dyn FnMut() + 'static>) {
         // No-op: display configuration changes are managed by iOS.
     }
@@ -1420,7 +1933,10 @@ impl PlatformWindow for IosWindow {
     }
 
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>> {
-        Some(Rc::new(IosDisplay::main()))
+        // The scene's screen: an external display's, in Stage Manager.
+        // Safety: main thread.
+        let screen = unsafe { self.screen() };
+        Some(Rc::new(IosDisplay::for_screen(screen)))
     }
 
     fn mouse_position(&self) -> Point<Pixels> {
@@ -1461,10 +1977,9 @@ impl PlatformWindow for IosWindow {
 
             let alert_style: i64 = 1; // UIAlertControllerStyleAlert
 
-            let title_str: *mut AnyObject =
-                msg_send![class!(NSString), stringWithUTF8String: title.as_ptr()];
-            let message_str: *mut AnyObject =
-                msg_send![class!(NSString), stringWithUTF8String: message.as_ptr()];
+            // Rust strings carry no NUL: from their bytes and length.
+            let title_str = crate::ios::util::nsstring(title);
+            let message_str = crate::ios::util::nsstring(message);
 
             let alert: *mut AnyObject = msg_send![
                 class!(UIAlertController),
@@ -1475,10 +1990,7 @@ impl PlatformWindow for IosWindow {
 
             // Add buttons
             for button in answers.iter() {
-                let button_title: *mut AnyObject = msg_send![
-                    class!(NSString),
-                    stringWithUTF8String: button.label().as_str().as_ptr()
-                ];
+                let button_title = crate::ios::util::nsstring(button.label().as_str());
 
                 let action_style: i64 = if button.is_cancel() { 1 } else { 0 }; // UIAlertActionStyleCancel or Default
 
@@ -1506,24 +2018,26 @@ impl PlatformWindow for IosWindow {
     }
 
     fn activate(&self) {
-        unsafe {
-            if !self.window.is_null() {
+        if self.closed.get() {
+            return;
+        }
+        if !self.window.is_null() {
+            unsafe {
                 let _: () = msg_send![self.window, makeKeyAndVisible];
             }
+            return;
         }
+        // Embedded: the host brings the scene showing it forward (or finds
+        // it one).
+        super::ffi::host_activate(&self.0);
     }
 
     fn is_active(&self) -> bool {
-        unsafe {
-            let app: *mut AnyObject = msg_send![class!(UIApplication), sharedApplication];
-            let key_window: *mut AnyObject = msg_send![app, keyWindow];
-            let host_window: *mut AnyObject = msg_send![self.view, window];
-            !host_window.is_null() && host_window == key_window
-        }
+        self.0.is_active_now()
     }
 
     fn visibility(&self) -> WindowVisibility {
-        if self.is_active() {
+        if self.visible.get() && !self.closed.get() {
             WindowVisibility::Visible
         } else {
             WindowVisibility::Hidden
@@ -1535,8 +2049,53 @@ impl PlatformWindow for IosWindow {
         false
     }
 
-    fn set_title(&mut self, _title: &str) {
-        // iOS apps don't have window titles
+    fn set_title(&mut self, title: &str) {
+        // The scene's, which App Exposé and Stage Manager show.
+        if *self.title.borrow() == title {
+            return;
+        }
+        *self.title.borrow_mut() = title.to_owned();
+        self.apply_scene_title();
+    }
+
+    fn get_title(&self) -> String {
+        self.title.borrow().clone()
+    }
+
+    fn prepare_frame(&self) -> bool {
+        // A window Stage Manager moved (to make room for the keyboard, say)
+        // keeps its size: its insets are read again before each frame.
+        self.sample_insets()
+    }
+
+    fn insets(&self) -> WindowInsets {
+        let (top, bottom, left, right) = self.safe_area.get();
+        WindowInsets {
+            safe_area: Edges {
+                top: px(top),
+                bottom: px(bottom),
+                left: px(left),
+                right: px(right),
+            },
+            ime: Edges {
+                bottom: px(self.keyboard_overlap.get()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn text_input_state_changed(&self, change: TextInputStateChange) {
+        if !self.automatic_keyboard.get() || !self.visible.get() {
+            return;
+        }
+        match change {
+            TextInputStateChange::FocusGained => {
+                self.show_keyboard_with_type(crate::KeyboardType::Default)
+            }
+            TextInputStateChange::FocusLost => self.hide_keyboard_later(),
+            TextInputStateChange::SelectionChanged | TextInputStateChange::ContentChanged => {}
+        }
     }
 
     fn background_appearance(&self) -> WindowBackgroundAppearance {

@@ -303,11 +303,10 @@ impl IosPlatformView {
         }
 
         unsafe {
-            if let Some(wrapper) = super::ffi::IOS_WINDOW_LIST.get() {
-                let windows = &*wrapper.0.get();
-                if let Some(&window_ptr) = windows.last() {
-                    if !window_ptr.is_null() {
-                        let window = &*window_ptr;
+            // In the window input goes to (the one in front, with several).
+            if let Some(window) = super::ffi::focused_window() {
+                {
+                    {
                         // Get the view controller's view (parent of Metal view)
                         let vc: *mut AnyObject = window.view_controller_ptr();
                         let vc_view: *mut AnyObject = msg_send![vc, view];

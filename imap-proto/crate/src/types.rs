@@ -33,7 +33,11 @@ pub enum Response<'a> {
     MailboxData(MailboxDatum<'a>),
     IDs(Vec<u32>),
     /// An extension's untagged data, as text (Picacho patch; see `resp_other`).
+    /// Literals are kept whole (`{n}`, CRLF, then their n bytes; patch 0008).
     Other(&'a str),
+    /// The same, where a literal holds bytes that aren't UTF-8 (Picacho
+    /// patch 0008).
+    OtherBytes(&'a [u8]),
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -70,6 +74,8 @@ pub enum StatusAttribute {
     UidValidity(u32),
     Unseen(u32),
     Size(u64), // RFC 8438 (Picacho patch)
+    AppendLimit(Option<u64>), // RFC 7889 (Picacho patch 0009); None: NIL
+    MailboxId(String), // RFC 8474 §4.1 (Picacho patch 0012)
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -165,11 +171,25 @@ pub enum AttributeValue<'a> {
         section: Vec<u32>,
         size: u32,
     },
+    /// RFC 5257 (Picacho patch 0011): a message's annotations.
+    Annotation(Vec<AnnotationEntry<'a>>),
     Rfc822(Option<&'a [u8]>),
     Rfc822Header(Option<&'a [u8]>),
     Rfc822Size(u32),
     Rfc822Text(Option<&'a [u8]>),
     Uid(u32),
+}
+
+/// One entry of a message's `ANNOTATION` FETCH item (RFC 5257 §4.4;
+/// Picacho patch 0011), such as `/comment` or `/flags/important`.
+#[derive(Debug, Eq, PartialEq)]
+pub struct AnnotationEntry<'a> {
+    pub entry: &'a str,
+    /// Its attributes (`value.priv`, `value.shared`, `size.priv`…) and
+    /// their values (`None`: NIL), quoted strings' escapes undone. Empty
+    /// where the server only names an entry that changed (the form sent
+    /// unasked).
+    pub values: Vec<(&'a str, Option<std::borrow::Cow<'a, [u8]>>)>,
 }
 
 #[allow(clippy::large_enum_variant)]

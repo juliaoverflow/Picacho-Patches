@@ -1,6 +1,6 @@
 use crate::{
-    AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, Pixels, Point, Size,
-    Style, Window, size,
+    AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, LayoutDirection, Length,
+    Pixels, Point, Size, Style, Window, size,
     util::{
         ceil_to_device_pixel, round_half_toward_zero, round_stroke_to_device_pixel,
         round_to_device_pixel,
@@ -35,6 +35,11 @@ pub struct TaffyLayoutEngine {
     absolute_outer_origins: FxHashMap<LayoutId, Point<f32>>,
     computed_layouts: FxHashSet<LayoutId>,
     layout_bounds_scratch_space: Vec<LayoutId>,
+    /// The nodes whose style chose a layout direction.
+    chosen_directions: FxHashMap<LayoutId, LayoutDirection>,
+    /// Each node's layout direction (its own choice, else its parent's),
+    /// cached with its absolute bounds.
+    absolute_directions: FxHashMap<LayoutId, LayoutDirection>,
 }
 
 const EXPECT_MESSAGE: &str = "we should avoid taffy layout errors by construction if possible";
@@ -49,6 +54,8 @@ impl TaffyLayoutEngine {
             absolute_outer_origins: FxHashMap::default(),
             computed_layouts: FxHashSet::default(),
             layout_bounds_scratch_space: Vec::new(),
+            chosen_directions: FxHashMap::default(),
+            absolute_directions: FxHashMap::default(),
         }
     }
 
@@ -57,6 +64,8 @@ impl TaffyLayoutEngine {
         self.absolute_layout_bounds.clear();
         self.absolute_outer_origins.clear();
         self.computed_layouts.clear();
+        self.chosen_directions.clear();
+        self.absolute_directions.clear();
     }
 
     pub fn request_layout(
@@ -68,7 +77,7 @@ impl TaffyLayoutEngine {
     ) -> LayoutId {
         let taffy_style = style.to_taffy(rem_size, scale_factor);
 
-        if children.is_empty() {
+        let id: LayoutId = if children.is_empty() {
             self.taffy
                 .new_leaf(taffy_style)
                 .expect(EXPECT_MESSAGE)
@@ -79,7 +88,11 @@ impl TaffyLayoutEngine {
                 .new_with_children(taffy_style, LayoutId::to_taffy_slice(children))
                 .expect(EXPECT_MESSAGE)
                 .into()
+        };
+        if let Some(direction) = style.layout_direction {
+            self.chosen_directions.insert(id, direction);
         }
+        id
     }
 
     pub fn request_measured_layout(
@@ -100,10 +113,15 @@ impl TaffyLayoutEngine {
         #[cfg(feature = "stacker")]
         let measure = StackSafe::new(measure);
 
-        self.taffy
+        let id: LayoutId = self
+            .taffy
             .new_leaf_with_context(taffy_style, NodeContext { measure })
             .expect(EXPECT_MESSAGE)
-            .into()
+            .into();
+        if let Some(direction) = style.layout_direction {
+            self.chosen_directions.insert(id, direction);
+        }
+        id
     }
 
     /// Treats any `auto` dimension of the given node's style as filling `size`.
@@ -208,6 +226,7 @@ impl TaffyLayoutEngine {
             while let Some(id) = stack.pop() {
                 self.absolute_layout_bounds.remove(&id);
                 self.absolute_outer_origins.remove(&id);
+                self.absolute_directions.remove(&id);
                 stack.extend(
                     self.taffy
                         .children(id.into())
@@ -353,7 +372,26 @@ impl TaffyLayoutEngine {
     // snapped independently, but the raw content-box origin can carry a
     // 1dp residual into descendants.
 
-    pub fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
+    // Right-to-left layouts
+    //
+    // Taffy has no notion of direction: it places every child from its
+    // parent's left edge. A parent laid out right to left has its children
+    // mirrored within its border box here, as their absolute origins are
+    // computed: a child `x` from the parent's left edge and `width` wide is
+    // placed `x` from its right edge instead (at `parent_width - x - width`).
+    // Since every level mirrors within its parent, a whole right-to-left
+    // subtree is the mirror image of its left-to-right layout, with padding,
+    // margins, gaps, insets and flex order all reversed, while sizes are
+    // unchanged. A node's direction is its style's, else its parent's; a
+    // node without a parent (a window's root, or an element laid out on its
+    // own such as a list's item) takes the direction it is drawn in.
+
+    pub fn layout_bounds(
+        &mut self,
+        id: LayoutId,
+        scale_factor: f32,
+        context_direction: LayoutDirection,
+    ) -> Bounds<Pixels> {
         if let Some(layout) = self.absolute_layout_bounds.get(&id).cloned() {
             return layout;
         }
@@ -363,20 +401,49 @@ impl TaffyLayoutEngine {
         let layout_size = layout.size;
         let parent = self.taffy.parent(id.0);
 
-        let absolute_outer_origin = match parent {
+        // Left to right throughout (no element chose a direction), nothing
+        // is mirrored and no node's direction needs keeping.
+        let directed = context_direction.is_rtl() || !self.chosen_directions.is_empty();
+        let (absolute_outer_origin, inherited_direction) = match parent {
             Some(parent_id) => {
                 let parent_id = LayoutId::from(parent_id);
-                self.layout_bounds(parent_id, scale_factor);
+                self.layout_bounds(parent_id, scale_factor, context_direction);
                 let parent_origin = *self
                     .absolute_outer_origins
                     .get(&parent_id)
                     .expect("parent absolute outer origin should be cached");
-                parent_origin + Point::from(layout_location)
+                let parent_direction = if directed {
+                    self.absolute_directions
+                        .get(&parent_id)
+                        .copied()
+                        .unwrap_or(context_direction)
+                } else {
+                    LayoutDirection::LeftToRight
+                };
+                let mut location = Point::from(layout_location);
+                if parent_direction.is_rtl() {
+                    let parent_width = self
+                        .taffy
+                        .layout(parent_id.into())
+                        .expect(EXPECT_MESSAGE)
+                        .size
+                        .width;
+                    location.x = parent_width - location.x - layout_size.width;
+                }
+                (parent_origin + location, parent_direction)
             }
-            None => Point::from(layout_location),
+            None => (Point::from(layout_location), context_direction),
         };
         self.absolute_outer_origins
             .insert(id, absolute_outer_origin);
+        if directed {
+            let direction = self
+                .chosen_directions
+                .get(&id)
+                .copied()
+                .unwrap_or(inherited_direction);
+            self.absolute_directions.insert(id, direction);
+        }
 
         let absolute_far = absolute_outer_origin + Point::from(Size::from(layout_size));
         let snapped_bounds = Bounds::from_corners(

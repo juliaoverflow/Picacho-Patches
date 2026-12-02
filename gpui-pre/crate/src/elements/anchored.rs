@@ -165,17 +165,40 @@ impl Element for Anchored {
             .reduce(|acc, bounds| acc.union(&bounds))
             .unwrap();
 
-        let anchor_position = match self.placement {
+        // Right to left, the element is placed as the mirror image of where
+        // it would be left to right: a dropdown's left edge under its
+        // button's left edge has its right edge under the button's right,
+        // and a submenu opens to the left of its row.
+        let rtl = window.layout_direction().is_rtl();
+        let (self_anchor, self_placement, self_offset) = if rtl {
+            let placement = match self.placement {
+                Placement::Attached { target, corner } => Placement::Attached {
+                    target,
+                    corner: corner.other_side_along(Axis::Horizontal),
+                },
+                placement => placement,
+            };
+            (
+                self.anchor.other_side_along(Axis::Horizontal),
+                placement,
+                self.offset.map(|offset| point(-offset.x, offset.y)),
+            )
+        } else {
+            (self.anchor, self.placement, self.offset)
+        };
+
+        let anchor_position = match self_placement {
             Placement::InPlace => None,
             Placement::At(position) => Some(position),
             Placement::Attached { target, corner } => Some(target.corner(corner)),
         };
         let (origin, mut desired) = self.position_mode.get_position_and_bounds(
             anchor_position,
-            self.anchor,
+            self_anchor,
             children_bounds.size,
             bounds,
-            self.offset,
+            self_offset,
+            rtl,
         );
 
         let limits = Bounds {
@@ -183,7 +206,7 @@ impl Element for Anchored {
             size: window.viewport_size(),
         };
 
-        if let Placement::Attached { target, mut corner } = self.placement {
+        if let Placement::Attached { target, mut corner } = self_placement {
             // Compare against the window edges, not the snap margin, so an element that
             // already fits doesn't move. The client inset doesn't count as room either,
             // since on Linux it's the window's transparent shadow.
@@ -198,8 +221,8 @@ impl Element for Anchored {
                         + (bounds.bottom() - visible.bottom()).max(px(0.))
                 }
             };
-            let mut anchor = self.anchor;
-            let mut offset = self.offset.unwrap_or_default();
+            let mut anchor = self_anchor;
+            let mut offset = self_offset.unwrap_or_default();
             for axis in [Axis::Horizontal, Axis::Vertical] {
                 let corner_side = side_along(corner, axis);
                 let is_outside_target = corner_side != Ordering::Equal
@@ -221,6 +244,7 @@ impl Element for Anchored {
                     children_bounds.size,
                     bounds,
                     Some(flipped_offset),
+                    rtl,
                 );
                 if overflow_along(flipped, axis) < overflow {
                     corner = flipped_corner;
@@ -230,7 +254,7 @@ impl Element for Anchored {
                 }
             }
         } else if self.fit_mode == AnchoredFitMode::SwitchAnchor {
-            let mut anchor = self.anchor;
+            let mut anchor = self_anchor;
 
             if desired.left() < limits.left() || desired.right() > limits.right() {
                 let switched = Bounds::from_anchor_and_size(
@@ -345,6 +369,10 @@ pub enum AnchoredPositionMode {
 }
 
 impl AnchoredPositionMode {
+    /// Where the element goes, its `anchor` corner at `anchor_position`
+    /// (by default, where it is laid out). Right to left (`rtl`), where it
+    /// is laid out starts at its top right corner, and positions relative
+    /// to it (`Local`) are measured from there leftwards.
     fn get_position_and_bounds(
         &self,
         anchor_position: Option<Point<Pixels>>,
@@ -352,22 +380,30 @@ impl AnchoredPositionMode {
         size: Size<Pixels>,
         bounds: Bounds<Pixels>,
         offset: Option<Point<Pixels>>,
+        rtl: bool,
     ) -> (Point<Pixels>, Bounds<Pixels>) {
         let offset = offset.unwrap_or_default();
+        let laid_out = if rtl {
+            bounds.top_right()
+        } else {
+            bounds.origin
+        };
 
         match self {
             AnchoredPositionMode::Window => {
-                let anchor_position = anchor_position.unwrap_or(bounds.origin);
+                let anchor_position = anchor_position.unwrap_or(laid_out);
                 let bounds = Bounds::from_anchor_and_size(anchor, anchor_position + offset, size);
                 (anchor_position, bounds)
             }
             AnchoredPositionMode::Local => {
                 let anchor_position = anchor_position.unwrap_or_default();
-                let bounds = Bounds::from_anchor_and_size(
-                    anchor,
-                    bounds.origin + anchor_position + offset,
-                    size,
-                );
+                let relative = if rtl {
+                    point(-anchor_position.x, anchor_position.y)
+                } else {
+                    anchor_position
+                };
+                let bounds =
+                    Bounds::from_anchor_and_size(anchor, laid_out + relative + offset, size);
                 (anchor_position, bounds)
             }
         }

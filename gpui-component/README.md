@@ -23,6 +23,17 @@ a maximized Wayland window need not be tiled.)
 
 Remove when upstream measures edges against the drawn surface.
 
+### 0002 Inputs in right-to-left windows
+
+`src/input/input.rs`. gpui-component's own right-to-left support swaps
+logical styles by its global `LayoutDirection`, which Picacho leaves left
+to right: GPUI (`gpui-pre` 0002) mirrors right-to-left windows instead. An
+input draws its own text unmirrored, so its alignment is now resolved
+against the window's direction too (`window_text_align`): text aligned to
+the start (the default) is on the right in a right-to-left window.
+
+Remove when upstream resolves alignment against GPUI's layout direction.
+
 ## Upgrading
 
 ```sh

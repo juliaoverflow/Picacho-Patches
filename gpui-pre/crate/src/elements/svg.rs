@@ -23,6 +23,7 @@ pub struct Svg {
     external_path: Option<SharedString>,
     data: Option<Arc<[u8]>>,
     data_path: Option<SharedString>,
+    mirror_in_rtl: bool,
 }
 
 /// Create a new SVG element.
@@ -35,6 +36,7 @@ pub fn svg() -> Svg {
         external_path: None,
         data: None,
         data_path: None,
+        mirror_in_rtl: false,
     }
 }
 
@@ -68,6 +70,15 @@ impl Svg {
     /// Note that this won't effect the hitbox or layout of the element, only the rendering.
     pub fn with_transformation(mut self, transformation: Transformation) -> Self {
         self.transformation = Some(transformation.into());
+        self
+    }
+
+    /// Draws the SVG mirrored (flipped horizontally) where it's laid out
+    /// right to left: for icons that point the way the text reads, such as
+    /// back and forward arrows, chevrons or a reply's arrow. Its
+    /// transformation is mirrored with it, so it turns the other way.
+    pub fn mirror_in_rtl(mut self, mirror: bool) -> Self {
+        self.mirror_in_rtl = mirror;
         self
     }
 
@@ -157,13 +168,22 @@ impl Element for Svg {
             |style, window, cx| {
                 let center = bounds.center();
                 let scale_factor = window.scale_factor();
-                let animation = self
-                    .transformation
+                let timed_transformation =
+                    if self.mirror_in_rtl && window.layout_direction().is_rtl() {
+                        Some(
+                            self.transformation
+                                .unwrap_or_else(|| Transformation::default().into())
+                                .mirrored(),
+                        )
+                    } else {
+                        self.transformation
+                    };
+                let animation = timed_transformation
                     .filter(|timed| timed.is_animated() && !cx.reduce_motion())
                     .map(|timed| SpriteAnimation::new(timed, center, scale_factor));
                 // Without an animation, such as with reduced motion, the SVG is
                 // drawn at its starting transformation.
-                let pose = self.transformation.map(|timed| timed.from);
+                let pose = timed_transformation.map(|timed| timed.from);
                 let transformation = pose
                     .map(|pose| pose.into_matrix(center, scale_factor))
                     .unwrap_or_default();
@@ -322,6 +342,18 @@ impl Transformation {
         self
     }
 
+    /// This transformation's mirror image: the SVG drawn flipped
+    /// horizontally around its center, then scaled, turned (the other way)
+    /// and moved (the other way) as this transformation would.
+    pub fn mirrored(self) -> Self {
+        Self {
+            scale: size(-self.scale.width, self.scale.height),
+            translate: point(-self.translate.x, self.translate.y),
+            rotate: radians(-self.rotate.0),
+            alpha: self.alpha,
+        }
+    }
+
     pub(crate) fn into_matrix(
         self,
         center: Point<Pixels>,
@@ -385,6 +417,13 @@ pub struct TimedTransformation {
 }
 
 impl TimedTransformation {
+    /// Both ends of this animation mirrored: see [`Transformation::mirrored`].
+    pub fn mirrored(mut self) -> Self {
+        self.from = self.from.mirrored();
+        self.to = self.to.mirrored();
+        self
+    }
+
     /// Create a timed transformation that repeats every `period`. It animates
     /// nothing until [`Self::from`] and [`Self::to`] differ.
     pub fn new(period: Duration) -> Self {

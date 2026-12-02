@@ -1,0 +1,80 @@
+iOS: Rust strings handed to UIKit (an opened URL, the clipboard's text, a prompt's title, message and buttons) become NSStrings from their bytes and length, not stringWithUTF8String:, which read past them looking for a NUL byte they don't have. Also drops the nested unsafe blocks patch 0003 left in text_input.rs (unused_unsafe warnings).
+
+diff --git a/src/ios/platform.rs b/src/ios/platform.rs
+index c8aa592..58412a1 100644
+--- a/src/ios/platform.rs
++++ b/src/ios/platform.rs
+@@ -201,8 +201,8 @@ impl Platform for IosPlatform {
+ 
+     fn open_url(&self, url: &str) {
+         unsafe {
+-            let url_string: *mut AnyObject =
+-                msg_send![class!(NSString), stringWithUTF8String: url.as_ptr()];
++            // Rust strings carry no NUL: from their bytes and length.
++            let url_string = super::util::nsstring(url);
+             let url: *mut AnyObject = msg_send![class!(NSURL), URLWithString: url_string];
+             let app: *mut AnyObject = msg_send![class!(UIApplication), sharedApplication];
+             let _: () = msg_send![app, openURL: url, options: std::ptr::null::<AnyObject>(), completionHandler: std::ptr::null::<AnyObject>()];
+@@ -322,8 +322,8 @@ impl Platform for IosPlatform {
+         unsafe {
+             let pasteboard: *mut AnyObject = msg_send![class!(UIPasteboard), generalPasteboard];
+             if let Some(text) = item.text() {
+-                let ns_string: *mut AnyObject =
+-                    msg_send![class!(NSString), stringWithUTF8String: text.as_ptr()];
++                // Rust strings carry no NUL: from their bytes and length.
++                let ns_string = super::util::nsstring(&text);
+                 let _: () = msg_send![pasteboard, setString: ns_string];
+             }
+         }
+diff --git a/src/ios/text_input.rs b/src/ios/text_input.rs
+index 48804b0..ab45f64 100644
+--- a/src/ios/text_input.rs
++++ b/src/ios/text_input.rs
+@@ -37,7 +37,7 @@ pub(super) unsafe fn configure_keyboard_traits(
+             *mut objc2::runtime::AnyObject,
+             objc2::runtime::Sel,
+             objc2::runtime::Bool,
+-        ) = unsafe { std::mem::transmute(objc2::ffi::objc_msgSend as unsafe extern "C-unwind" fn()) };
++        ) = std::mem::transmute(objc2::ffi::objc_msgSend as unsafe extern "C-unwind" fn());
+         flag(view, objc2::sel!(setSecureTextEntry:), objc2::runtime::Bool::new(secure));
+         send(view, objc2::sel!(setSpellCheckingType:), if secure { 1 } else { 0 });
+         let content: *mut objc2::runtime::AnyObject = if secure {
+@@ -49,7 +49,7 @@ pub(super) unsafe fn configure_keyboard_traits(
+             *mut objc2::runtime::AnyObject,
+             objc2::runtime::Sel,
+             *mut objc2::runtime::AnyObject,
+-        ) = unsafe { std::mem::transmute(objc2::ffi::objc_msgSend as unsafe extern "C-unwind" fn()) };
++        ) = std::mem::transmute(objc2::ffi::objc_msgSend as unsafe extern "C-unwind" fn());
+         object(view, objc2::sel!(setTextContentType:), content);
+     }
+ }
+diff --git a/src/ios/window.rs b/src/ios/window.rs
+index 5b391eb..643a614 100644
+--- a/src/ios/window.rs
++++ b/src/ios/window.rs
+@@ -1461,10 +1461,9 @@ impl PlatformWindow for IosWindow {
+ 
+             let alert_style: i64 = 1; // UIAlertControllerStyleAlert
+ 
+-            let title_str: *mut AnyObject =
+-                msg_send![class!(NSString), stringWithUTF8String: title.as_ptr()];
+-            let message_str: *mut AnyObject =
+-                msg_send![class!(NSString), stringWithUTF8String: message.as_ptr()];
++            // Rust strings carry no NUL: from their bytes and length.
++            let title_str = crate::ios::util::nsstring(title);
++            let message_str = crate::ios::util::nsstring(message);
+ 
+             let alert: *mut AnyObject = msg_send![
+                 class!(UIAlertController),
+@@ -1475,10 +1474,7 @@ impl PlatformWindow for IosWindow {
+ 
+             // Add buttons
+             for button in answers.iter() {
+-                let button_title: *mut AnyObject = msg_send![
+-                    class!(NSString),
+-                    stringWithUTF8String: button.label().as_str().as_ptr()
+-                ];
++                let button_title = crate::ios::util::nsstring(button.label().as_str());
+ 
+                 let action_style: i64 = if button.is_cancel() { 1 } else { 0 }; // UIAlertActionStyleCancel or Default
+ 

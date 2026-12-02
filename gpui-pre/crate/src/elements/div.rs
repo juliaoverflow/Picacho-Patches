@@ -1542,6 +1542,37 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Make this element a live region (`aria-live`): assistive technology
+    /// announces it when it appears with a name, and again whenever its name
+    /// changes, without moving focus. [`accesskit::Live::Polite`] waits for
+    /// the screen reader to finish what it is saying; [`accesskit::Live::Assertive`]
+    /// interrupts it, for errors that need attention now.
+    ///
+    /// Descendants inherit the setting unless they set their own. A live
+    /// region is announced by its name: for a [`accesskit::Role::Label`], its
+    /// [`aria_value`][Self::aria_value]; otherwise its
+    /// [`aria_label`][Self::aria_label]. AccessKit raises the platform's event
+    /// (`NSAccessibilityAnnouncementRequestedNotification` on macOS, UIA's
+    /// `LiveRegionChanged` on Windows, AT-SPI's `Announcement` on Linux).
+    fn aria_live(mut self, live: accesskit::Live) -> Self {
+        self.interactivity().aria.live = Some(live);
+        self
+    }
+
+    /// Whether a live region is announced whole when part of it changes
+    /// (`aria-atomic`), rather than only the changed part.
+    fn aria_atomic(mut self, atomic: bool) -> Self {
+        self.interactivity().aria.atomic = Some(atomic);
+        self
+    }
+
+    /// Mark this element as being updated (`aria-busy`): assistive technology
+    /// holds back a live region's announcements until it is no longer busy.
+    fn aria_busy(mut self, busy: bool) -> Self {
+        self.interactivity().aria.busy = Some(busy);
+        self
+    }
+
     /// Register a handler for an accessibility action on this element.
     /// The handler is called when a screen reader requests the given action.
     ///
@@ -2215,6 +2246,9 @@ pub(crate) struct AriaProperties {
     pub(crate) column_index: Option<usize>,
     pub(crate) row_count: Option<usize>,
     pub(crate) column_count: Option<usize>,
+    pub(crate) live: Option<accesskit::Live>,
+    pub(crate) atomic: Option<bool>,
+    pub(crate) busy: Option<bool>,
 }
 
 /// The interactivity struct. Powers all of the general-purpose
@@ -2447,7 +2481,8 @@ impl Interactivity {
             |element_state, window| {
                 let mut element_state =
                     element_state.map(|element_state| element_state.unwrap_or_default());
-                let style = self.compute_style_internal(None, element_state.as_mut(), window, cx);
+                let mut style =
+                    self.compute_style_internal(None, element_state.as_mut(), window, cx);
 
                 if let Some(element_state) = element_state.as_mut() {
                     if let Some(clicked_state) = element_state.clicked_state.as_ref() {
@@ -2474,24 +2509,29 @@ impl Interactivity {
                     }
                 }
 
-                window.with_text_style(style.text_style().cloned(), |window| {
-                    window.with_content_mask(
-                        style.overflow_mask(bounds, window.rem_size()),
-                        |window| {
-                            let hitbox = if self.should_insert_hitbox(&style, window, cx) {
-                                Some(window.insert_hitbox(bounds, self.hitbox_behavior))
-                            } else {
-                                None
-                            };
+                window.with_layout_direction(style.layout_direction, |window| {
+                    if window.layout_direction().is_rtl() {
+                        style.mirror_horizontally();
+                    }
+                    window.with_text_style(style.text_style().cloned(), |window| {
+                        window.with_content_mask(
+                            style.overflow_mask(bounds, window.rem_size()),
+                            |window| {
+                                let hitbox = if self.should_insert_hitbox(&style, window, cx) {
+                                    Some(window.insert_hitbox(bounds, self.hitbox_behavior))
+                                } else {
+                                    None
+                                };
 
-                            let scroll_offset =
-                                self.clamp_scroll_position(bounds, &style, window, cx);
-                            let result = window.with_element_opacity(style.opacity, |window| {
-                                f(&style, scroll_offset, hitbox, window, cx)
-                            });
-                            (result, element_state)
-                        },
-                    )
+                                let scroll_offset =
+                                    self.clamp_scroll_position(bounds, &style, window, cx);
+                                let result = window.with_element_opacity(style.opacity, |window| {
+                                    f(&style, scroll_offset, hitbox, window, cx)
+                                });
+                                (result, element_state)
+                            },
+                        )
+                    })
                 })
             },
         )
@@ -2587,12 +2627,17 @@ impl Interactivity {
                 scroll_offset.y = scroll_offset.y.clamp(-scroll_max.y, px(0.));
             }
 
+            let right_to_left = window.layout_direction().is_rtl();
             if let Some(mut scroll_handle_state) = tracked_scroll_handle {
                 scroll_handle_state.max_offset = scroll_max;
                 scroll_handle_state.bounds = bounds;
+                scroll_handle_state.right_to_left = right_to_left;
             }
 
-            *scroll_offset
+            // The offset is from the content's start: its right edge in a
+            // right-to-left box, whose content overflows to the left and so
+            // moves right as it scrolls.
+            mirror_scroll_offset(*scroll_offset, right_to_left)
         } else {
             Point::default()
         }
@@ -2623,7 +2668,8 @@ impl Interactivity {
                 let mut element_state =
                     element_state.map(|element_state| element_state.unwrap_or_default());
 
-                let style = self.compute_style_internal(hitbox, element_state.as_mut(), window, cx);
+                let mut style =
+                    self.compute_style_internal(hitbox, element_state.as_mut(), window, cx);
 
                 #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
                 if let Some(debug_selector) = &self.debug_selector {
@@ -2643,94 +2689,106 @@ impl Interactivity {
                     tab_group = self.tab_index;
                 }
 
-                window.with_element_opacity(style.opacity, |window| {
-                    style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
-                        window.with_text_style(style.text_style().cloned(), |window| {
-                            window.with_content_mask(
-                                style.overflow_mask(bounds, window.rem_size()),
-                                |window| {
-                                    window.with_tab_group(tab_group, |window| {
-                                        // Register the container's own focus handle *inside* its
-                                        // tab group, so that focusing the container and then
-                                        // calling `focus_next` descends into this group's first
-                                        // item. Inserting it before `with_tab_group` would give the
-                                        // container a shallower tab path than its children; with
-                                        // sibling groups every container would then sort ahead of
-                                        // every item, and `focus_next` from a container would jump
-                                        // to the first item in the whole window instead of its own.
-                                        if let Some(focus_handle) = &self.tracked_focus_handle {
-                                            window.next_frame.tab_stops.insert(focus_handle);
-                                        }
-                                        if let Some(hitbox) = hitbox {
-                                            #[cfg(debug_assertions)]
-                                            self.paint_debug_info(
-                                                global_id, hitbox, &style, window, cx,
-                                            );
-
-                                            if let Some(drag) = cx.active_drag.as_ref() {
-                                                if let Some(mouse_cursor) = drag.cursor_style {
-                                                    window.set_window_cursor_style(mouse_cursor);
-                                                }
-                                            } else {
-                                                if let Some(mouse_cursor) = style.mouse_cursor {
-                                                    window.set_cursor_style(mouse_cursor, hitbox);
-                                                }
+                window.with_layout_direction(style.layout_direction, |window| {
+                    if window.layout_direction().is_rtl() {
+                        style.mirror_horizontally();
+                    }
+                    window.with_element_opacity(style.opacity, |window| {
+                        style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
+                            window.with_text_style(style.text_style().cloned(), |window| {
+                                window.with_content_mask(
+                                    style.overflow_mask(bounds, window.rem_size()),
+                                    |window| {
+                                        window.with_tab_group(tab_group, |window| {
+                                            // Register the container's own focus handle *inside* its
+                                            // tab group, so that focusing the container and then
+                                            // calling `focus_next` descends into this group's first
+                                            // item. Inserting it before `with_tab_group` would give the
+                                            // container a shallower tab path than its children; with
+                                            // sibling groups every container would then sort ahead of
+                                            // every item, and `focus_next` from a container would jump
+                                            // to the first item in the whole window instead of its own.
+                                            if let Some(focus_handle) = &self.tracked_focus_handle {
+                                                window.next_frame.tab_stops.insert(focus_handle);
                                             }
+                                            if let Some(hitbox) = hitbox {
+                                                #[cfg(debug_assertions)]
+                                                self.paint_debug_info(
+                                                    global_id, hitbox, &style, window, cx,
+                                                );
 
-                                            if let Some(group) = self.group.clone() {
-                                                GroupHitboxes::push(group, hitbox.id, cx);
-                                            }
+                                                if let Some(drag) = cx.active_drag.as_ref() {
+                                                    if let Some(mouse_cursor) = drag.cursor_style {
+                                                        window
+                                                            .set_window_cursor_style(mouse_cursor);
+                                                    }
+                                                } else {
+                                                    if let Some(mouse_cursor) = style.mouse_cursor {
+                                                        window
+                                                            .set_cursor_style(mouse_cursor, hitbox);
+                                                    }
+                                                }
 
-                                            if let Some(area) = self.window_control {
-                                                window.insert_window_control_hitbox(
-                                                    area,
-                                                    hitbox.clone(),
+                                                if let Some(group) = self.group.clone() {
+                                                    GroupHitboxes::push(group, hitbox.id, cx);
+                                                }
+
+                                                if let Some(area) = self.window_control {
+                                                    window.insert_window_control_hitbox(
+                                                        area,
+                                                        hitbox.clone(),
+                                                    );
+                                                }
+
+                                                self.paint_mouse_listeners(
+                                                    hitbox,
+                                                    element_state.as_mut(),
+                                                    window,
+                                                    cx,
+                                                );
+                                                self.paint_scroll_listener(
+                                                    hitbox, &style, window, cx,
                                                 );
                                             }
 
-                                            self.paint_mouse_listeners(
-                                                hitbox,
-                                                element_state.as_mut(),
-                                                window,
-                                                cx,
-                                            );
-                                            self.paint_scroll_listener(hitbox, &style, window, cx);
-                                        }
+                                            self.paint_keyboard_listeners(window, cx);
 
-                                        self.paint_keyboard_listeners(window, cx);
-
-                                        if window.a11y.is_active() {
-                                            if let Some(global_id) = global_id {
-                                                if !self.a11y_action_listeners.is_empty() {
-                                                    let node_id = global_id.accesskit_node_id();
-                                                    for (action, listener) in
-                                                        self.a11y_action_listeners.drain(..)
-                                                    {
-                                                        window.on_a11y_action(
-                                                            node_id, action, listener,
-                                                        );
+                                            if window.a11y.is_active() {
+                                                if let Some(global_id) = global_id {
+                                                    if !self.a11y_action_listeners.is_empty() {
+                                                        let node_id = global_id.accesskit_node_id();
+                                                        for (action, listener) in
+                                                            self.a11y_action_listeners.drain(..)
+                                                        {
+                                                            window.on_a11y_action(
+                                                                node_id, action, listener,
+                                                            );
+                                                        }
                                                     }
                                                 }
                                             }
-                                        }
 
-                                        f(&style, window, cx);
+                                            f(&style, window, cx);
 
-                                        if let Some(_hitbox) = hitbox {
-                                            #[cfg(any(feature = "inspector", debug_assertions))]
-                                            window.insert_inspector_hitbox(
-                                                _hitbox.id,
-                                                _inspector_id,
-                                                cx,
-                                            );
+                                            if let Some(_hitbox) = hitbox {
+                                                #[cfg(any(
+                                                    feature = "inspector",
+                                                    debug_assertions
+                                                ))]
+                                                window.insert_inspector_hitbox(
+                                                    _hitbox.id,
+                                                    _inspector_id,
+                                                    cx,
+                                                );
 
-                                            if let Some(group) = self.group.as_ref() {
-                                                GroupHitboxes::pop(group, cx);
+                                                if let Some(group) = self.group.as_ref() {
+                                                    GroupHitboxes::pop(group, cx);
+                                                }
                                             }
-                                        }
-                                    })
-                                },
-                            );
+                                        })
+                                    },
+                                );
+                            });
                         });
                     });
                 });
@@ -3445,6 +3503,7 @@ impl Interactivity {
             let line_height = window.line_height();
             let hitbox = hitbox.clone();
             let current_view = window.current_view();
+            let right_to_left = window.layout_direction().is_rtl();
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                     let mut scroll_offset = scroll_offset.borrow_mut();
@@ -3486,7 +3545,14 @@ impl Interactivity {
                         }
                     }
                     scroll_offset.y += delta_y;
-                    scroll_offset.x += delta_x;
+                    // Offsets count from the content's start, on the right
+                    // of a right-to-left box: content moved right (a
+                    // positive delta) is scrolled back toward its start.
+                    if right_to_left {
+                        scroll_offset.x -= delta_x;
+                    } else {
+                        scroll_offset.x += delta_x;
+                    }
                     if *scroll_offset != old_scroll_offset {
                         cx.notify(current_view);
                     }
@@ -3699,6 +3765,19 @@ impl Interactivity {
         }
         if let Some(count) = self.aria.column_count {
             node.set_column_count(count);
+        }
+        if let Some(live) = self.aria.live {
+            node.set_live(live);
+        }
+        match self.aria.atomic {
+            Some(true) => node.set_live_atomic(),
+            Some(false) => node.clear_live_atomic(),
+            None => {}
+        }
+        match self.aria.busy {
+            Some(true) => node.set_busy(),
+            Some(false) => node.clear_busy(),
+            None => {}
         }
         if !self.click_listeners.is_empty() {
             node.add_action(accesskit::Action::Click);
@@ -4325,6 +4404,20 @@ struct ScrollHandleState {
     scroll_to_bottom: bool,
     overflow: Point<Overflow>,
     active_item: Option<ScrollActiveItem>,
+    /// Whether the element is laid out right to left, its offset counted
+    /// from its content's right edge (see [`ScrollHandle::offset`]).
+    right_to_left: bool,
+}
+
+/// How far a scroll `offset` (counted from the content's start) moves the
+/// content: right to left, the content starts on the right and moves right
+/// as it scrolls.
+pub(crate) fn mirror_scroll_offset(offset: Point<Pixels>, right_to_left: bool) -> Point<Pixels> {
+    if right_to_left {
+        point(-offset.x, offset.y)
+    } else {
+        offset
+    }
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -4358,7 +4451,10 @@ impl ScrollHandle {
         Self(Rc::default())
     }
 
-    /// Get the current scroll offset.
+    /// Get the current scroll offset: how far the content has scrolled
+    /// from its start, as a negative distance. In a right-to-left element
+    /// the start is the content's right edge, and a horizontal offset of
+    /// `-x` moves the content `x` to the right.
     pub fn offset(&self) -> Point<Pixels> {
         *self.0.borrow().offset.borrow()
     }
@@ -4469,15 +4565,24 @@ impl ScrollHandle {
                 }
 
                 if state.overflow.x == Overflow::Scroll {
+                    // Worked out as the content moves, then counted from
+                    // its start (`mirror_scroll_offset`).
+                    let rtl = state.right_to_left;
+                    let mut shift = mirror_scroll_offset(*scroll_offset, rtl).x;
                     let child_width = bounds.size.width;
                     let viewport_width = state.bounds.size.width;
                     if child_width > viewport_width {
-                        scroll_offset.x = state.bounds.left() - bounds.left();
-                    } else if bounds.left() + scroll_offset.x < state.bounds.left() {
-                        scroll_offset.x = state.bounds.left() - bounds.left();
-                    } else if bounds.right() + scroll_offset.x > state.bounds.right() {
-                        scroll_offset.x = state.bounds.right() - bounds.right();
+                        shift = if rtl {
+                            state.bounds.right() - bounds.right()
+                        } else {
+                            state.bounds.left() - bounds.left()
+                        };
+                    } else if bounds.left() + shift < state.bounds.left() {
+                        shift = state.bounds.left() - bounds.left();
+                    } else if bounds.right() + shift > state.bounds.right() {
+                        shift = state.bounds.right() - bounds.right();
                     }
+                    scroll_offset.x = if rtl { -shift } else { shift };
                 }
                 None
             }
@@ -5466,6 +5571,45 @@ mod tests {
         assert_eq!(node.min_numeric_value(), Some(6.0));
         assert_eq!(node.max_numeric_value(), Some(72.0));
         assert_eq!(node.numeric_value_step(), Some(1.0));
+    }
+
+    #[test]
+    fn test_live_region_builders_write_live_atomic_and_busy() {
+        let mut element = div()
+            .id("announcer")
+            .role(accesskit::Role::Label)
+            .aria_value("Message sent")
+            .aria_live(accesskit::Live::Assertive)
+            .aria_atomic(true)
+            .aria_busy(true);
+        let mut node = accesskit::Node::new(accesskit::Role::Label);
+        element.interactivity().write_a11y_info(&mut node);
+        assert_eq!(node.live(), Some(accesskit::Live::Assertive));
+        assert!(node.is_live_atomic());
+        assert!(node.is_busy());
+        assert_eq!(node.value(), Some("Message sent"));
+
+        // Off again: false clears what a node had.
+        let mut element = div()
+            .id("announcer")
+            .aria_live(accesskit::Live::Polite)
+            .aria_atomic(false)
+            .aria_busy(false);
+        node.set_live_atomic();
+        node.set_busy();
+        element.interactivity().write_a11y_info(&mut node);
+        assert_eq!(node.live(), Some(accesskit::Live::Polite));
+        assert!(!node.is_live_atomic());
+        assert!(!node.is_busy());
+    }
+
+    #[test]
+    fn test_elements_without_live_settings_leave_them_unset() {
+        let mut node = accesskit::Node::new(accesskit::Role::Label);
+        Interactivity::default().write_a11y_info(&mut node);
+        assert_eq!(node.live(), None);
+        assert!(!node.is_live_atomic());
+        assert!(!node.is_busy());
     }
 
     /// Two focusable, clickable elements ("a" and "b") used to exercise the

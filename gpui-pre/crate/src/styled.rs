@@ -1,9 +1,9 @@
 use crate::{
     self as gpui, AbsoluteLength, AlignContent, AlignItems, AlignSelf, BorderStyle, CursorStyle,
     DefiniteLength, Display, Fill, FlexDirection, FlexWrap, Font, FontFeatures, FontStyle,
-    FontWeight, GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent, Length,
-    SharedString, StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow,
-    TextStyleRefinement, UnderlineStyle, WhiteSpace, px, relative, rems,
+    FontWeight, GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent,
+    LayoutDirection, Length, SharedString, StrikethroughStyle, StyleRefinement, TextAlign,
+    TextOverflow, TextStyleRefinement, UnderlineStyle, WhiteSpace, px, relative, rems,
 };
 pub use gpui_macros::{
     border_style_methods, box_shadow_style_methods, cursor_style_methods, margin_style_methods,
@@ -132,6 +132,27 @@ pub trait Styled: Sized {
     /// Sets the text alignment to right
     fn text_right(self) -> Self {
         self.text_align(TextAlign::Right)
+    }
+
+    /// Lays this element and its descendants out in `direction`, whatever
+    /// the direction around it: see [`LayoutDirection`].
+    fn layout_direction(mut self, direction: LayoutDirection) -> Self {
+        self.style().layout_direction = Some(direction);
+        self
+    }
+
+    /// Lays this element and its descendants out from left to right, even
+    /// in a right-to-left window: for what reads the same in every
+    /// language, such as a text editor's line numbers or a media player's
+    /// timeline.
+    fn layout_ltr(self) -> Self {
+        self.layout_direction(LayoutDirection::LeftToRight)
+    }
+
+    /// Lays this element and its descendants out from right to left
+    /// (mirrored), even in a left-to-right window.
+    fn layout_rtl(self) -> Self {
+        self.layout_direction(LayoutDirection::RightToLeft)
     }
 
     /// Sets the truncate to prevent text from wrapping and truncate overflowing text with an ellipsis (…) if needed.

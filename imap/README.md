@@ -1,0 +1,44 @@
+# imap
+
+Upstream: [`imap`](https://crates.io/crates/imap) 2.4.1, from
+[jonhoo/rust-imap](https://github.com/jonhoo/rust-imap).
+License: MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`). Copyright belongs
+to Matt McCoy, Jon Gjengset and the rust-imap contributors.
+
+`crate/` is the crates.io release with `patches/` applied in order. Its
+`Cargo.lock` is the release's own and pins dependencies too old to build
+today; to run the crate's tests, copy `crate/` elsewhere, delete
+`Cargo.lock` there and run `cargo test --lib`. Picacho builds it with its
+own lock file.
+
+## Patches
+
+### 0001 Whole responses
+
+`read_response_onto` in `src/client.rs` reads each response whole before
+parsing it: a literal (`{n}`, `{n+}` or literal8's `~{n}` ending a line of
+untagged data, RFC 9051 §4.3) is read as its n bytes, then the line after
+it, and the response is parsed once. Upstream parsed the response again from
+its start after every line it read, so a response with many literals took
+time quadratic in its size: 0.75 MB of one-byte literals took two minutes,
+and the 32 MB Picacho allows would take days. A tagged reply's, a
+continuation's and an untagged status's text is never taken for a
+literal; where the parser finds one the framing didn't (a literal in a
+status response's code), what it announces is read as the parser asks, a
+bounded number of times.
+
+Also: a tagged reply to another command is an error rather than a panic;
+a literal size too large to hold is an error rather than a wait; literal
+bytes are read as they arrive, not into memory set aside for the announced
+size; and the debug output no longer panics on a line shorter than CRLF.
+
+Remove this patch when Picacho moves to an `imap` release that reads
+responses this way.
+
+## Upgrading
+
+```sh
+scripts/vendor.sh rebuild imap <version>
+```
+
+Then update the version above and in Picacho's `Cargo.toml`.

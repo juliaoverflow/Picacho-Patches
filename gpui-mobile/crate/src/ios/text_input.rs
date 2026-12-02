@@ -37,9 +37,17 @@ pub(super) unsafe fn configure_keyboard_traits(
             *mut objc2::runtime::AnyObject,
             objc2::runtime::Sel,
             objc2::runtime::Bool,
-        ) = unsafe { std::mem::transmute(objc2::ffi::objc_msgSend as unsafe extern "C-unwind" fn()) };
-        flag(view, objc2::sel!(setSecureTextEntry:), objc2::runtime::Bool::new(secure));
-        send(view, objc2::sel!(setSpellCheckingType:), if secure { 1 } else { 0 });
+        ) = std::mem::transmute(objc2::ffi::objc_msgSend as unsafe extern "C-unwind" fn());
+        flag(
+            view,
+            objc2::sel!(setSecureTextEntry:),
+            objc2::runtime::Bool::new(secure),
+        );
+        send(
+            view,
+            objc2::sel!(setSpellCheckingType:),
+            if secure { 1 } else { 0 },
+        );
         let content: *mut objc2::runtime::AnyObject = if secure {
             objc2::msg_send![objc2::class!(NSString), stringWithUTF8String: c"password".as_ptr()]
         } else {
@@ -49,7 +57,7 @@ pub(super) unsafe fn configure_keyboard_traits(
             *mut objc2::runtime::AnyObject,
             objc2::runtime::Sel,
             *mut objc2::runtime::AnyObject,
-        ) = unsafe { std::mem::transmute(objc2::ffi::objc_msgSend as unsafe extern "C-unwind" fn()) };
+        ) = std::mem::transmute(objc2::ffi::objc_msgSend as unsafe extern "C-unwind" fn());
         object(view, objc2::sel!(setTextContentType:), content);
     }
 }

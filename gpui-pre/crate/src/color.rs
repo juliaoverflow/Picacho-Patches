@@ -855,6 +855,18 @@ pub fn solid_background(color: impl Into<Hsla>) -> Background {
     }
 }
 
+impl Background {
+    /// This background as drawn in a right-to-left layout: a linear
+    /// gradient's angle is mirrored (a gradient running to the right runs
+    /// to the left); other backgrounds are symmetric.
+    pub fn mirror_horizontally(&mut self) {
+        if self.tag == BackgroundTag::LinearGradient {
+            self.gradient_angle_or_pattern_height =
+                (360. - self.gradient_angle_or_pattern_height).rem_euclid(360.);
+        }
+    }
+}
+
 /// Creates a LinearGradient background color.
 ///
 /// The gradient line's angle of direction. A value of `0.` is equivalent to top; increasing values rotate clockwise from there.

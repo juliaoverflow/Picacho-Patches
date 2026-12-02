@@ -1,0 +1,132 @@
+Picacho patch 0012: STATUS's MAILBOXID (RFC 8474 §4.1) parses as StatusAttribute::MailboxId(String), in STATUS and LIST-STATUS replies; the id is 1 to 255 objectid characters, a longer one refused without waiting for its end. Without it, a reply carrying MAILBOXID fails to parse.
+
+diff --git a/src/parser/extensions.rs b/src/parser/extensions.rs
+index 130f6ac..22d69af 100644
+--- a/src/parser/extensions.rs
++++ b/src/parser/extensions.rs
+@@ -2,7 +2,8 @@
+ //! 0.10 doesn't parse. Picacho patch 0004; not part of upstream.
+ //!
+ //! - Gmail's thread id, `X-GM-THRID` (X-GM-EXT-1).
+-//! - RFC 8474 (OBJECTID): `EMAILID (id)` and `THREADID (id)` / `THREADID NIL`.
++//! - RFC 8474 (OBJECTID): `EMAILID (id)` and `THREADID (id)` / `THREADID NIL`,
++//!   and STATUS's `MAILBOXID (id)` (Picacho patch 0012).
+ //! - RFC 8970 (PREVIEW): `PREVIEW "text"` / `PREVIEW NIL`.
+ //! - RFC 8514 (SAVEDATE): `SAVEDATE "date"` / `SAVEDATE NIL`.
+ //! - RFC 3516 (BINARY): `BINARY[1.2]<0> ~{n}` and `BINARY.SIZE[1.2] n`.
+@@ -20,6 +21,8 @@
+ use std::borrow::Cow;
+ use std::str;
+ 
++use nom::IResult;
++
+ use crate::core::*;
+ use crate::body::section_part;
+ use crate::types::*;
+@@ -37,6 +40,30 @@ fn objectid_char(c: u8) -> bool {
+ 
+ named!(objectid<&str>, map_res!(take_while1!(objectid_char), str::from_utf8));
+ 
++// STATUS's MAILBOXID (RFC 8474 §4.1, Picacho patch 0012):
++//   status-att-val =/ "MAILBOXID" SP "(" objectid ")"
++// The id is 1 to 255 objectid characters. Unlike `objectid` above, a longer
++// run is refused as soon as its 256th character has arrived, rather than
++// waited on (Incomplete) for as long as the server keeps sending.
++fn mailbox_objectid(i: &[u8]) -> IResult<&[u8], &str> {
++    const MAX: usize = 255;
++    match i.iter().take(MAX + 1).position(|c| !objectid_char(*c)) {
++        Some(0) => Err(nom::Err::Error((i, nom::error::ErrorKind::TakeWhile1))),
++        Some(n) => match str::from_utf8(&i[..n]) {
++            Ok(id) => Ok((&i[n..], id)),
++            Err(_) => Err(nom::Err::Error((i, nom::error::ErrorKind::Char))),
++        },
++        None if i.len() > MAX => Err(nom::Err::Error((i, nom::error::ErrorKind::TooLarge))),
++        None => Err(nom::Err::Incomplete(nom::Needed::Size(1))),
++    }
++}
++
++named!(pub (crate) status_att_val_mailbox_id<StatusAttribute>, do_parse!(
++    tag_no_case!("MAILBOXID ") >>
++    id: paren_delimited!(mailbox_objectid) >>
++    (StatusAttribute::MailboxId(id.to_owned()))
++));
++
+ named!(pub (crate) msg_att_email_id<AttributeValue>, do_parse!(
+     tag_no_case!("EMAILID ") >>
+     id: paren_delimited!(objectid) >>
+@@ -207,6 +234,47 @@ mod tests {
+         assert!(attributes.contains(&AttributeValue::BinarySize { section: vec![2], size: 1024 }));
+     }
+ 
++    #[test]
++    fn status_mailbox_id() {
++        let data = b"* STATUS \"Projects/2026\" (UIDVALIDITY 42 MAILBOXID (F2212ea87-6097_x) MESSAGES 3)\r\n";
++        let (rest, response) = parse_response(data).unwrap();
++        assert!(rest.is_empty());
++        let Response::MailboxData(MailboxDatum::Status { mailbox, status }) = response else { panic!("not a status") };
++        assert_eq!(mailbox, "Projects/2026");
++        assert_eq!(status, [
++            StatusAttribute::UidValidity(42),
++            StatusAttribute::MailboxId("F2212ea87-6097_x".to_owned()),
++            StatusAttribute::Messages(3),
++        ]);
++        // Case doesn't matter in the item's name.
++        let (_, response) = parse_response(b"* STATUS INBOX (mailboxid (Ab-1))\r\n").unwrap();
++        let Response::MailboxData(MailboxDatum::Status { status, .. }) = response else { panic!("not a status") };
++        assert_eq!(status, [StatusAttribute::MailboxId("Ab-1".to_owned())]);
++        // 255 characters is the most an id may have.
++        let longest = "a".repeat(255);
++        let data = format!("* STATUS INBOX (MAILBOXID ({longest}))\r\n");
++        let (_, response) = parse_response(data.as_bytes()).unwrap();
++        let Response::MailboxData(MailboxDatum::Status { status, .. }) = response else { panic!("not a status") };
++        assert_eq!(status, [StatusAttribute::MailboxId(longest)]);
++        // Longer, empty, or with other characters, it isn't one; a longer
++        // one is refused without waiting for its end.
++        let data = format!("* STATUS INBOX (MAILBOXID ({}", "a".repeat(256));
++        assert!(matches!(parse_response(data.as_bytes()), Err(nom::Err::Error(_))));
++        for bad in [
++            &b"* STATUS INBOX (MAILBOXID ())\r\n"[..],
++            b"* STATUS INBOX (MAILBOXID (a b))\r\n",
++            b"* STATUS INBOX (MAILBOXID (a.b))\r\n",
++            b"* STATUS INBOX (MAILBOXID F1)\r\n",
++        ] {
++            assert!(parse_response(bad).is_err(), "{:?}", String::from_utf8_lossy(bad));
++        }
++        // Until the id's end has arrived, more is needed.
++        assert!(matches!(
++            parse_response(b"* STATUS INBOX (MAILBOXID (F22"),
++            Err(nom::Err::Incomplete(_))
++        ));
++    }
++
+     #[test]
+     fn annotation_fetch_attribute() {
+         let data = b"* 3 FETCH (UID 7 ANNOTATION (/comment (\"value.priv\" {9}\r\nCall\r\nBo! \"value.shared\" NIL) \"/altsubject\" (\"value.shared\" \"say \\\"hi\\\"\" \"value.priv\" ~{2}\r\n\xff\x00)) FLAGS (\\Seen))\r\n";
+diff --git a/src/parser/rfc3501.rs b/src/parser/rfc3501.rs
+index 813fef8..7b13b3b 100644
+--- a/src/parser/rfc3501.rs
++++ b/src/parser/rfc3501.rs
+@@ -286,7 +286,10 @@ named!(status_att<StatusAttribute>, alt!(
+         tag_no_case!("APPENDLIMIT ") >>
+         val: alt!(map!(number_64, Some) | map!(tag_no_case!("NIL"), |_| None)) >>
+         (StatusAttribute::AppendLimit(val))
+-    )
++    ) |
++    // MAILBOXID (RFC 8474 §4.1, Picacho patch 0012): the mailbox's
++    // permanent id, which a rename keeps.
++    extensions::status_att_val_mailbox_id
+ ));
+ 
+ named!(status_att_list<Vec<StatusAttribute>>, parenthesized_nonempty_list!(status_att));
+diff --git a/src/types.rs b/src/types.rs
+index 13f6e31..c4e8375 100644
+--- a/src/types.rs
++++ b/src/types.rs
+@@ -75,6 +75,7 @@ pub enum StatusAttribute {
+     Unseen(u32),
+     Size(u64), // RFC 8438 (Picacho patch)
+     AppendLimit(Option<u64>), // RFC 7889 (Picacho patch 0009); None: NIL
++    MailboxId(String), // RFC 8474 §4.1 (Picacho patch 0012)
+ }
+ 
+ #[derive(Debug, Eq, PartialEq)]

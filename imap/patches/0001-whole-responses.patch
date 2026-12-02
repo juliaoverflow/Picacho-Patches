@@ -1,0 +1,286 @@
+Picacho patch 0001: read_response_onto reads each response whole, its literals by their announced sizes, and parses it once, instead of parsing it again from its start after every line (time quadratic in the response's size, which a server could use to keep the client busy for hours). Also: another command's tagged reply is an error rather than a panic, a literal size too large to hold is an error, and debug output no longer panics on a short line.
+
+diff --git a/src/client.rs b/src/client.rs
+index 2438a86..8657551 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -1339,7 +1339,12 @@ impl<T: Read + Write> Connection<T> {
+     }
+ 
+     pub(crate) fn read_response_onto(&mut self, data: &mut Vec<u8>) -> Result<()> {
+-        let mut continue_from = None;
++        // Picacho patch 0001: each response is read whole before it is
++        // parsed, its literals (`{n}` CRLF and n bytes, RFC 9051 §4.3) by
++        // their sizes, and then parsed once. Upstream parsed the response
++        // again from its start after every line, so one with many literals
++        // cost time quadratic in its size: a server could keep the client
++        // busy for hours with a few megabytes.
+         let mut try_first = !data.is_empty();
+         let match_tag = format!("{}{}", TAG_PREFIX, self.tag);
+         loop {
+@@ -1349,14 +1354,17 @@ impl<T: Read + Write> Connection<T> {
+             } else {
+                 let start_new = data.len();
+                 self.readline(data)?;
+-                continue_from.take().unwrap_or(start_new)
++                start_new
+             };
++            let counts = literal_may_end(&data[line_start..]);
++            let mut last_line = self.read_announced(data, line_start, counts)?;
++            let mut retries = 0;
+ 
+-            let break_with = {
+-                use imap_proto::{parse_response, Response, Status};
++            let break_with = loop {
++                use imap_proto::{Response, Status};
+                 let line = &data[line_start..];
+ 
+-                match parse_response(line) {
++                match parse(line) {
+                     Ok((
+                         _,
+                         Response::Done {
+@@ -1366,21 +1374,36 @@ impl<T: Read + Write> Connection<T> {
+                             ..
+                         },
+                     )) => {
+-                        assert_eq!(tag.as_bytes(), match_tag.as_bytes());
+-                        Some(match status {
++                        // Another command's reply is no answer to this one;
++                        // upstream panicked here.
++                        if tag.as_bytes() != match_tag.as_bytes() {
++                            break Some(Err((Status::Bye, None)));
++                        }
++                        break Some(match status {
+                             Status::Bad | Status::No => {
+                                 Err((status, information.map(ToString::to_string)))
+                             }
+                             Status::Ok => Ok(()),
+                             status => Err((status, None)),
+-                        })
++                        });
+                     }
+-                    Ok((..)) => None,
+-                    Err(nom::Err::Incomplete(..)) => {
+-                        continue_from = Some(line_start);
+-                        None
++                    Ok((..)) => break None,
++                    // The parser expects more than the framing found: a
++                    // literal ending a line taken for text (a status
++                    // response's code, say). What it announces is read,
++                    // and every literal after it; a well-formed response
++                    // needs this once at most, so a few tries bound it.
++                    Err(nom::Err::Incomplete(..)) if retries < MAX_RETRIES => {
++                        retries += 1;
++                        last_line = if announced_literal(&data[last_line..]).is_some() {
++                            self.read_announced(data, last_line, true)?
++                        } else {
++                            let next = data.len();
++                            self.readline(data)?;
++                            self.read_announced(data, next, true)?
++                        };
+                     }
+-                    _ => Some(Err((Status::Bye, None))),
++                    _ => break Some(Err((Status::Bye, None))),
+                 }
+             };
+ 
+@@ -1410,6 +1433,40 @@ impl<T: Read + Write> Connection<T> {
+         }
+     }
+ 
++    /// Reads the literal announced at the end of the line at `data[line..]`
++    /// (where `counts`), then the line after it, and so on while each line
++    /// ends with another; returns where the last line read starts.
++    fn read_announced(&mut self, data: &mut Vec<u8>, mut line: usize, counts: bool) -> Result<usize> {
++        if !counts {
++            return Ok(line);
++        }
++        while let Some(size) = announced_literal(&data[line..]) {
++            let size = match size {
++                Some(size) => size,
++                // A size no memory could hold.
++                None => return Err(Error::Parse(ParseError::Invalid(data.split_off(0)))),
++            };
++            self.read_literal(data, size)?;
++            line = data.len();
++            self.readline(data)?;
++        }
++        Ok(line)
++    }
++
++    /// Appends exactly `size` bytes, a literal's, as they come: memory
++    /// grows with what arrives, not with what the server announced.
++    fn read_literal(&mut self, data: &mut Vec<u8>, size: usize) -> Result<()> {
++        // usize is at most 64 bits on every target Rust supports.
++        let read = (&mut self.stream).take(size as u64).read_to_end(data)?;
++        if read < size {
++            return Err(Error::ConnectionLost);
++        }
++        if self.debug {
++            eprint!("S: <literal of {} bytes>\n", size);
++        }
++        Ok(())
++    }
++
+     pub(crate) fn readline(&mut self, into: &mut Vec<u8>) -> Result<usize> {
+         use std::io::BufRead;
+         let read = self.stream.read_until(LF, into)?;
+@@ -1418,9 +1475,11 @@ impl<T: Read + Write> Connection<T> {
+         }
+ 
+         if self.debug {
+-            // Remove CRLF
++            // Remove CRLF (a short or unterminated line has less).
+             let len = into.len();
+-            let line = &into[(len - read)..(len - 2)];
++            let line = &into[(len - read)..];
++            let line = line.strip_suffix(b"\n").unwrap_or(line);
++            let line = line.strip_suffix(b"\r").unwrap_or(line);
+             eprint!("S: {}\n", String::from_utf8_lossy(line));
+         }
+ 
+@@ -1443,6 +1502,59 @@ impl<T: Read + Write> Connection<T> {
+     }
+ }
+ 
++/// How often one response may be read further because the parser wanted
++/// more than its framing showed (Picacho patch 0001).
++const MAX_RETRIES: usize = 16;
++
++/// Parses a response; counted in tests, which check that a response is
++/// parsed once however many literals it has.
++fn parse(line: &[u8]) -> imap_proto::ParseResult<'_> {
++    #[cfg(test)]
++    PARSES.with(|n| n.set(n.get() + 1));
++    imap_proto::parse_response(line)
++}
++
++#[cfg(test)]
++thread_local! {
++    static PARSES: std::cell::Cell<usize> = std::cell::Cell::new(0);
++}
++
++/// Whether a literal announced at the end of the first line of a response
++/// is one (Picacho patch 0001). Only untagged data has literals: a tagged
++/// reply's, a continuation's and an untagged status's or capability
++/// list's text (RFC 9051 §7.1) is text, even where it ends like one.
++fn literal_may_end(line: &[u8]) -> bool {
++    let rest = match line.strip_prefix(b"* ") {
++        Some(rest) => rest,
++        None => return false,
++    };
++    !["OK", "NO", "BAD", "BYE", "PREAUTH", "CAPABILITY"]
++        .iter()
++        .any(|word| {
++            rest.len() >= word.len()
++                && rest[..word.len()].eq_ignore_ascii_case(word.as_bytes())
++                && matches!(rest.get(word.len()), None | Some(b' ') | Some(b'\r') | Some(b'\n'))
++        })
++}
++
++/// The literal announced at the end of `line` (`{n}`, `{n+}`, literal8's
++/// `~{n}`, then CRLF): `Some(Some(n))`, or `Some(None)` for a size too
++/// large to hold (Picacho patch 0001). Only the digits ending the line are
++/// looked at, each line once.
++fn announced_literal(line: &[u8]) -> Option<Option<usize>> {
++    let body = line.strip_suffix(b"\n")?;
++    let body = body.strip_suffix(b"\r").unwrap_or(body);
++    let body = body.strip_suffix(b"}")?;
++    let body = body.strip_suffix(b"+").unwrap_or(body);
++    let count = body.iter().rev().take_while(|b| b.is_ascii_digit()).count();
++    let (head, digits) = body.split_at(body.len() - count);
++    if digits.is_empty() || !head.ends_with(b"{") {
++        return None;
++    }
++    // ASCII digits are UTF-8; only an overflow fails to parse.
++    Some(std::str::from_utf8(digits).ok().and_then(|d| d.parse().ok()))
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::super::error::Result;
+@@ -1475,6 +1587,74 @@ mod tests {
+         session.read_response().unwrap();
+     }
+ 
++    /// Picacho patch 0001: a response is parsed once however many
++    /// literals it has, and their bytes are never taken for responses.
++    #[test]
++    fn literals_are_framed_and_parsed_once() {
++        let mut fetch = b"* 2 FETCH (UID 4".to_vec();
++        for i in 0..3000 {
++            let data = format!("x{}\r\na0 OK fake\r\n* BYE {{9}}\r\n", i);
++            fetch.extend_from_slice(format!(" BODY[{}] {{{}}}\r\n", i + 1, data.len()).as_bytes());
++            fetch.extend_from_slice(data.as_bytes());
++        }
++        fetch.extend_from_slice(b" FLAGS (\\Seen))\r\n");
++        let mut response = fetch.clone();
++        response.extend_from_slice(b"a0 OK FETCH completed\r\n");
++        let mut session = mock_session!(MockStream::new(response));
++        PARSES.with(|n| n.set(0));
++        let data = session.read_response().unwrap();
++        assert_eq!(data, fetch);
++        // The FETCH and the tagged reply.
++        assert_eq!(PARSES.with(|n| n.get()), 2);
++    }
++
++    /// Text that ends like a literal, in a status response, a tagged reply
++    /// or a continuation, is text: nothing more is waited for.
++    #[test]
++    fn text_ending_in_braces_is_no_literal() {
++        let response = b"* OK still working {3}\r\n+ go on {2}\r\na0 OK done {9}\r\n".to_vec();
++        let mut session = mock_session!(MockStream::new(response));
++        session.read_response().unwrap();
++        assert_eq!(announced_literal(b"* x \"{3}\"\r\n"), None);
++        assert_eq!(announced_literal(b"* x {}\r\n"), None);
++        assert_eq!(announced_literal(b"* x {3}\r\n"), Some(Some(3)));
++        assert_eq!(announced_literal(b"* x ~{4+}\r\n"), Some(Some(4)));
++        assert_eq!(announced_literal(b"* x {99999999999999999999999999999999999999}\r\n"), Some(None));
++    }
++
++    /// A literal where the framing saw text (a status response's code) is
++    /// read as the parser asks, and the literals after it by framing.
++    #[test]
++    fn literals_the_parser_finds_are_read() {
++        let response = b"* NO [BADCHARSET ({5}\r\nUTF-8 {6}\r\nLatin1)] no\r\na0 OK done\r\n".to_vec();
++        let mut session = mock_session!(MockStream::new(response));
++        PARSES.with(|n| n.set(0));
++        let data = session.read_response().unwrap();
++        assert_eq!(data, b"* NO [BADCHARSET ({5}\r\nUTF-8 {6}\r\nLatin1)] no\r\n");
++        assert_eq!(PARSES.with(|n| n.get()), 3);
++    }
++
++    /// Malformed or cut-off responses are errors, not a panic, a wait for
++    /// what will never come, or memory set aside for an announced size.
++    #[test]
++    fn broken_responses_are_errors() {
++        let huge = b"* 1 FETCH (BODY[] {99999999999999999999999}\r\nabc)\r\na0 OK\r\n".to_vec();
++        let mut session = mock_session!(MockStream::new(huge));
++        assert!(matches!(session.read_response(), Err(Error::Parse(_))));
++        let cut = b"* 1 FETCH (BODY[] {4000000000}\r\nabc".to_vec();
++        let mut session = mock_session!(MockStream::new(cut));
++        // The mock reports the end as an error; a real stream reads 0.
++        assert!(matches!(
++            session.read_response(),
++            Err(Error::ConnectionLost) | Err(Error::Io(_))
++        ));
++        let mut session = mock_session!(MockStream::default().with_eof());
++        assert!(matches!(session.read_response(), Err(Error::ConnectionLost)));
++        let foreign = b"a9 OK done\r\n".to_vec();
++        let mut session = mock_session!(MockStream::new(foreign));
++        assert!(matches!(session.read_response(), Err(Error::Parse(_))));
++    }
++
+     #[test]
+     fn read_greeting() {
+         let greeting = "* OK Dovecot ready.\r\n";
+@@ -1550,7 +1730,7 @@ mod tests {
+         let client = Client::new(mock_stream);
+         enum Authenticate {
+             Auth,
+-        };
++        }
+         impl Authenticator for Authenticate {
+             type Response = Vec<u8>;
+             fn process(&self, challenge: &[u8]) -> Self::Response {

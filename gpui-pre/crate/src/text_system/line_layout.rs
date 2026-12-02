@@ -1,4 +1,6 @@
-use crate::{FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, point, px};
+use crate::{
+    FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, TextAlign, point, px,
+};
 use collections::{FxHashMap, FxHashSet};
 use itertools::Itertools;
 use smallvec::SmallVec;
@@ -77,6 +79,12 @@ impl LineLayout {
     /// closest_index_for_x returns the character boundary closest to the given x coordinate
     /// (e.g. to handle aligning up/down arrow keys)
     pub fn closest_index_for_x(&self, x: Pixels) -> usize {
+        if !self.is_in_logical_order() {
+            let glyphs = self.glyphs().collect::<Vec<_>>();
+            let rtl = infer_right_to_left(&glyphs);
+            return BidiCarets::new(&glyphs, Pixels::ZERO, self.width, self.len, rtl)
+                .closest_index_for_x(x);
+        }
         let mut prev_index = 0;
         let mut prev_x = px(0.);
 
@@ -107,6 +115,12 @@ impl LineLayout {
 
     /// The x position of the character at the given index
     pub fn x_for_index(&self, index: usize) -> Pixels {
+        if !self.is_in_logical_order() {
+            let glyphs = self.glyphs().collect::<Vec<_>>();
+            let rtl = infer_right_to_left(&glyphs);
+            return BidiCarets::new(&glyphs, Pixels::ZERO, self.width, self.len, rtl)
+                .x_for_index(index);
+        }
         for run in &self.runs {
             for glyph in &run.glyphs {
                 if glyph.index >= index {
@@ -115,6 +129,23 @@ impl LineLayout {
             }
         }
         self.width
+    }
+
+    /// The glyphs of every run, in the order they're laid out (left to
+    /// right, as painted).
+    pub fn glyphs(&self) -> impl Iterator<Item = &ShapedGlyph> {
+        self.runs.iter().flat_map(|run| run.glyphs.iter())
+    }
+
+    /// Whether the glyphs' text indices never decrease from left to right:
+    /// false where right-to-left text was reordered for display.
+    fn is_in_logical_order(&self) -> bool {
+        let mut previous = 0;
+        self.glyphs().all(|glyph| {
+            let in_order = glyph.index >= previous;
+            previous = glyph.index;
+            in_order
+        })
     }
 
     /// The corresponding Font at the given index
@@ -303,6 +334,36 @@ pub struct WrappedLineLayout {
 
     /// The width of the line, if it was wrapped
     pub wrap_width: Option<Pixels>,
+
+    /// Where its rows start in the text, when it has right-to-left text
+    /// and was wrapped: each row was then laid out on its own, so the
+    /// glyphs of the unwrapped layout are those of each row in turn.
+    pub(crate) bidi_rows: Option<BidiRows>,
+}
+
+/// The rows of a wrapped line with right-to-left text. Such a line is
+/// wrapped in logical order (the text's), then each row is reordered for
+/// display on its own (UAX #9, rule L2), so a right-to-left paragraph's
+/// first row holds its first words, at the right.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BidiRows {
+    /// Where each row after the first starts in the text.
+    starts: SmallVec<[usize; 1]>,
+    /// Whether the paragraph reads right to left.
+    rtl: bool,
+}
+
+/// One row of a wrapped line: the text it shows, and where it starts and
+/// ends in the line's unwrapped layout (whose glyphs are each row's in
+/// turn).
+#[derive(Clone, Debug, PartialEq)]
+pub struct WrappedRow {
+    /// The range of the line's text the row holds.
+    pub text: Range<usize>,
+    /// Where the row starts in the unwrapped layout.
+    pub start_x: Pixels,
+    /// Where the row ends in the unwrapped layout.
+    pub end_x: Pixels,
 }
 
 /// A boundary at which a line was wrapped
@@ -392,6 +453,9 @@ impl WrappedLineLayout {
         closest: bool,
     ) -> Result<usize, usize> {
         let wrapped_line_ix = (position.y / line_height) as usize;
+        if let Some(bidi) = &self.bidi_rows {
+            return self.bidi_index_for_position(bidi, wrapped_line_ix, position.x, closest);
+        }
 
         let wrapped_line_start_index;
         let wrapped_line_start_x;
@@ -445,6 +509,17 @@ impl WrappedLineLayout {
 
     /// Returns the pixel position for the given byte index.
     pub fn position_for_index(&self, index: usize, line_height: Pixels) -> Option<Point<Pixels>> {
+        if let Some(bidi) = &self.bidi_rows {
+            if index > self.len() {
+                return None;
+            }
+            // An index where a row starts is the end of the row before, as
+            // below.
+            let row = bidi.starts.partition_point(|start| *start < index);
+            let carets = self.row_carets(bidi, row);
+            let x = carets.x_for_index(index) - carets.start_x;
+            return Some(point(x, row as f32 * line_height));
+        }
         let mut line_start_ix = 0;
         let line_end_indices = self
             .wrap_boundaries
@@ -472,6 +547,471 @@ impl WrappedLineLayout {
 
         None
     }
+
+    /// The rows this line is shown in, top to bottom. Right-to-left text
+    /// is reordered within each row, so where a row starts in the text
+    /// isn't its first glyph's index: ask here rather than of the glyph at
+    /// a wrap boundary.
+    pub fn rows(&self) -> Vec<WrappedRow> {
+        let starts: SmallVec<[usize; 4]> = match &self.bidi_rows {
+            Some(bidi) => bidi.starts.iter().copied().collect(),
+            None => self
+                .wrap_boundaries
+                .iter()
+                .map(|boundary| {
+                    self.unwrapped_layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index
+                })
+                .collect(),
+        };
+        (0..=self.wrap_boundaries.len())
+            .map(|row| {
+                let start = row.checked_sub(1).map_or(0, |previous| starts[previous]);
+                let end = starts.get(row).copied().unwrap_or(self.len());
+                let (start_x, end_x) = self.row_x_range(row);
+                WrappedRow {
+                    text: start..end.max(start),
+                    start_x,
+                    end_x,
+                }
+            })
+            .collect()
+    }
+
+    /// [`Self::index_for_position`] for a line painted with `align` within
+    /// `align_width` (see [`TextAlign`]), each row placed as it's painted.
+    pub fn aligned_index_for_position(
+        &self,
+        mut position: Point<Pixels>,
+        line_height: Pixels,
+        align: TextAlign,
+        align_width: Pixels,
+    ) -> Result<usize, usize> {
+        let row = ((position.y / line_height).max(0.) as usize).min(self.wrap_boundaries.len());
+        position.x -= self.row_alignment_offset(row, align, align_width);
+        self.index_for_position(position, line_height)
+    }
+
+    /// [`Self::position_for_index`] for a line painted with `align` within
+    /// `align_width` (see [`TextAlign`]).
+    pub fn aligned_position_for_index(
+        &self,
+        index: usize,
+        line_height: Pixels,
+        align: TextAlign,
+        align_width: Pixels,
+    ) -> Option<Point<Pixels>> {
+        let mut position = self.position_for_index(index, line_height)?;
+        let row =
+            ((position.y / line_height).round().max(0.) as usize).min(self.wrap_boundaries.len());
+        position.x += self.row_alignment_offset(row, align, align_width);
+        Some(position)
+    }
+
+    /// How far `align` moves row `row` from the left, as painting does.
+    fn row_alignment_offset(&self, row: usize, align: TextAlign, align_width: Pixels) -> Pixels {
+        let (start_x, end_x) = self.row_x_range(row);
+        let row_width = end_x - start_x;
+        match align {
+            TextAlign::Left => Pixels::ZERO,
+            TextAlign::Center => (align_width - row_width) / 2.,
+            TextAlign::Right => align_width - row_width,
+        }
+    }
+
+    /// The glyph at `boundary`, counted over every run.
+    fn flat_glyph_index(&self, boundary: WrapBoundary) -> usize {
+        self.unwrapped_layout.runs[..boundary.run_ix]
+            .iter()
+            .map(|run| run.glyphs.len())
+            .sum::<usize>()
+            + boundary.glyph_ix
+    }
+
+    fn boundary_x(&self, boundary: WrapBoundary) -> Pixels {
+        self.unwrapped_layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix]
+            .position
+            .x
+    }
+
+    /// Where row `row` starts and ends in the unwrapped layout.
+    fn row_x_range(&self, row: usize) -> (Pixels, Pixels) {
+        let start = match row.checked_sub(1) {
+            Some(previous) => self
+                .wrap_boundaries
+                .get(previous)
+                .map_or(self.unwrapped_layout.width, |b| self.boundary_x(*b)),
+            None => Pixels::ZERO,
+        };
+        let end = self
+            .wrap_boundaries
+            .get(row)
+            .map_or(self.unwrapped_layout.width, |b| self.boundary_x(*b));
+        (start, end.max(start))
+    }
+
+    /// Caret positions within row `row` of a line with right-to-left text.
+    fn row_carets(&self, bidi: &BidiRows, row: usize) -> BidiCarets {
+        let total = self.unwrapped_layout.glyphs().count();
+        let first = match row.checked_sub(1) {
+            Some(previous) => self
+                .wrap_boundaries
+                .get(previous)
+                .map_or(total, |b| self.flat_glyph_index(*b)),
+            None => 0,
+        };
+        let end = self
+            .wrap_boundaries
+            .get(row)
+            .map_or(total, |b| self.flat_glyph_index(*b));
+        let glyphs = self
+            .unwrapped_layout
+            .glyphs()
+            .skip(first)
+            .take(end.saturating_sub(first))
+            .collect::<Vec<_>>();
+        let (start_x, end_x) = self.row_x_range(row);
+        let logical_end = bidi.starts.get(row).copied().unwrap_or(self.len());
+        BidiCarets::new(&glyphs, start_x, end_x, logical_end, bidi.rtl)
+    }
+
+    fn bidi_index_for_position(
+        &self,
+        bidi: &BidiRows,
+        row: usize,
+        x: Pixels,
+        closest: bool,
+    ) -> Result<usize, usize> {
+        if row > self.wrap_boundaries.len() {
+            return Err(self.len());
+        }
+        let row_start = match row.checked_sub(1) {
+            Some(previous) => bidi.starts.get(previous).copied().unwrap_or(self.len()),
+            None => 0,
+        };
+        let row_end = bidi.starts.get(row).copied().unwrap_or(self.len());
+        let carets = self.row_carets(bidi, row);
+        let x = x + carets.start_x;
+        // Before a row's left edge is its end in right-to-left text.
+        let (left, right) = if bidi.rtl {
+            (row_end, row_start)
+        } else {
+            (row_start, row_end)
+        };
+        if x < carets.start_x {
+            Err(left)
+        } else if x >= carets.end_x {
+            Err(right)
+        } else if closest {
+            Ok(carets.closest_index_for_x(x))
+        } else {
+            carets.index_for_x(x).ok_or(right)
+        }
+    }
+}
+
+/// Where a caret goes between the characters of text laid out in visual
+/// order, which right-to-left runs reverse: a character's leading edge is
+/// its left in left-to-right runs and its right in right-to-left runs.
+struct BidiCarets {
+    /// Each character (cluster) laid out, by its index in the text.
+    clusters: Vec<Cluster>,
+    start_x: Pixels,
+    end_x: Pixels,
+    /// The index after the last character.
+    end_index: usize,
+    rtl: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Cluster {
+    index: usize,
+    left: Pixels,
+    right: Pixels,
+    rtl: bool,
+}
+
+impl BidiCarets {
+    /// `glyphs` in the order they're laid out, between `start_x` and
+    /// `end_x`, in a paragraph that reads right to left if `rtl`.
+    fn new(
+        glyphs: &[&ShapedGlyph],
+        start_x: Pixels,
+        end_x: Pixels,
+        end_index: usize,
+        rtl: bool,
+    ) -> Self {
+        // Consecutive glyphs of one character (a base and its marks) are
+        // one cluster, as wide as the space up to the next.
+        let mut groups: Vec<(usize, Pixels)> = Vec::with_capacity(glyphs.len());
+        for glyph in glyphs {
+            match groups.last_mut() {
+                Some((index, left)) if *index == glyph.index => {
+                    *left = (*left).min(glyph.position.x)
+                }
+                _ => groups.push((glyph.index, glyph.position.x)),
+            }
+        }
+        let mut clusters = Vec::with_capacity(groups.len());
+        for (k, &(index, left)) in groups.iter().enumerate() {
+            let next = groups.get(k + 1);
+            let previous = k.checked_sub(1).map(|k| groups[k]);
+            let right = next.map_or(end_x, |next| next.1).max(left);
+            // A character is in a right-to-left run if the text's order runs
+            // backwards around it.
+            let cluster_rtl = match (previous, next) {
+                (_, Some(next)) if next.0 != index => next.0 < index,
+                (Some(previous), _) if previous.0 != index => previous.0 > index,
+                _ => rtl,
+            };
+            clusters.push(Cluster {
+                index,
+                left,
+                right,
+                rtl: cluster_rtl,
+            });
+        }
+        clusters.sort_by_key(|cluster| cluster.index);
+        clusters.dedup_by(|later, earlier| {
+            if later.index == earlier.index {
+                earlier.left = earlier.left.min(later.left);
+                earlier.right = earlier.right.max(later.right);
+                true
+            } else {
+                false
+            }
+        });
+        Self {
+            clusters,
+            start_x,
+            end_x,
+            end_index,
+            rtl,
+        }
+    }
+
+    /// Where the caret before the character at `index` goes.
+    fn x_for_index(&self, index: usize) -> Pixels {
+        match self
+            .clusters
+            .binary_search_by_key(&index, |cluster| cluster.index)
+        {
+            Ok(found) => {
+                let cluster = self.clusters[found];
+                if cluster.rtl {
+                    cluster.right
+                } else {
+                    cluster.left
+                }
+            }
+            // After the character before it (or inside its cluster).
+            Err(0) => {
+                if self.rtl {
+                    self.end_x
+                } else {
+                    self.start_x
+                }
+            }
+            Err(after) => {
+                let cluster = self.clusters[after - 1];
+                if cluster.rtl {
+                    cluster.left
+                } else {
+                    cluster.right
+                }
+            }
+        }
+    }
+
+    /// The index whose caret position is closest to `x`.
+    fn closest_index_for_x(&self, x: Pixels) -> usize {
+        let mut best = (Pixels::MAX, if self.rtl { self.end_index } else { 0 });
+        let mut consider = |position: Pixels, index: usize| {
+            let distance = (position - x).abs();
+            if distance < best.0 {
+                best = (distance, index);
+            }
+        };
+        for (k, cluster) in self.clusters.iter().enumerate() {
+            let next_index = self
+                .clusters
+                .get(k + 1)
+                .map_or(self.end_index, |next| next.index);
+            let (leading, trailing) = if cluster.rtl {
+                (cluster.right, cluster.left)
+            } else {
+                (cluster.left, cluster.right)
+            };
+            consider(leading, cluster.index);
+            consider(trailing, next_index);
+        }
+        best.1
+    }
+
+    /// The index of the character drawn at `x`.
+    fn index_for_x(&self, x: Pixels) -> Option<usize> {
+        self.clusters
+            .iter()
+            .find(|cluster| cluster.left <= x && x < cluster.right)
+            .map(|cluster| cluster.index)
+    }
+}
+
+/// Whether `glyphs` (in the order laid out) belong to a right-to-left
+/// paragraph: one whose leftmost character comes after its rightmost.
+fn infer_right_to_left(glyphs: &[&ShapedGlyph]) -> bool {
+    match (glyphs.first(), glyphs.last()) {
+        (Some(first), Some(last)) => first.index > last.index,
+        _ => false,
+    }
+}
+
+/// Bidirectional formatting characters: the marks (LRM, RLM, ALM),
+/// embeddings, overrides and isolates. They have no appearance, but a font
+/// without them draws them as boxes.
+pub(crate) fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Whether `text` has anything the Unicode Bidirectional Algorithm
+/// reorders: right-to-left letters, Arabic digits, or right-to-left
+/// embeddings, overrides and isolates.
+pub(crate) fn has_right_to_left(text: &str) -> bool {
+    use unicode_bidi::BidiClass::*;
+    !text.is_ascii()
+        && text
+            .chars()
+            .any(|c| matches!(unicode_bidi::bidi_class(c), R | AL | AN | RLE | RLO | RLI))
+}
+
+/// Removes the glyphs whose text index `remove` picks from `layout`, with
+/// the space they took, so what follows them moves back. Linear but for
+/// sorting, however many there are (mail can be full of them).
+fn remove_glyphs(layout: &mut LineLayout, mut remove: impl FnMut(usize) -> bool) {
+    let mut removed: Vec<Pixels> = Vec::new();
+    for run in &mut layout.runs {
+        run.glyphs.retain(|glyph| {
+            let keep = !remove(glyph.index);
+            if !keep {
+                removed.push(glyph.position.x);
+            }
+            keep
+        });
+    }
+    if removed.is_empty() {
+        return;
+    }
+    layout.runs.retain(|run| !run.glyphs.is_empty());
+    let mut kept: Vec<Pixels> = layout.glyphs().map(|glyph| glyph.position.x).collect();
+    kept.sort_by(|a, b| a.0.total_cmp(&b.0));
+    removed.sort_by(|a, b| a.0.total_cmp(&b.0));
+    removed.dedup();
+    // Each removed glyph took the space up to the next glyph (removed or
+    // kept) on its right; none where a kept glyph sits at the same place.
+    // `shifts` holds where each space starts and how much space is taken
+    // up to and including it, left to right.
+    let mut shifts: Vec<(Pixels, Pixels)> = Vec::with_capacity(removed.len());
+    let mut total = Pixels::ZERO;
+    for (k, &x) in removed.iter().enumerate() {
+        let next_kept = kept.partition_point(|kept_x| *kept_x <= x);
+        if next_kept > 0 && kept[next_kept - 1] == x {
+            continue;
+        }
+        let next = kept
+            .get(next_kept)
+            .copied()
+            .into_iter()
+            .chain(removed.get(k + 1).copied())
+            .reduce(Pixels::min)
+            .unwrap_or(layout.width);
+        if next > x {
+            total += next - x;
+            shifts.push((x, total));
+        }
+    }
+    if shifts.is_empty() {
+        return;
+    }
+    for run in &mut layout.runs {
+        for glyph in &mut run.glyphs {
+            // Everything removed left of it moves it back.
+            let before = shifts.partition_point(|(x, _)| *x < glyph.position.x);
+            if before > 0 {
+                glyph.position.x -= shifts[before - 1].1;
+            }
+        }
+    }
+    layout.width = (layout.width - total).max(Pixels::ZERO);
+}
+
+/// Removes the glyphs of `text`'s bidirectional formatting characters
+/// from its layout: some fonts draw them.
+fn remove_bidi_controls(layout: &mut LineLayout, text: &str) {
+    if text.is_ascii() || !text.contains(is_bidi_control) {
+        return;
+    }
+    remove_glyphs(layout, |index| {
+        text.get(index..)
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(is_bidi_control)
+    });
+}
+
+/// Puts `layout`'s glyphs in the order they're placed, left to right, as
+/// painting and measuring expect: some platforms give a right-to-left
+/// run's glyphs in the text's order.
+fn sort_glyphs_left_to_right(layout: &mut LineLayout) {
+    let mut previous = Pixels::MIN;
+    let in_order = layout.glyphs().all(|glyph| {
+        let in_order = glyph.position.x >= previous;
+        previous = glyph.position.x;
+        in_order
+    });
+    if in_order {
+        return;
+    }
+    let mut glyphs: Vec<(FontId, ShapedGlyph)> = layout
+        .runs
+        .drain(..)
+        .flat_map(|run| {
+            let font_id = run.font_id;
+            run.glyphs.into_iter().map(move |glyph| (font_id, glyph))
+        })
+        .collect();
+    glyphs.sort_by(|a, b| a.1.position.x.0.total_cmp(&b.1.position.x.0));
+    for (font_id, glyph) in glyphs {
+        match layout.runs.last_mut() {
+            Some(run) if run.font_id == font_id => run.glyphs.push(glyph),
+            _ => layout.runs.push(ShapedRun {
+                font_id,
+                glyphs: vec![glyph],
+            }),
+        }
+    }
+}
+
+/// The font runs of `runs` that fall within `range` of the text.
+fn clip_font_runs(runs: &[FontRun], range: Range<usize>) -> SmallVec<[FontRun; 4]> {
+    let mut clipped = SmallVec::new();
+    let mut offset = 0;
+    for run in runs {
+        let run_start = offset;
+        offset += run.len;
+        let start = run_start.max(range.start);
+        let end = offset.min(range.end);
+        if start < end {
+            clipped.push(FontRun {
+                len: end - start,
+                font_id: run.font_id,
+            });
+        }
+        if offset >= range.end {
+            break;
+        }
+    }
+    clipped
 }
 
 pub(crate) struct LineLayoutCache {
@@ -632,21 +1172,40 @@ impl LineLayoutCache {
         } else {
             drop(state);
             let text = SharedString::from(text);
-            let unwrapped_layout = self.layout_line::<&SharedString>(&text, font_size, runs, None);
-            let wrap_boundaries = if let Some(wrap_width) = wrap_width {
-                unwrapped_layout.compute_wrap_boundaries(
+            let mut unwrapped_layout =
+                self.layout_line::<&SharedString>(&text, font_size, runs, None);
+            let mut bidi_rows = None;
+            let wrap_boundaries = match wrap_width {
+                Some(wrap_width) if has_right_to_left(&text) => {
+                    match self.wrap_bidi(
+                        &text,
+                        font_size,
+                        runs,
+                        &unwrapped_layout,
+                        wrap_width,
+                        max_lines,
+                    ) {
+                        Some((rows_layout, boundaries, rows)) => {
+                            unwrapped_layout = Arc::new(rows_layout);
+                            bidi_rows = Some(rows);
+                            boundaries
+                        }
+                        None => SmallVec::new(),
+                    }
+                }
+                Some(wrap_width) => unwrapped_layout.compute_wrap_boundaries(
                     text.as_ref(),
                     wrap_width,
                     max_lines,
                     &mut self.wrap_scratch.borrow_mut(),
-                )
-            } else {
-                SmallVec::new()
+                ),
+                None => SmallVec::new(),
             };
             let layout = Arc::new(WrappedLineLayout {
                 unwrapped_layout,
                 wrap_boundaries,
                 wrap_width,
+                bidi_rows,
             });
             let key = Arc::new(CacheKey {
                 text,
@@ -707,6 +1266,10 @@ impl LineLayoutCache {
             let mut layout = self
                 .platform_text_system
                 .layout_line(&text, font_size, runs);
+            remove_bidi_controls(&mut layout, &text);
+            if has_right_to_left(&text) {
+                sort_glyphs_left_to_right(&mut layout);
+            }
 
             if let Some(force_width) = force_width {
                 apply_force_width_to_layout(&mut layout, force_width);
@@ -724,6 +1287,165 @@ impl LineLayoutCache {
             current_frame.used_lines.push(key);
             layout
         }
+    }
+
+    /// Wraps a line with right-to-left text at `wrap_width`: by its
+    /// characters' widths in `unwrapped` (laid out whole), in the text's
+    /// order, at its line break opportunities; then lays each row out on
+    /// its own, reordered for display in the paragraph's direction. The
+    /// rows' glyphs follow one another in the layout returned, as a wrapped
+    /// line's do. `None` when the line fits.
+    fn wrap_bidi(
+        &self,
+        text: &str,
+        font_size: Pixels,
+        runs: &[FontRun],
+        unwrapped: &LineLayout,
+        wrap_width: Pixels,
+        max_lines: Option<usize>,
+    ) -> Option<(LineLayout, SmallVec<[WrapBoundary; 1]>, BidiRows)> {
+        // Each character's width: the space up to the glyph on its right.
+        let mut placed: Vec<(Pixels, usize)> = unwrapped
+            .glyphs()
+            .map(|glyph| (glyph.position.x, glyph.index))
+            .collect();
+        placed.sort_by(|a, b| a.0.0.total_cmp(&b.0.0));
+        let mut widths: Vec<(usize, Pixels)> = placed
+            .iter()
+            .enumerate()
+            .map(|(k, &(x, index))| {
+                let next = placed.get(k + 1).map_or(unwrapped.width, |next| next.0);
+                (index, (next - x).max(Pixels::ZERO))
+            })
+            .collect();
+        widths.sort_by_key(|(index, _)| *index);
+        widths.dedup_by(|later, earlier| {
+            if later.0 == earlier.0 {
+                earlier.1 += later.1;
+                true
+            } else {
+                false
+            }
+        });
+
+        let breaks: Vec<usize> = LineWrapper::break_indices(text).collect();
+        let breaks_at = |index: usize| breaks.binary_search(&index).is_ok();
+        let mut starts: SmallVec<[usize; 4]> = SmallVec::new();
+        let mut row_start = 0;
+        let mut row_width = Pixels::ZERO;
+        let mut candidate = None;
+        for k in 0..widths.len() {
+            let (index, width) = widths[k];
+            if k > row_start && breaks_at(index) {
+                candidate = Some(k);
+            }
+            // Spaces at a row's end hang past it.
+            let hangs = text[index..]
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace);
+            if !hangs && k > row_start && row_width + width > wrap_width {
+                if max_lines.is_some_and(|max| starts.len() + 1 >= max) {
+                    break;
+                }
+                let start = candidate.take().unwrap_or(k);
+                starts.push(start);
+                row_start = start;
+                row_width = widths[start..k].iter().map(|(_, width)| *width).sum();
+                if k > row_start && breaks_at(index) {
+                    candidate = Some(k);
+                }
+            }
+            row_width += width;
+        }
+        if starts.is_empty() {
+            return None;
+        }
+
+        let rtl = unicode_bidi::get_base_direction(text) == unicode_bidi::Direction::Rtl;
+        // Each row starts with a mark of the paragraph's direction, so it
+        // is laid out in that direction whatever its own first letter.
+        let mark = if rtl { '\u{200F}' } else { '\u{200E}' };
+        let mark_len = mark.len_utf8();
+        let row_starts: SmallVec<[usize; 4]> = starts.iter().map(|&k| widths[k].0).collect();
+        let mut layout = LineLayout {
+            font_size,
+            len: text.len(),
+            ascent: unwrapped.ascent,
+            descent: unwrapped.descent,
+            ..Default::default()
+        };
+        let mut boundaries = SmallVec::new();
+        let mut rows = BidiRows {
+            starts: SmallVec::new(),
+            rtl,
+        };
+        let mut shaped = String::new();
+        let ends = row_starts.iter().copied().chain([text.len()]);
+        let row_ranges = std::iter::once(0)
+            .chain(row_starts.iter().copied())
+            .zip(ends)
+            .collect::<SmallVec<[(usize, usize); 4]>>();
+        for (row, &(start, end)) in row_ranges.iter().enumerate() {
+            let mut row_runs = clip_font_runs(runs, start..end);
+            let Some(first_run) = row_runs.first_mut() else {
+                continue;
+            };
+            first_run.len += mark_len;
+            shaped.clear();
+            shaped.push(mark);
+            shaped.push_str(&text[start..end]);
+            let mut row_layout = self
+                .platform_text_system
+                .layout_line(&shaped, font_size, &row_runs);
+            remove_glyphs(&mut row_layout, |index| {
+                index < mark_len
+                    || shaped
+                        .get(index..)
+                        .and_then(|rest| rest.chars().next())
+                        .is_some_and(is_bidi_control)
+            });
+
+            let mut glyphs: Vec<(FontId, ShapedGlyph)> = row_layout
+                .runs
+                .iter()
+                .flat_map(|run| {
+                    run.glyphs.iter().map(|glyph| {
+                        let mut glyph = glyph.clone();
+                        glyph.index = glyph.index - mark_len + start;
+                        glyph.position.x += layout.width;
+                        (run.font_id, glyph)
+                    })
+                })
+                .collect();
+            // Left to right, so a row's first glyph is its leftmost.
+            glyphs.sort_by(|a, b| a.1.position.x.0.total_cmp(&b.1.position.x.0));
+            for (k, (font_id, glyph)) in glyphs.into_iter().enumerate() {
+                if layout.runs.last().is_none_or(|run| run.font_id != font_id) {
+                    layout.runs.push(ShapedRun {
+                        font_id,
+                        glyphs: Vec::new(),
+                    });
+                }
+                let run_ix = layout.runs.len() - 1;
+                let after_glyphs = layout.runs.iter().any(|run| !run.glyphs.is_empty());
+                if k == 0 && row > 0 && after_glyphs {
+                    boundaries.push(WrapBoundary {
+                        run_ix,
+                        glyph_ix: layout.runs[run_ix].glyphs.len(),
+                    });
+                    rows.starts.push(start);
+                }
+                layout.runs[run_ix].glyphs.push(glyph);
+            }
+            layout.width += row_layout.width;
+            layout.ascent = layout.ascent.max(row_layout.ascent);
+            layout.descent = layout.descent.max(row_layout.descent);
+        }
+        if boundaries.is_empty() {
+            return None;
+        }
+        Some((layout, boundaries, rows))
     }
 
     fn clear_if_font_generation_changed(&self) -> usize {
@@ -1070,5 +1792,386 @@ mod tests {
 
         let positions = glyph_x_positions(&layout);
         assert_eq!(positions, vec![0.5, 0.5]);
+    }
+
+    /// A text system that lays every character out 10 pixels wide, in the
+    /// order the Unicode Bidirectional Algorithm displays it (each line's
+    /// direction from its first strong character), as the platforms do.
+    struct BidiTextSystem;
+
+    impl PlatformTextSystem for BidiTextSystem {
+        fn add_fonts(&self, _: Vec<std::borrow::Cow<'static, [u8]>>) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn all_font_names(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn font_id(&self, _: &crate::Font) -> anyhow::Result<FontId> {
+            Ok(FontId(0))
+        }
+        fn font_metrics(&self, font_id: FontId) -> crate::FontMetrics {
+            NoopTextSystem.font_metrics(font_id)
+        }
+        fn typographic_bounds(
+            &self,
+            font_id: FontId,
+            glyph_id: GlyphId,
+        ) -> anyhow::Result<crate::Bounds<f32>> {
+            NoopTextSystem.typographic_bounds(font_id, glyph_id)
+        }
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> anyhow::Result<Size<f32>> {
+            NoopTextSystem.advance(font_id, glyph_id)
+        }
+        fn glyph_for_char(&self, _: FontId, _: char) -> Option<GlyphId> {
+            Some(GlyphId(1))
+        }
+        fn glyph_raster_bounds(
+            &self,
+            params: &crate::RenderGlyphParams,
+        ) -> anyhow::Result<crate::Bounds<crate::DevicePixels>> {
+            NoopTextSystem.glyph_raster_bounds(params)
+        }
+        fn rasterize_glyph(
+            &self,
+            params: &crate::RenderGlyphParams,
+            raster_bounds: crate::Bounds<crate::DevicePixels>,
+        ) -> anyhow::Result<(Size<crate::DevicePixels>, Vec<u8>)> {
+            NoopTextSystem.rasterize_glyph(params, raster_bounds)
+        }
+        fn recommended_rendering_mode(
+            &self,
+            font_id: FontId,
+            font_size: Pixels,
+        ) -> crate::TextRenderingMode {
+            NoopTextSystem.recommended_rendering_mode(font_id, font_size)
+        }
+        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+            let bidi = unicode_bidi::BidiInfo::new(text, None);
+            let mut glyphs = Vec::new();
+            if let Some(paragraph) = bidi.paragraphs.first() {
+                let line = paragraph.range.clone();
+                let (levels, visual_runs) = bidi.visual_runs(paragraph, line);
+                for run in visual_runs {
+                    let mut indices: Vec<usize> = text[run.clone()]
+                        .char_indices()
+                        .map(|(i, _)| run.start + i)
+                        .collect();
+                    if levels[run.start].is_rtl() {
+                        indices.reverse();
+                    }
+                    glyphs.extend(indices);
+                }
+            }
+            let font_id = runs.first().map_or(FontId(0), |run| run.font_id);
+            LineLayout {
+                font_size,
+                width: px(10. * glyphs.len() as f32),
+                ascent: px(12.),
+                descent: px(4.),
+                runs: vec![ShapedRun {
+                    font_id,
+                    glyphs: glyphs
+                        .into_iter()
+                        .enumerate()
+                        .map(|(k, index)| glyph_at(10. * k as f32, index))
+                        .collect(),
+                }],
+                len: text.len(),
+            }
+        }
+    }
+
+    fn bidi_cache() -> LineLayoutCache {
+        LineLayoutCache::new(Arc::new(BidiTextSystem), Arc::new(AtomicUsize::new(0)))
+    }
+
+    fn rows(layout: &WrappedLineLayout) -> Vec<Vec<usize>> {
+        let glyphs: Vec<usize> = layout.unwrapped_layout.glyphs().map(|g| g.index).collect();
+        let mut starts: Vec<usize> = layout
+            .wrap_boundaries
+            .iter()
+            .map(|b| layout.flat_glyph_index(*b))
+            .collect();
+        starts.insert(0, 0);
+        starts.push(glyphs.len());
+        starts
+            .windows(2)
+            .map(|w| glyphs[w[0]..w[1]].to_vec())
+            .collect()
+    }
+
+    fn one_run(text: &str) -> [FontRun; 1] {
+        [FontRun {
+            len: text.len(),
+            font_id: FontId(0),
+        }]
+    }
+
+    #[test]
+    fn right_to_left_paragraphs_wrap_in_reading_order() {
+        // Three Hebrew words of three letters (two bytes each).
+        let text = "אבג דהו זחט";
+        let layout =
+            bidi_cache().layout_wrapped_line(text, px(16.), &one_run(text), Some(px(45.)), None);
+        // The first row holds the first word, read from the right: its
+        // space (which ends the row) on the left.
+        assert_eq!(
+            rows(&layout),
+            vec![vec![6, 4, 2, 0], vec![13, 11, 9, 7], vec![18, 16, 14]]
+        );
+        assert_eq!(
+            layout.bidi_rows.as_ref().unwrap().starts.as_slice(),
+            &[7, 14]
+        );
+        assert!(layout.bidi_rows.as_ref().unwrap().rtl);
+        assert_eq!(layout.unwrapped_layout.width, px(110.));
+    }
+
+    #[test]
+    fn left_to_right_paragraphs_keep_right_to_left_words_whole() {
+        let text = "ab אבג cd ef";
+        let layout =
+            bidi_cache().layout_wrapped_line(text, px(16.), &one_run(text), Some(px(75.)), None);
+        assert!(!layout.bidi_rows.as_ref().unwrap().rtl);
+        // "ab אבג " then "cd ef": the Hebrew word reversed in place.
+        assert_eq!(
+            rows(&layout),
+            vec![vec![0, 1, 2, 7, 5, 3, 9], vec![10, 11, 12, 13, 14]]
+        );
+    }
+
+    #[test]
+    fn a_right_to_left_line_that_fits_is_left_as_laid_out() {
+        let text = "אבג דהו";
+        let layout =
+            bidi_cache().layout_wrapped_line(text, px(16.), &one_run(text), Some(px(500.)), None);
+        assert!(layout.bidi_rows.is_none());
+        assert!(layout.wrap_boundaries.is_empty());
+    }
+
+    #[test]
+    fn right_to_left_wrapping_honors_line_clamps() {
+        let text = "אבג דהו זחט";
+        let layout =
+            bidi_cache().layout_wrapped_line(text, px(16.), &one_run(text), Some(px(45.)), Some(2));
+        assert_eq!(layout.wrap_boundaries.len(), 1);
+        assert_eq!(rows(&layout)[1], vec![18, 16, 14, 13, 11, 9, 7]);
+    }
+
+    #[test]
+    fn rows_say_where_they_start_in_the_text() {
+        let text = "אבג דהו זחט";
+        let layout =
+            bidi_cache().layout_wrapped_line(text, px(16.), &one_run(text), Some(px(45.)), None);
+        let rows = layout.rows();
+        assert_eq!(
+            rows.iter().map(|r| r.text.clone()).collect::<Vec<_>>(),
+            vec![0..7, 7..14, 14..20]
+        );
+        assert_eq!((rows[1].start_x, rows[1].end_x), (px(40.), px(80.)));
+        let latin = bidi_cache().layout_wrapped_line(
+            "ab cd",
+            px(16.),
+            &one_run("ab cd"),
+            Some(px(35.)),
+            None,
+        );
+        assert_eq!(
+            latin
+                .rows()
+                .iter()
+                .map(|r| r.text.clone())
+                .collect::<Vec<_>>(),
+            vec![0..3, 3..5]
+        );
+    }
+
+    #[test]
+    fn carets_in_right_to_left_rows() {
+        let text = "אבג דהו זחט";
+        let layout =
+            bidi_cache().layout_wrapped_line(text, px(16.), &one_run(text), Some(px(45.)), None);
+        let line_height = px(20.);
+        // The text's start is at the first row's right edge, each letter's
+        // caret before it on its right.
+        assert_eq!(
+            layout.position_for_index(0, line_height),
+            Some(point(px(40.), px(0.)))
+        );
+        assert_eq!(
+            layout.position_for_index(2, line_height),
+            Some(point(px(30.), px(0.)))
+        );
+        // A row's end (its space's far side) is its left edge.
+        assert_eq!(
+            layout.position_for_index(7, line_height),
+            Some(point(px(0.), px(0.)))
+        );
+        assert_eq!(
+            layout.position_for_index(9, line_height),
+            Some(point(px(30.), px(20.)))
+        );
+        // The text's end, on the last row's left.
+        assert_eq!(
+            layout.position_for_index(text.len(), line_height),
+            Some(point(px(0.), px(40.)))
+        );
+
+        // Clicking a letter's right half puts the caret before it.
+        assert_eq!(
+            layout.closest_index_for_position(point(px(38.), px(5.)), line_height),
+            Ok(0)
+        );
+        assert_eq!(
+            layout.closest_index_for_position(point(px(32.), px(5.)), line_height),
+            Ok(2)
+        );
+        assert_eq!(
+            layout.index_for_position(point(px(25.), px(25.)), line_height),
+            Ok(9)
+        );
+        // Past a right-to-left row's right edge is its start; left of it, its end.
+        assert_eq!(
+            layout.index_for_position(point(px(60.), px(25.)), line_height),
+            Err(7)
+        );
+        assert_eq!(
+            layout.index_for_position(point(px(-5.), px(25.)), line_height),
+            Err(14)
+        );
+    }
+
+    #[test]
+    fn aligned_positions_follow_the_painted_rows() {
+        let text = "אבג דהו זחט";
+        let layout =
+            bidi_cache().layout_wrapped_line(text, px(16.), &one_run(text), Some(px(45.)), None);
+        let line_height = px(20.);
+        // Right aligned in 100 pixels, the last row (30 wide) starts at 70:
+        // its second letter's caret, on that letter's right, at 90.
+        assert_eq!(
+            layout.aligned_position_for_index(16, line_height, TextAlign::Right, px(100.)),
+            Some(point(px(90.), px(40.)))
+        );
+        assert_eq!(
+            layout.aligned_index_for_position(
+                point(px(95.), px(45.)),
+                line_height,
+                TextAlign::Right,
+                px(100.)
+            ),
+            Ok(14)
+        );
+    }
+
+    #[test]
+    fn unwrapped_right_to_left_carets() {
+        let text = "אבג";
+        let layout = BidiTextSystem.layout_line(text, px(16.), &one_run(text));
+        assert_eq!(layout.x_for_index(0), px(30.));
+        assert_eq!(layout.x_for_index(2), px(20.));
+        assert_eq!(layout.x_for_index(text.len()), px(0.));
+        assert_eq!(layout.closest_index_for_x(px(29.)), 0);
+        assert_eq!(layout.closest_index_for_x(px(1.)), text.len());
+        // Left-to-right text is unchanged.
+        let latin = BidiTextSystem.layout_line("abc", px(16.), &one_run("abc"));
+        assert_eq!(latin.x_for_index(1), px(10.));
+        assert_eq!(latin.closest_index_for_x(px(14.)), 1);
+    }
+
+    #[test]
+    fn bidi_controls_take_no_space() {
+        let cache = LineLayoutCache::new(
+            Arc::new(NoopTextSystem::new()),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let text = "a\u{2068}b\u{2069}c";
+        let isolated = cache.layout_line(text, px(16.), &one_run(text), None);
+        let plain = cache.layout_line("abc", px(16.), &one_run("abc"), None);
+        let close = |a: Pixels, b: Pixels| (a - b).abs() < px(0.01);
+        assert!(close(isolated.width, plain.width));
+        let indices: Vec<usize> = isolated.glyphs().map(|g| g.index).collect();
+        assert_eq!(indices, vec![0, 4, 8]);
+        let xs = isolated.glyphs().map(|g| g.position.x);
+        let plain_xs = plain.glyphs().map(|g| g.position.x);
+        assert!(xs.zip(plain_xs).all(|(a, b)| close(a, b)));
+    }
+
+    #[test]
+    fn removing_a_zero_width_glyph_moves_nothing() {
+        let mut layout = make_layout(vec![glyph_at(0., 0), glyph_at(10., 1), glyph_at(10., 4)]);
+        layout.width = px(20.);
+        remove_glyphs(&mut layout, |index| index == 1);
+        assert_eq!(glyph_x_positions(&layout), vec![0., 10.]);
+        assert_eq!(layout.width, px(20.));
+    }
+
+    #[test]
+    fn right_to_left_glyphs_are_put_left_to_right() {
+        let mut layout = make_layout(vec![glyph_at(20., 0), glyph_at(10., 2), glyph_at(0., 4)]);
+        sort_glyphs_left_to_right(&mut layout);
+        assert_eq!(glyph_x_positions(&layout), vec![0., 10., 20.]);
+        let indices: Vec<usize> = layout.glyphs().map(|g| g.index).collect();
+        assert_eq!(indices, vec![4, 2, 0]);
+    }
+
+    #[test]
+    fn removing_glyphs_moves_back_what_follows_them() {
+        // Boxes drawn for controls at 10 and 30 (10 wide each).
+        let mut layout = make_layout(vec![
+            glyph_at(0., 0),
+            glyph_at(10., 1),
+            glyph_at(20., 4),
+            glyph_at(30., 5),
+            glyph_at(40., 8),
+        ]);
+        layout.width = px(50.);
+        remove_glyphs(&mut layout, |index| index == 1 || index == 5);
+        assert_eq!(glyph_x_positions(&layout), vec![0., 10., 20.]);
+        assert_eq!(layout.width, px(30.));
+    }
+
+    #[test]
+    fn removing_many_glyphs_stays_fast() {
+        // Hostile text: every other character a control.
+        let count = 200_000;
+        let glyphs = (0..count).map(|k| glyph_at(k as f32, k)).collect();
+        let mut layout = make_layout(glyphs);
+        layout.width = px(count as f32);
+        let started = std::time::Instant::now();
+        remove_glyphs(&mut layout, |index| index % 2 == 1);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(layout.width, px(count as f32 / 2.));
+        let xs = glyph_x_positions(&layout);
+        assert_eq!(&xs[..3], &[0., 1., 2.]);
+    }
+
+    #[test]
+    fn detects_right_to_left_text() {
+        assert!(!has_right_to_left("plain ascii"));
+        assert!(!has_right_to_left("Ünïcödé 日本語"));
+        assert!(has_right_to_left("שלום"));
+        assert!(has_right_to_left("مرحبا"));
+        assert!(has_right_to_left("a\u{202B}b"));
+        assert!(is_bidi_control('\u{2068}'));
+        assert!(!is_bidi_control('a'));
+    }
+
+    #[test]
+    fn font_runs_are_clipped() {
+        let runs = [
+            FontRun {
+                len: 3,
+                font_id: FontId(1),
+            },
+            FontRun {
+                len: 4,
+                font_id: FontId(2),
+            },
+        ];
+        let clipped = clip_font_runs(&runs, 2..5);
+        assert_eq!(clipped.len(), 2);
+        assert_eq!((clipped[0].len, clipped[0].font_id), (1, FontId(1)));
+        assert_eq!((clipped[1].len, clipped[1].font_id), (2, FontId(2)));
     }
 }

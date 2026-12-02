@@ -145,7 +145,7 @@ pub fn set_system_chrome(style: &SystemChromeStyle) {
 // ── Text input callback ──────────────────────────────────────────────────────
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 type TextInputCallbackFn = Box<dyn FnMut(&str)>;
 
@@ -158,11 +158,17 @@ type TextInputCallbackFn = Box<dyn FnMut(&str)>;
 /// which in turn calls `drain_pending_text()` and updates the UI.
 pub static TEXT_INPUT_DIRTY: AtomicBool = AtomicBool::new(false);
 
+/// Counts each time text input arrived (see [`TEXT_INPUT_DIRTY`]). On iOS
+/// each window compares it with the count it last rendered for, so with
+/// several windows the first to draw doesn't take the others' re-render.
+pub static TEXT_INPUT_GENERATION: AtomicU64 = AtomicU64::new(0);
+
 /// Marks text input as waiting and asks the platform for the frame that will
 /// process it — a host that paused its frame source on an idle screen has
 /// to be woken, since typing does not go through GPUI's invalidator.
 pub(crate) fn mark_text_input_dirty() {
     TEXT_INPUT_DIRTY.store(true, Ordering::Release);
+    TEXT_INPUT_GENERATION.fetch_add(1, Ordering::AcqRel);
     #[cfg(target_os = "ios")]
     ios::ffi::wake_windows();
     #[cfg(target_os = "android")]
@@ -250,15 +256,11 @@ pub fn show_keyboard() {
 /// appropriate input type.
 /// On unsupported platforms this is a no-op.
 pub fn show_keyboard_with_type(keyboard_type: KeyboardType) {
+    // On iOS, in the window input goes to (the one in front, with several).
     #[cfg(target_os = "ios")]
     {
-        if let Some(wrapper) = ios::ffi::IOS_WINDOW_LIST.get() {
-            unsafe {
-                let windows = &*wrapper.0.get();
-                if let Some(&window) = windows.last() {
-                    (*window).show_keyboard_with_type(keyboard_type);
-                }
-            }
+        if let Some(window) = ios::ffi::focused_window() {
+            window.show_keyboard_with_type(keyboard_type);
         }
     }
     #[cfg(target_os = "android")]
@@ -279,13 +281,8 @@ pub fn show_keyboard_with_type(keyboard_type: KeyboardType) {
 pub fn hide_keyboard() {
     #[cfg(target_os = "ios")]
     {
-        if let Some(wrapper) = ios::ffi::IOS_WINDOW_LIST.get() {
-            unsafe {
-                let windows = &*wrapper.0.get();
-                if let Some(&window) = windows.last() {
-                    (*window).hide_keyboard();
-                }
-            }
+        if let Some(window) = ios::ffi::focused_window() {
+            window.hide_keyboard();
         }
     }
     #[cfg(target_os = "android")]
@@ -294,6 +291,59 @@ pub fn hide_keyboard() {
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     {}
+}
+
+/// Shows the software keyboard for `window`: on iOS, in that window, which
+/// with several windows (iPad scenes) need not be the last one opened. On
+/// Android as [`show_keyboard_with_type`].
+pub fn show_keyboard_in(window: &gpui::Window, keyboard_type: KeyboardType) {
+    #[cfg(target_os = "ios")]
+    {
+        let ptr = ios::ffi::window_ptr_for(window.window_handle());
+        match ios::ffi::window_rc(ptr) {
+            Some(window) => window.show_keyboard_with_type(keyboard_type),
+            None => show_keyboard_with_type(keyboard_type),
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = window;
+        show_keyboard_with_type(keyboard_type);
+    }
+}
+
+/// Hides the software keyboard of `window` (see [`show_keyboard_in`]).
+pub fn hide_keyboard_in(window: &gpui::Window) {
+    #[cfg(target_os = "ios")]
+    {
+        let ptr = ios::ffi::window_ptr_for(window.window_handle());
+        match ios::ffi::window_rc(ptr) {
+            Some(window) => window.hide_keyboard(),
+            None => hide_keyboard(),
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = window;
+        hide_keyboard();
+    }
+}
+
+/// Lets GPUI's text focus raise and lower the software keyboard in
+/// `window` (iOS): for windows whose app doesn't show and hide it itself.
+/// Off by default; does nothing elsewhere.
+pub fn set_automatic_keyboard(window: &gpui::Window, on: bool) {
+    #[cfg(target_os = "ios")]
+    {
+        let ptr = ios::ffi::window_ptr_for(window.window_handle());
+        if let Some(window) = ios::ffi::window_rc(ptr) {
+            window.set_automatic_keyboard(on);
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (window, on);
+    }
 }
 
 // ── Keyboard height ─────────────────────────────────────────────────────────
@@ -331,15 +381,12 @@ pub fn set_keyboard_height(height: f32) {
 /// On Android use the `AndroidWindow::safe_area_insets_logical()` method instead.
 /// On unsupported platforms returns zeros.
 pub fn safe_area_insets() -> (f32, f32, f32, f32) {
+    // On iOS, the window input goes to; with several windows, prefer each
+    // window's own (`gpui::Window::insets`).
     #[cfg(target_os = "ios")]
     {
-        if let Some(wrapper) = ios::ffi::IOS_WINDOW_LIST.get() {
-            unsafe {
-                let windows = &*wrapper.0.get();
-                if let Some(&window) = windows.last() {
-                    return (*window).safe_area_insets();
-                }
-            }
+        if let Some(window) = ios::ffi::focused_window() {
+            return window.safe_area_insets();
         }
     }
     #[cfg(not(target_os = "ios"))]

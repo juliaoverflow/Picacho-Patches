@@ -12,11 +12,29 @@
 //! gpui_ios_set_frame_waker(ptr, waker, ctx) // optional: lets the host pause its display link
 //! gpui_ios_request_frame(ptr)  // called every CADisplayLink tick; returns whether GPUI wants another
 //! ```
+//!
+//! ## Several windows (iPad scenes)
+//!
+//! A host that shows each GPUI window in a scene of its own registers a
+//! window host with [`gpui_ios_set_window_host`]: it is told when GPUI opens
+//! a window (to find it a scene), when a window is gone (to let its scene
+//! go), and when GPUI asks for a window to come forward. Each window then
+//! gets its scene's state through [`gpui_ios_window_set_visible`] and
+//! [`gpui_ios_window_set_active`], and [`gpui_ios_close_window`] closes one
+//! whose scene the person closed.
+//!
+//! Every function taking a window pointer checks that it is one of the
+//! windows still open: a stale pointer is ignored rather than followed.
 
 use gpui::{App, AppContext, Application, RequestFrameOptions, WindowOptions};
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::rc::Rc;
+use std::rc::Weak;
+use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
+
+use super::window::IosWindow;
 
 /// Global storage for the GPUI application state.
 /// This is set during initialization and used by FFI callbacks.
@@ -40,13 +58,185 @@ unsafe impl Send for IosAppState {}
 unsafe impl Sync for IosAppState {}
 
 // Safety wrapper for window list - only accessed from main thread
-pub(crate) struct WindowListWrapper(
-    pub(crate) std::cell::UnsafeCell<Vec<*const super::window::IosWindow>>,
-);
+pub(crate) struct WindowListWrapper(pub(crate) std::cell::UnsafeCell<Vec<Weak<IosWindow>>>);
 unsafe impl Send for WindowListWrapper {}
 unsafe impl Sync for WindowListWrapper {}
 
+/// The open windows, oldest first. Weak: GPUI owns each window (through
+/// `IosPlatformWindow`); a window leaves this list as GPUI lets it go.
 pub(crate) static IOS_WINDOW_LIST: OnceLock<WindowListWrapper> = OnceLock::new();
+
+fn window_list() -> &'static WindowListWrapper {
+    IOS_WINDOW_LIST.get_or_init(|| WindowListWrapper(std::cell::UnsafeCell::new(Vec::new())))
+}
+
+/// The open windows, oldest first, each held for as long as the caller
+/// keeps it: GPUI may close a window from a callback run meanwhile (its
+/// close button, tapped), and a window held here outlives that call.
+///
+/// Main thread only.
+pub(crate) fn windows() -> Vec<Rc<IosWindow>> {
+    // Safety: only touched on the main thread, and the borrow ends here.
+    unsafe {
+        (*window_list().0.get())
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect()
+    }
+}
+
+/// Whether `window` is one of the windows still open.
+///
+/// Main thread only.
+pub(crate) fn registered(window: *const IosWindow) -> bool {
+    // Safety: as `windows`.
+    !window.is_null()
+        && unsafe {
+            (*window_list().0.get())
+                .iter()
+                .any(|w| Weak::as_ptr(w) == window)
+        }
+}
+
+/// `ptr` as a window, if it is one still open, held for as long as the
+/// caller keeps it (see `windows`).
+///
+/// Main thread only.
+pub(crate) fn window_rc(ptr: *const c_void) -> Option<Rc<IosWindow>> {
+    if ptr.is_null() {
+        return None;
+    }
+    let window = ptr as *const IosWindow;
+    // Safety: as `windows`.
+    unsafe {
+        (*window_list().0.get())
+            .iter()
+            .find(|w| Weak::as_ptr(w) == window)
+            .and_then(Weak::upgrade)
+    }
+}
+
+/// Calls `f` with each open window, each held through the call and skipped
+/// if an earlier call closed it.
+pub(crate) fn for_each_window(mut f: impl FnMut(&Rc<IosWindow>)) {
+    for window in windows() {
+        if registered(Rc::as_ptr(&window)) {
+            f(&window);
+        }
+    }
+}
+
+/// The window input goes to: the one active most recently, else the newest.
+///
+/// Main thread only.
+pub(crate) fn focused_window() -> Option<Rc<IosWindow>> {
+    let mut all = windows();
+    let active = all
+        .iter()
+        .filter(|w| w.is_active_now())
+        .max_by_key(|w| w.activation_serial())
+        .cloned();
+    active.or_else(|| all.pop())
+}
+
+/// The GPUI window `ptr` shows, if `ptr` is a window still open: for hosts
+/// that keep more about their windows than this crate does.
+///
+/// Main thread only.
+pub fn window_handle_of(ptr: *mut c_void) -> Option<gpui::AnyWindowHandle> {
+    window_rc(ptr).map(|w| w.handle())
+}
+
+/// The native window showing the GPUI window `handle`, if it is open: what
+/// the host's functions here take.
+///
+/// Main thread only.
+pub fn window_ptr_for(handle: gpui::AnyWindowHandle) -> *mut c_void {
+    let id = handle.window_id();
+    windows()
+        .into_iter()
+        .find(|w| w.handle().window_id() == id)
+        .map_or(std::ptr::null_mut(), |w| Rc::as_ptr(&w) as *mut c_void)
+}
+
+/// What the host is told about windows: see [`gpui_ios_set_window_host`].
+#[derive(Clone, Copy)]
+struct WindowHost {
+    opened: Option<WindowHostFn>,
+    closed: Option<WindowHostFn>,
+    activate: Option<WindowHostFn>,
+    context: *mut c_void,
+}
+
+/// A window host callback: the window, its id ([`gpui_ios_window_id`]) and
+/// the host's context.
+pub type WindowHostFn = unsafe extern "C" fn(*mut c_void, u64, *mut c_void);
+
+thread_local! {
+    static WINDOW_HOST: Cell<Option<WindowHost>> = const { Cell::new(None) };
+}
+
+/// Registers the host's window callbacks (main thread only; null for none):
+///
+/// - `opened(window, id, context)`: GPUI opened a window, which the host
+///   shows in a scene. Called while GPUI is opening it: the host must not
+///   call back into GPUI before returning (defer to the main queue).
+/// - `closed(window, id, context)`: the window is being destroyed. The
+///   pointer is invalid once this returns: the host stops ticking it and
+///   clears its frame waker before returning, and lets its scene go
+///   later. Called while GPUI is updating: nothing may call back into GPUI
+///   synchronously.
+/// - `activate(window, id, context)`: GPUI asked for the window to come
+///   forward (`Window::activate_window`). Also called during GPUI updates.
+///
+/// `context` must stay valid until the host is replaced.
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_ios_set_window_host(
+    opened: Option<WindowHostFn>,
+    closed: Option<WindowHostFn>,
+    activate: Option<WindowHostFn>,
+    context: *mut c_void,
+) {
+    WINDOW_HOST.with(|host| {
+        host.set(Some(WindowHost {
+            opened,
+            closed,
+            activate,
+            context,
+        }))
+    });
+}
+
+fn call_host(
+    pick: impl Fn(&WindowHost) -> Option<WindowHostFn>,
+    window: *const IosWindow,
+    id: u64,
+) {
+    let Some(host) = WINDOW_HOST.with(Cell::get) else {
+        return;
+    };
+    if let Some(callback) = pick(&host) {
+        // Safety: the host promised the callback and context stay valid.
+        unsafe { callback(window as *mut c_void, id, host.context) };
+    }
+}
+
+/// Tells the host GPUI opened `window`.
+pub(crate) fn host_opened(window: &IosWindow) {
+    call_host(|h| h.opened, window, window.id());
+}
+
+/// Tells the host `window` is being destroyed.
+pub(crate) fn host_closed(window: *const IosWindow, id: u64) {
+    call_host(|h| h.closed, window, id);
+}
+
+/// Asks the host to bring `window` forward. Returns whether a host took it.
+pub(crate) fn host_activate(window: &IosWindow) -> bool {
+    let has_host = WINDOW_HOST.with(|h| h.get().is_some_and(|h| h.activate.is_some()));
+    call_host(|h| h.activate, window, window.id());
+    has_host
+}
 
 /// Initialize the GPUI iOS application.
 ///
@@ -70,7 +260,7 @@ pub extern "C" fn gpui_ios_initialize() -> *mut c_void {
     }
 
     // Initialize the window list
-    let _ = IOS_WINDOW_LIST.set(WindowListWrapper(std::cell::UnsafeCell::new(Vec::new())));
+    let _ = window_list();
 
     // Return a non-null pointer to indicate success
     // The actual state is stored in the static
@@ -84,13 +274,17 @@ pub extern "C" fn gpui_ios_initialize() -> *mut c_void {
 ///
 /// # Safety
 /// This must only be called from the main thread.
-pub(crate) fn register_window(window: *const super::window::IosWindow) {
-    if let Some(wrapper) = IOS_WINDOW_LIST.get() {
-        unsafe {
-            (*wrapper.0.get()).push(window);
-            log::info!("GPUI iOS: Registered window {:p}", window);
+pub(crate) fn register_window(window: &Rc<IosWindow>) {
+    // Safety: main thread only.
+    unsafe {
+        let list = &mut *window_list().0.get();
+        // Windows GPUI dropped without deregistering (none should) go too.
+        list.retain(|w| w.strong_count() > 0);
+        if !list.iter().any(|w| Weak::as_ptr(w) == Rc::as_ptr(window)) {
+            list.push(Rc::downgrade(window));
         }
     }
+    log::info!("GPUI iOS: Registered window {:p}", Rc::as_ptr(window));
 }
 
 /// Deregister a window from the FFI layer.
@@ -103,13 +297,12 @@ pub(crate) fn register_window(window: *const super::window::IosWindow) {
 ///
 /// # Safety
 /// This must only be called from the main thread.
-pub(crate) fn deregister_window(window: *const super::window::IosWindow) {
-    if let Some(wrapper) = IOS_WINDOW_LIST.get() {
-        unsafe {
-            (*wrapper.0.get()).retain(|&w| w != window);
-            log::info!("GPUI iOS: Deregistered window {:p}", window);
-        }
+pub(crate) fn deregister_window(window: *const IosWindow) {
+    // Safety: main thread only.
+    unsafe {
+        (*window_list().0.get()).retain(|w| Weak::as_ptr(w) != window && w.strong_count() > 0);
     }
+    log::info!("GPUI iOS: Deregistered window {:p}", window);
 }
 
 /// Get the most recently created window pointer.
@@ -118,17 +311,92 @@ pub(crate) fn deregister_window(window: *const super::window::IosWindow) {
 /// or null if no windows have been created.
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_get_window() -> *mut c_void {
-    if let Some(wrapper) = IOS_WINDOW_LIST.get() {
-        unsafe {
-            let windows = &*wrapper.0.get();
-            if let Some(&window) = windows.last() {
-                log::info!("GPUI iOS: Returning window {:p}", window);
-                return window as *mut c_void;
-            }
+    match windows().last() {
+        Some(window) => Rc::as_ptr(window) as *mut c_void,
+        None => {
+            log::warn!("GPUI iOS: No windows registered");
+            std::ptr::null_mut()
         }
     }
-    log::warn!("GPUI iOS: No windows registered");
-    std::ptr::null_mut()
+}
+
+/// The window's id: never 0, and never given to another window for as long
+/// as the process runs. 0 for a pointer that is no window still open.
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_ios_window_id(window: *mut c_void) -> u64 {
+    window_rc(window).map_or(0, |w| w.id())
+}
+
+/// The open window with id `id` ([`gpui_ios_window_id`]), or null.
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_ios_window_for_id(id: u64) -> *mut c_void {
+    if id == 0 {
+        return std::ptr::null_mut();
+    }
+    windows()
+        .into_iter()
+        .find(|w| w.id() == id)
+        .map_or(std::ptr::null_mut(), |w| Rc::as_ptr(&w) as *mut c_void)
+}
+
+/// The window's scene is on screen (`true`: foreground, active or not) or
+/// not (`false`: background, or no scene shows it).
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_ios_window_set_visible(window: *mut c_void, visible: bool) {
+    if let Some(window) = window_rc(window) {
+        window.set_visible(visible);
+    }
+}
+
+/// The window is the one in front, taking input (`true`: its scene is
+/// active and its UIWindow is the key window), or no longer is.
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_ios_window_set_active(window: *mut c_void, active: bool) {
+    if let Some(window) = window_rc(window) {
+        window.set_active(active);
+    }
+}
+
+/// Closes the window, as its close button would: GPUI is asked first (its
+/// `on_window_should_close`), then the window closes, unless it refused and
+/// `force` is false. Returns whether it is closing (or already gone). The
+/// window is destroyed later, once GPUI has removed it; the host's `closed`
+/// callback tells when.
+///
+/// Main thread only, outside GPUI updates (a scene delegate's callback).
+#[unsafe(no_mangle)]
+pub extern "C" fn gpui_ios_close_window(window: *mut c_void, force: bool) -> bool {
+    // `request_close` leaves GPUI's removal for later.
+    match window_rc(window) {
+        Some(window) => window.request_close(force),
+        None => true,
+    }
+}
+
+/// The smallest size the window wants, in points, through `width` and
+/// `height`. Returns false (leaving them alone) if it asked for none.
+///
+/// # Safety
+/// `width` and `height` are null or valid for writing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_ios_window_min_size(
+    window: *mut c_void,
+    width: *mut f64,
+    height: *mut f64,
+) -> bool {
+    let Some(min) = window_rc(window).and_then(|w| w.min_size()) else {
+        return false;
+    };
+    // Safety: as the caller promises.
+    unsafe {
+        if !width.is_null() {
+            *width = f64::from(f32::from(min.width));
+        }
+        if !height.is_null() {
+            *height = f64::from(f32::from(min.height));
+        }
+    }
+    true
 }
 
 /// Store the finish launching callback.
@@ -173,91 +441,47 @@ pub extern "C" fn gpui_ios_did_finish_launching(_app_ptr: *mut c_void) {
 
 /// Called when the iOS app will enter the foreground.
 ///
-/// This should be called from `applicationWillEnterForeground:` in the app delegate.
-/// This notifies all GPUI windows that the app is becoming active.
+/// For hosts with a single window: every window becomes visible. Hosts
+/// with scenes of their own use [`gpui_ios_window_set_visible`] instead.
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_will_enter_foreground(_app_ptr: *mut c_void) {
     log::info!("GPUI iOS: Will enter foreground");
-
-    // Notify all windows that they're becoming active
-    if let Some(wrapper) = IOS_WINDOW_LIST.get() {
-        unsafe {
-            let windows = &*wrapper.0.get();
-            for &window_ptr in windows.iter() {
-                if !window_ptr.is_null() {
-                    let window = &*window_ptr;
-                    window.notify_active_status_change(true);
-                }
-            }
-        }
-    }
+    for_each_window(|window| window.set_visible(true));
 }
 
 /// Called when the iOS app did become active.
 ///
-/// This should be called from `applicationDidBecomeActive:` in the app delegate.
-/// This indicates the app is now in the foreground and receiving events.
+/// For hosts with a single window: every window becomes active (and
+/// visible). Hosts with scenes of their own use
+/// [`gpui_ios_window_set_active`] instead.
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_did_become_active(_app_ptr: *mut c_void) {
     log::info!("GPUI iOS: Did become active");
-
-    // App is now fully active - windows should be notified
-    if let Some(wrapper) = IOS_WINDOW_LIST.get() {
-        unsafe {
-            let windows = &*wrapper.0.get();
-            for &window_ptr in windows.iter() {
-                if !window_ptr.is_null() {
-                    let window = &*window_ptr;
-                    window.notify_active_status_change(true);
-                }
-            }
-        }
-    }
+    for_each_window(|window| {
+        window.set_visible(true);
+        window.set_active(true);
+    });
 }
 
 /// Called when the iOS app will resign active.
 ///
-/// This should be called from `applicationWillResignActive:` in the app delegate.
-/// This indicates the app is about to become inactive (e.g., incoming call, switching apps).
+/// For hosts with a single window: no window is active any more.
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_will_resign_active(_app_ptr: *mut c_void) {
     log::info!("GPUI iOS: Will resign active");
-
-    // App is about to become inactive
-    if let Some(wrapper) = IOS_WINDOW_LIST.get() {
-        unsafe {
-            let windows = &*wrapper.0.get();
-            for &window_ptr in windows.iter() {
-                if !window_ptr.is_null() {
-                    let window = &*window_ptr;
-                    window.notify_active_status_change(false);
-                }
-            }
-        }
-    }
+    for_each_window(|window| window.set_active(false));
 }
 
 /// Called when the iOS app did enter the background.
 ///
-/// This should be called from `applicationDidEnterBackground:` in the app delegate.
-/// At this point, the app should have already saved any user data and released
-/// shared resources. The app will be suspended shortly after this returns.
+/// For hosts with a single window: no window is visible any more.
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_did_enter_background(_app_ptr: *mut c_void) {
     log::info!("GPUI iOS: Did enter background");
-
-    // Notify windows they're no longer visible
-    if let Some(wrapper) = IOS_WINDOW_LIST.get() {
-        unsafe {
-            let windows = &*wrapper.0.get();
-            for &window_ptr in windows.iter() {
-                if !window_ptr.is_null() {
-                    let window = &*window_ptr;
-                    window.notify_active_status_change(false);
-                }
-            }
-        }
-    }
+    for_each_window(|window| {
+        window.set_active(false);
+        window.set_visible(false);
+    });
 }
 
 /// Called when the iOS app will terminate.
@@ -284,12 +508,12 @@ pub extern "C" fn gpui_ios_handle_touch(
     touch_ptr: *mut c_void,
     event_ptr: *mut c_void,
 ) {
-    if window_ptr.is_null() || touch_ptr.is_null() {
+    if touch_ptr.is_null() {
         return;
     }
-
-    // Cast to IosWindow and forward the touch event
-    let window = unsafe { &*(window_ptr as *const super::window::IosWindow) };
+    let Some(window) = window_rc(window_ptr) else {
+        return;
+    };
     window.handle_touch(
         touch_ptr as *mut objc2::runtime::AnyObject,
         event_ptr as *mut objc2::runtime::AnyObject,
@@ -304,43 +528,49 @@ pub extern "C" fn gpui_ios_handle_touch(
 /// input is waiting). A host that registered a waker with
 /// [`gpui_ios_set_frame_waker`] can pause its display link on `false` and
 /// resume it from the waker; a host that ticks unconditionally may ignore
-/// the return value. A null `window_ptr` returns `false`: there is no window
-/// to draw, so a pausing host stays paused until it registers a real one.
+/// the return value. A pointer that is no window still open (null, or one
+/// closed meanwhile) returns `false`: there is no window to draw, so a
+/// pausing host stays paused until it registers a real one.
 ///
 /// The window_ptr should be the value returned by gpui_ios_get_window().
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_request_frame(window_ptr: *mut c_void) -> bool {
-    if window_ptr.is_null() {
+    // Held through the frame: GPUI may close this window from it (a close
+    // button tapped), and destroys it once its update is over.
+    let Some(window) = window_rc(window_ptr) else {
         return false;
-    }
+    };
 
-    // Safety: window_ptr must be a valid pointer to an IosWindow
-    let window = unsafe { &*(window_ptr as *const super::window::IosWindow) };
-
-    // Check if text input arrived since last frame — if so, force a render
-    // so drain_pending_text() runs and the UI updates.
-    let text_dirty = crate::TEXT_INPUT_DIRTY.swap(false, std::sync::atomic::Ordering::AcqRel);
+    // Text input arrived since this window's last frame (the keyboard, a
+    // change of keyboard or safe area): render even if no view changed, so
+    // drain_pending_text() runs and the UI updates. Each window keeps its
+    // own count, so the first window to tick doesn't take another's.
+    let force_render = window.take_forced_render();
 
     // Demand raised during the frame (a view notified mid-draw, an animation
     // asking for its next frame) must survive into the return value, so the
     // slate is cleared before the frame, not after.
     window.frame_demand.clear();
 
-    // Take the callback, invoke it, then restore it
-    // We must complete the borrow before invoking the callback,
-    // as the callback might try to borrow the same RefCell
+    // Taken out for the call: the callback may borrow the same RefCell.
     let callback = window.request_frame_callback.borrow_mut().take();
     if let Some(mut cb) = callback {
         cb(RequestFrameOptions {
-            force_render: text_dirty,
+            force_render,
             ..Default::default()
         });
-        // Restore the callback for the next frame
-        window.request_frame_callback.borrow_mut().replace(cb);
+        // Closed by the frame: nothing more to draw.
+        if window.is_closed() {
+            return false;
+        }
+        // Restored for the next frame, unless GPUI set a new one meanwhile.
+        let mut slot = window.request_frame_callback.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(cb);
+        }
     }
 
-    window.frame_demand.is_pending()
-        || crate::TEXT_INPUT_DIRTY.load(std::sync::atomic::Ordering::Acquire)
+    window.frame_demand.is_pending() || window.text_input_pending()
 }
 
 /// Register the host callback that resumes frame delivery.
@@ -349,35 +579,25 @@ pub extern "C" fn gpui_ios_request_frame(window_ptr: *mut c_void) -> bool {
 /// and the host may have stopped ticking: after `gpui_ios_request_frame`
 /// returned `false`, a notified view, an animation, arriving text input.
 /// Typically the callback un-pauses the `CADisplayLink`. Pass a null `waker`
-/// to clear it; the host must keep `context` valid until then.
+/// to clear it; the host must keep `context` valid until then (or until the
+/// window is destroyed: the window host's `closed` callback).
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_set_frame_waker(
     window_ptr: *mut c_void,
     waker: Option<unsafe extern "C" fn(*mut c_void)>,
     context: *mut c_void,
 ) {
-    if window_ptr.is_null() {
-        return;
+    if let Some(window) = window_rc(window_ptr) {
+        window
+            .frame_demand
+            .set_host_waker(waker.map(|waker| (waker, context)));
     }
-    // Safety: window_ptr must be a valid pointer to an IosWindow
-    let window = unsafe { &*(window_ptr as *const super::window::IosWindow) };
-    window
-        .frame_demand
-        .set_host_waker(waker.map(|waker| (waker, context)));
 }
 
 /// Ask every registered window for a frame. Used for demand that arrives
 /// outside GPUI, such as text from the software keyboard.
 pub(crate) fn wake_windows() {
-    if let Some(wrapper) = IOS_WINDOW_LIST.get() {
-        unsafe {
-            for &window in (*wrapper.0.get()).iter() {
-                if !window.is_null() {
-                    (*window).frame_demand.wake();
-                }
-            }
-        }
-    }
+    for_each_window(|window| window.frame_demand.wake());
 }
 
 /// Show the software keyboard.
@@ -386,14 +606,10 @@ pub(crate) fn wake_windows() {
 /// The window_ptr should be the value returned by gpui_ios_get_window().
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_show_keyboard(window_ptr: *mut c_void) {
-    if window_ptr.is_null() {
-        return;
+    if let Some(window) = window_rc(window_ptr) {
+        log::info!("GPUI iOS: Show keyboard requested");
+        window.show_keyboard_with_type(crate::KeyboardType::Default);
     }
-
-    log::info!("GPUI iOS: Show keyboard requested");
-
-    let window = unsafe { &*(window_ptr as *const super::window::IosWindow) };
-    window.show_keyboard_with_type(crate::KeyboardType::Default);
 }
 
 /// Hide the software keyboard.
@@ -402,14 +618,10 @@ pub extern "C" fn gpui_ios_show_keyboard(window_ptr: *mut c_void) {
 /// The window_ptr should be the value returned by gpui_ios_get_window().
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_hide_keyboard(window_ptr: *mut c_void) {
-    if window_ptr.is_null() {
-        return;
+    if let Some(window) = window_rc(window_ptr) {
+        log::info!("GPUI iOS: Hide keyboard requested");
+        window.hide_keyboard();
     }
-
-    log::info!("GPUI iOS: Hide keyboard requested");
-
-    let window = unsafe { &*(window_ptr as *const super::window::IosWindow) };
-    window.hide_keyboard();
 }
 
 /// Handle text input from the software keyboard.
@@ -420,14 +632,12 @@ pub extern "C" fn gpui_ios_hide_keyboard(window_ptr: *mut c_void) {
 /// - `text_ptr`: Pointer to NSString with the entered text
 #[unsafe(no_mangle)]
 pub extern "C" fn gpui_ios_handle_text_input(window_ptr: *mut c_void, text_ptr: *mut c_void) {
-    if window_ptr.is_null() || text_ptr.is_null() {
+    if text_ptr.is_null() {
         return;
     }
-
-    log::info!("GPUI iOS: Handle text input");
-
-    let window = unsafe { &*(window_ptr as *const super::window::IosWindow) };
-    window.handle_text_input(text_ptr as *mut objc2::runtime::AnyObject);
+    if let Some(window) = window_rc(window_ptr) {
+        window.handle_text_input(text_ptr as *mut objc2::runtime::AnyObject);
+    }
 }
 
 /// Handle a key event from an external keyboard.
@@ -444,19 +654,9 @@ pub extern "C" fn gpui_ios_handle_key_event(
     modifiers: u32,
     is_key_down: bool,
 ) {
-    if window_ptr.is_null() {
-        return;
+    if let Some(window) = window_rc(window_ptr) {
+        window.handle_key_event(key_code, modifiers, is_key_down);
     }
-
-    log::info!(
-        "GPUI iOS: Handle key event - code: {}, modifiers: {}, down: {}",
-        key_code,
-        modifiers,
-        is_key_down
-    );
-
-    let window = unsafe { &*(window_ptr as *const super::window::IosWindow) };
-    window.handle_key_event(key_code, modifiers, is_key_down);
 }
 
 /// Called from ObjC when the app receives a URL to open.
@@ -560,7 +760,7 @@ pub fn run_app() {
             finish_launching: std::cell::UnsafeCell::new(None),
         };
         let _ = IOS_APP_STATE.set(state);
-        let _ = IOS_WINDOW_LIST.set(WindowListWrapper(std::cell::UnsafeCell::new(Vec::new())));
+        let _ = window_list();
     }
 
     let platform = Rc::new(super::IosPlatform::new());
@@ -613,31 +813,30 @@ pub extern "C" fn gpui_ios_set_embedded() {
 
 /// Borrow the GPUI controller for UIKit child-controller containment.
 /// The application must remain alive while the host uses this controller.
+/// Null for a pointer that is no window still open.
 ///
 /// # Safety
-/// Call on the main thread with null or a live pointer from `gpui_ios_get_window`.
+/// Call on the main thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gpui_ios_view_controller(window: *mut c_void) -> *mut c_void {
-    if window.is_null() {
-        return std::ptr::null_mut();
-    }
-    unsafe {
-        (&*(window as *const super::window::IosWindow))
-            .view_controller_ptr()
-            .cast()
+    window_rc(window).map_or(std::ptr::null_mut(), |w| w.view_controller_ptr().cast())
+}
+
+/// Forward host layout changes after assigning the embedded view's bounds
+/// (or putting it in a window: the window's scene takes its title then).
+///
+/// # Safety
+/// Call on the main thread. Do not call re-entrantly from a GPUI update.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpui_ios_layout_view(window: *mut c_void) {
+    if let Some(window) = window_rc(window) {
+        window.apply_scene_title();
+        window.handle_layout_change();
     }
 }
 
-/// Forward host layout changes after assigning the embedded view's bounds.
-///
-/// # Safety
-/// Call on the main thread with null or a live pointer from `gpui_ios_get_window`.
-/// Do not call re-entrantly from a GPUI update.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn gpui_ios_layout_view(window: *mut c_void) {
-    if !window.is_null() {
-        unsafe {
-            (&*(window as *const super::window::IosWindow)).handle_layout_change();
-        }
-    }
+/// The text input count a window last rendered for (see
+/// `crate::TEXT_INPUT_GENERATION`).
+pub(crate) fn text_input_generation() -> u64 {
+    crate::TEXT_INPUT_GENERATION.load(Ordering::Acquire)
 }

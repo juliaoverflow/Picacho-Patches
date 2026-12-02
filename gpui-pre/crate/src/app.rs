@@ -42,6 +42,7 @@ pub use visual_test_context::*;
 
 #[cfg(any(feature = "inspector", debug_assertions))]
 use crate::InspectorElementRegistry;
+use crate::LayoutDirection;
 use crate::asset_cache::CachedLoad;
 use crate::subscription::SingleSubscriberSet;
 use crate::{
@@ -975,6 +976,7 @@ pub struct App {
     pub(crate) mode: GpuiMode,
     pub(crate) cursor_hide_mode: CursorHideMode,
     pub(crate) reduce_motion: bool,
+    pub(crate) layout_direction: LayoutDirection,
     /// Origin of the shared clock that phase-locks synced repeating animations.
     pub(crate) synced_animation_epoch: Instant,
     power_mode: PowerMode,
@@ -1093,6 +1095,7 @@ impl App {
                 quitting: false,
                 cursor_hide_mode: CursorHideMode::default(),
                 reduce_motion: false,
+                layout_direction: LayoutDirection::default(),
                 synced_animation_epoch,
                 power_mode,
                 accessibility_force_disabled: false,
@@ -1417,6 +1420,22 @@ impl App {
     pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
         if self.reduce_motion != reduce_motion {
             self.reduce_motion = reduce_motion;
+            self.refresh_windows();
+        }
+    }
+
+    /// The direction windows lay their elements out in: see
+    /// [`LayoutDirection`]. Left to right unless set.
+    pub fn layout_direction(&self) -> LayoutDirection {
+        self.layout_direction
+    }
+
+    /// Lays every window out in `direction` from its next frame (elements
+    /// can choose their own with [`Styled::layout_direction`]). Set it from
+    /// the language the interface is shown in.
+    pub fn set_layout_direction(&mut self, direction: LayoutDirection) {
+        if self.layout_direction != direction {
+            self.layout_direction = direction;
             self.refresh_windows();
         }
     }

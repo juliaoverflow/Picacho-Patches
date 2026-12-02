@@ -279,7 +279,17 @@ named!(status_att<StatusAttribute>, alt!(
         tag_no_case!("SIZE ") >>
         val: number_64 >>
         (StatusAttribute::Size(val))
-    )
+    ) |
+    // APPENDLIMIT (RFC 7889 §4, Picacho patch 0009): the largest message
+    // this mailbox takes, or NIL for no limit.
+    do_parse!(
+        tag_no_case!("APPENDLIMIT ") >>
+        val: alt!(map!(number_64, Some) | map!(tag_no_case!("NIL"), |_| None)) >>
+        (StatusAttribute::AppendLimit(val))
+    ) |
+    // MAILBOXID (RFC 8474 §4.1, Picacho patch 0012): the mailbox's
+    // permanent id, which a rename keeps.
+    extensions::status_att_val_mailbox_id
 ));
 
 named!(status_att_list<Vec<StatusAttribute>>, parenthesized_nonempty_list!(status_att));
@@ -443,6 +453,7 @@ named!(msg_att<AttributeValue>, alt!(
     extensions::msg_att_save_date |
     extensions::msg_att_binary_size |
     extensions::msg_att_binary |
+    extensions::msg_att_annotation |
     msg_att_rfc822 |
     msg_att_rfc822_header |
     msg_att_rfc822_size |
@@ -548,7 +559,8 @@ named!(resp_cond<Response>, do_parse!(
 // NAMESPACE (RFC 2342), QUOTA/QUOTAROOT (RFC 9208), MYRIGHTS/ACL (RFC 4314),
 // ID (RFC 2971) and ENABLED (RFC 5161). The line is kept as text for the
 // client to read; without this, `imap` treats it as the server hanging up.
-named!(resp_other<Response>, map_res!(
+// Its literals are kept whole, with the lines they span (patch 0008).
+named!(resp_other<Response>, map!(
     recognize!(pair!(
         alt!(
             // Picacho patch 0004: ESEARCH (RFC 4731), SORT and THREAD
@@ -569,10 +581,62 @@ named!(resp_other<Response>, map_res!(
             tag_no_case!("URLFETCH") |
             tag_no_case!("ENABLED")
         ),
-        text
+        other_text
     )),
-    |line| str::from_utf8(line).map(Response::Other)
+    // Picacho patch 0008: a literal may hold bytes that aren't UTF-8
+    // (RFC 9051 §4.3 lets it carry any octet but NUL; literal8 even NUL).
+    // Such a reply is kept as bytes, not refused: refusing it would end
+    // the command before its tagged reply was read.
+    |line| match str::from_utf8(line) {
+        Ok(text) => Response::Other(text),
+        Err(_) => Response::OtherBytes(line),
+    }
 ));
+
+// The rest of an extension's untagged line (Picacho patch 0008): text, in
+// which each literal (`{n}`, `{n+}` or literal8's `~{n}`, then CRLF and n
+// bytes; RFC 9051 §4.3, RFC 7888, RFC 3516) is kept whole, line breaks and
+// all, so the response doesn't end inside it. Incomplete until the
+// literal's bytes and the line after it have arrived, which makes `imap`
+// read on. A size that can't be one (past what memory could hold) is an
+// error, not a wait for bytes that will never fit.
+fn other_text(i: &[u8]) -> IResult<&[u8], &[u8]> {
+    let mut at = 0;
+    loop {
+        let end = match i[at..].iter().position(|b| *b == b'\r' || *b == b'\n') {
+            Some(p) => at + p,
+            None => return Err(nom::Err::Incomplete(nom::Needed::Unknown)),
+        };
+        match announced_literal(&i[at..end]) {
+            Some(size) if i[end..].starts_with(b"\r\n") => {
+                let start = end + 2;
+                let stop = size
+                    .and_then(|n| start.checked_add(n))
+                    .ok_or_else(|| nom::Err::Error((&i[at..], nom::error::ErrorKind::TooLarge)))?;
+                if i.len() < stop {
+                    return Err(nom::Err::Incomplete(nom::Needed::Size(stop - i.len())));
+                }
+                at = stop;
+            }
+            _ => return Ok((&i[end..], &i[..end])),
+        }
+    }
+}
+
+// The literal announced at the end of `text` (`{n}`, `{n+}` or `~{n}`),
+// if one is: `Some(Some(n))`, or `Some(None)` for a size too large to be
+// held in memory.
+fn announced_literal(text: &[u8]) -> Option<Option<usize>> {
+    let body = text.strip_suffix(b"}")?;
+    let open = body.iter().rposition(|b| *b == b'{')?;
+    let digits = &body[open + 1..];
+    let digits = digits.strip_suffix(b"+").unwrap_or(digits);
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    // ASCII digits are UTF-8; only an overflow fails to parse.
+    Some(str::from_utf8(digits).ok().and_then(|d| d.parse().ok()))
+}
 
 named!(response_data<Response>, do_parse!(
     tag!("* ") >>
@@ -646,12 +710,90 @@ mod tests {
     }
 
     #[test]
+    fn test_status_appendlimit() {
+        match parse_response(b"* STATUS INBOX (MESSAGES 3 APPENDLIMIT 1048576)\r\n") {
+            Ok((_, Response::MailboxData(MailboxDatum::Status { status, .. }))) => {
+                assert_eq!(status, [StatusAttribute::Messages(3), StatusAttribute::AppendLimit(Some(1048576))]);
+            },
+            rsp => panic!("unexpected response {:?}", rsp),
+        }
+        match parse_response(b"* STATUS Archive (APPENDLIMIT NIL)\r\n") {
+            Ok((_, Response::MailboxData(MailboxDatum::Status { status, .. }))) => {
+                assert_eq!(status, [StatusAttribute::AppendLimit(None)]);
+            },
+            rsp => panic!("unexpected response {:?}", rsp),
+        }
+    }
+
+    #[test]
     fn test_body_structure() {
         const RESPONSE: &[u8] = b"* 15 FETCH (BODYSTRUCTURE (\"TEXT\" \"PLAIN\" (\"CHARSET\" \"iso-8859-1\") NIL NIL \"QUOTED-PRINTABLE\" 1315 42 NIL NIL NIL NIL))\r\n";
         match parse_response(RESPONSE) {
             Ok((_, Response::Fetch(_, attrs))) => {
                 let body = &attrs[0];
                 assert!(if let AttributeValue::BodyStructure(_) = *body { true } else { false }, "body = {:?}", body);
+            },
+            rsp => panic!("unexpected response {:?}", rsp),
+        }
+    }
+
+    #[test]
+    fn test_other_with_literals() {
+        match parse_response(b"* NAMESPACE (({6}\r\nINBOX. \".\")) NIL NIL\r\n") {
+            Ok((rest, Response::Other(line))) => {
+                assert!(rest.is_empty());
+                assert_eq!(line, "NAMESPACE (({6}\r\nINBOX. \".\")) NIL NIL");
+            },
+            rsp => panic!("unexpected response {:?}", rsp),
+        }
+        match parse_response(b"* ID (\"name\" ~{4}\r\na\r\nb)\r\n") {
+            Ok((rest, Response::Other(line))) => {
+                assert!(rest.is_empty());
+                assert_eq!(line, "ID (\"name\" ~{4}\r\na\r\nb)");
+            },
+            rsp => panic!("unexpected response {:?}", rsp),
+        }
+        // Until the literal has arrived, more is needed.
+        match parse_response(b"* MYRIGHTS {5}\r\nIN") {
+            Err(nom::Err::Incomplete(nom::Needed::Size(3))) => {},
+            rsp => panic!("unexpected response {:?}", rsp),
+        }
+        // And the line after it, too.
+        match parse_response(b"* MYRIGHTS {5}\r\nINBOX lr") {
+            Err(nom::Err::Incomplete(_)) => {},
+            rsp => panic!("unexpected response {:?}", rsp),
+        }
+        // LITERAL+'s form, several literals, and a literal that looks like
+        // a response of its own: none of it is read as the next response.
+        match parse_response(b"* ACL {4+}\r\nINBO fred {13}\r\n\r\n* OK [ALERT] lr\r\na1 OK done\r\n") {
+            Ok((rest, Response::Other(line))) => {
+                assert_eq!(rest, b"a1 OK done\r\n");
+                assert_eq!(line, "ACL {4+}\r\nINBO fred {13}\r\n\r\n* OK [ALERT] lr");
+            },
+            rsp => panic!("unexpected response {:?}", rsp),
+        }
+        // Bytes that aren't UTF-8 are kept, as bytes.
+        match parse_response(b"* ID (\"name\" {2}\r\n\xff\xfe)\r\n") {
+            Ok((rest, Response::OtherBytes(line))) => {
+                assert!(rest.is_empty());
+                assert_eq!(line, b"ID (\"name\" {2}\r\n\xff\xfe)");
+            },
+            rsp => panic!("unexpected response {:?}", rsp),
+        }
+        // A size past what memory holds is refused, not waited for.
+        match parse_response(b"* ID ({99999999999999999999999}\r\nabc)\r\n") {
+            Err(nom::Err::Error(_)) => {},
+            rsp => panic!("unexpected response {:?}", rsp),
+        }
+        match parse_response(format!("* ID ({{{}}}\r\nabc)\r\n", usize::MAX).as_bytes()) {
+            Err(nom::Err::Error(_)) => {},
+            rsp => panic!("unexpected response {:?}", rsp),
+        }
+        // Braces that don't announce a literal are text.
+        match parse_response(b"* ID (\"x\" \"{y}\") {z}\r\n") {
+            Ok((rest, Response::Other(line))) => {
+                assert!(rest.is_empty());
+                assert_eq!(line, "ID (\"x\" \"{y}\") {z}");
             },
             rsp => panic!("unexpected response {:?}", rsp),
         }

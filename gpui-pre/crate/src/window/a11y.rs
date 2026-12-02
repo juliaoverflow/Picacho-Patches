@@ -304,6 +304,9 @@ impl A11y {
 pub struct A11ySubtreeBuilder<'a> {
     parent_id: NodeId,
     nodes: &'a mut A11yNodeBuilder,
+    /// Where each synthetic node pushed by this builder sits in
+    /// `nodes.all_nodes`, so that [`Self::push_child_of`] can nest under it.
+    pushed: FxHashMap<NodeId, usize>,
     /// Provenance of the real element whose `a11y_synthetic_children` is
     /// running.
     #[cfg(debug_assertions)]
@@ -315,6 +318,7 @@ impl<'a> A11ySubtreeBuilder<'a> {
         Self {
             parent_id,
             nodes,
+            pushed: FxHashMap::default(),
             #[cfg(debug_assertions)]
             creator: debug::NodeCreator::default(),
         }
@@ -345,19 +349,51 @@ impl<'a> A11ySubtreeBuilder<'a> {
     /// in which case the node is discarded.
     pub fn push_child(&mut self, id: NodeId, node: accesskit::Node) -> bool {
         let pushed = self.nodes.push_leaf(id, node);
-        #[cfg(debug_assertions)]
         if pushed {
-            self.nodes.record_node_info(
-                id,
-                debug::NodeDebugInfo {
-                    synthetic: true,
-                    view: self.creator.view,
-                    element_id: self.creator.element_id.clone(),
-                    source_location: self.creator.source_location,
-                },
-            );
+            self.record(id);
         }
         pushed
+    }
+
+    /// Append a synthetic node as the last child of `parent`, which is either
+    /// this element's node or a synthetic node pushed earlier by this same
+    /// builder ([`Self::push_child`] or `push_child_of`). This lets one
+    /// element present a nested structure (for example a document's lists,
+    /// tables and their cells), parents pushed before their children.
+    ///
+    /// Returns `false`, discarding the node, if `parent` is neither, or if a
+    /// node with this id is already present in the tree.
+    pub fn push_child_of(&mut self, parent: NodeId, id: NodeId, node: accesskit::Node) -> bool {
+        if parent == self.parent_id {
+            return self.push_child(id, node);
+        }
+        let Some(&index) = self.pushed.get(&parent) else {
+            debug_assert!(
+                false,
+                "push_child_of: {parent:?} is not a node pushed by this builder"
+            );
+            return false;
+        };
+        let pushed = self.nodes.push_nested_leaf(index, id, node);
+        if pushed {
+            self.record(id);
+        }
+        pushed
+    }
+
+    /// Remembers where the synthetic node just pushed is.
+    fn record(&mut self, id: NodeId) {
+        self.pushed.insert(id, self.nodes.all_nodes.len() - 1);
+        #[cfg(debug_assertions)]
+        self.nodes.record_node_info(
+            id,
+            debug::NodeDebugInfo {
+                synthetic: true,
+                view: self.creator.view,
+                element_id: self.creator.element_id.clone(),
+                source_location: self.creator.source_location,
+            },
+        );
     }
 
     /// A mutable reference to the parent node.
@@ -452,6 +488,19 @@ impl A11yNodeBuilder {
         if let Some(parent) = self.nodes_stack.last_mut() {
             parent.push_child(id);
         }
+        self.all_nodes.push((id, node));
+        true
+    }
+
+    /// Add a leaf node as the last child of the finished node at `index` in
+    /// `all_nodes` (a synthetic node pushed earlier this frame).
+    ///
+    /// Returns `true` if the node was successfully pushed.
+    fn push_nested_leaf(&mut self, index: usize, id: NodeId, node: accesskit::Node) -> bool {
+        if index >= self.all_nodes.len() || !self.can_push(id) {
+            return false;
+        }
+        self.all_nodes[index].1.push_child(id);
         self.all_nodes.push((id, node));
         true
     }
@@ -877,6 +926,47 @@ mod tests {
         a11y.nodes.pop(); // second
 
         a11y.nodes.pop(); // container
+    }
+
+    #[test]
+    fn synthetic_children_nest() {
+        use super::A11ySubtreeBuilder;
+        let mut builder = new_builder();
+        let element = NodeId(1);
+        assert!(builder.push(element, test_node()));
+        let (list, item, text, other) = (NodeId(2), NodeId(3), NodeId(4), NodeId(5));
+        {
+            let mut sub = A11ySubtreeBuilder::new(element, &mut builder);
+            assert!(sub.push_child(list, test_node()));
+            assert!(sub.push_child_of(list, item, test_node()));
+            assert!(sub.push_child_of(item, text, test_node()));
+            assert!(sub.push_child_of(element, other, test_node()));
+        }
+        builder.pop(); // element
+        let update = builder.finalize();
+        let children = |id: NodeId| -> Vec<NodeId> {
+            update
+                .nodes
+                .iter()
+                .find(|(n, _)| *n == id)
+                .map(|(_, node)| node.children().to_vec())
+                .unwrap()
+        };
+        assert_eq!(children(element), [list, other]);
+        assert_eq!(children(list), [item]);
+        assert_eq!(children(item), [text]);
+        assert!(children(text).is_empty());
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "not a node pushed"))]
+    fn synthetic_children_nest_only_under_their_own() {
+        use super::A11ySubtreeBuilder;
+        let mut builder = new_builder();
+        assert!(builder.push(NodeId(1), test_node()));
+        let mut sub = A11ySubtreeBuilder::new(NodeId(1), &mut builder);
+        // Not pushed by this builder: refused.
+        assert!(!sub.push_child_of(NodeId(9), NodeId(2), test_node()));
     }
 
     // Node A is focused; node C (a child of the unfocused node B) claims the

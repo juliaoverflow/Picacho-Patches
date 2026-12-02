@@ -21,3 +21,67 @@ pub unsafe fn nsstring(s: &str) -> *mut AnyObject {
     ];
     msg_send![ns, autorelease]
 }
+
+/// The window input goes to: the key window of a scene in front (an iPad
+/// shows several scenes; the one the person is using is key), else of a
+/// scene on screen, else UIKit's app-wide key window. Null if there is none.
+///
+/// # Safety
+/// Main thread only.
+pub unsafe fn key_window() -> *mut AnyObject {
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(UIApplication), sharedApplication];
+        if app.is_null() {
+            return std::ptr::null_mut();
+        }
+        let scenes: *mut AnyObject = msg_send![app, connectedScenes];
+        let scenes: *mut AnyObject = if scenes.is_null() {
+            std::ptr::null_mut()
+        } else {
+            msg_send![scenes, allObjects]
+        };
+        let count: usize = if scenes.is_null() {
+            0
+        } else {
+            msg_send![scenes, count]
+        };
+        let window_scene = class!(UIWindowScene);
+        let mut on_screen: *mut AnyObject = std::ptr::null_mut();
+        let mut in_front: *mut AnyObject = std::ptr::null_mut();
+        for i in 0..count {
+            let scene: *mut AnyObject = msg_send![scenes, objectAtIndex: i];
+            let is_window_scene: objc2::runtime::Bool =
+                msg_send![scene, isKindOfClass: window_scene];
+            if !is_window_scene.as_bool() {
+                continue;
+            }
+            let key: *mut AnyObject = msg_send![scene, keyWindow];
+            if key.is_null() {
+                continue;
+            }
+            // UISceneActivationState: 0 foreground active, 1 foreground
+            // inactive, 2 background, -1 unattached.
+            let state: isize = msg_send![scene, activationState];
+            match state {
+                0 => {
+                    let is_key: objc2::runtime::Bool = msg_send![key, isKeyWindow];
+                    if is_key.as_bool() {
+                        return key;
+                    }
+                    if in_front.is_null() {
+                        in_front = key;
+                    }
+                }
+                1 if on_screen.is_null() => on_screen = key,
+                _ => {}
+            }
+        }
+        if !in_front.is_null() {
+            return in_front;
+        }
+        if !on_screen.is_null() {
+            return on_screen;
+        }
+        msg_send![app, keyWindow]
+    }
+}

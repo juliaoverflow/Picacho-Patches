@@ -1,0 +1,384 @@
+Notifications answered by a handler rather than a waiting thread (send_notification_with_handler), at most MAX_HANDLERS kept.
+
+diff --git a/src/bridge.rs b/src/bridge.rs
+index 6f477c4..c577d97 100644
+--- a/src/bridge.rs
++++ b/src/bridge.rs
+@@ -1,4 +1,8 @@
+-use std::{ffi::CStr, os::raw::c_char, sync::atomic::Ordering};
++use std::{
++    ffi::CStr,
++    os::raw::c_char,
++    sync::{Arc, atomic::Ordering},
++};
+ 
+ use crate::{NotificationResponse, pending_guard::pending};
+ 
+@@ -23,7 +27,28 @@ unsafe fn uuid_from_ptr(ptr: *const u8) -> Option<[u8; 16]> {
+ }
+ 
+ fn complete_notification(id: &[u8; 16], response: NotificationResponse) {
+-    if let Some(entry) = pending().lock().unwrap().get(id).cloned() {
++    // A notification sent with a handler is answered once, by calling it:
++    // its entry leaves `PENDING` here, and the handler runs outside the lock.
++    let entry = {
++        let mut pending = pending().lock().unwrap();
++        match pending.get(id) {
++            Some(entry) if entry.has_handler() => pending.remove(id),
++            Some(entry) => Some(Arc::clone(entry)),
++            None => None,
++        }
++    };
++    let handler = entry.as_ref().and_then(|e| {
++        e.handler
++            .lock()
++            .unwrap_or_else(|poisoned| poisoned.into_inner())
++            .take()
++    });
++    if let Some(handler) = handler {
++        log::trace!("complete_notification: calling the handler: {response:?}");
++        handler(response);
++        return;
++    }
++    if let Some(entry) = entry {
+         // Acquire result lock BEFORE checking done so the check-and-set is atomic.
+         // Without this, two concurrent callers could both observe done=false,
+         // both enter the block, and the second would overwrite the first's result.
+@@ -206,18 +231,12 @@ mod tests {
+     use super::*;
+     use std::{
+         ffi::CString,
+-        sync::{Arc, Condvar, Mutex, atomic::AtomicBool},
++        sync::{Mutex, mpsc},
+     };
+ 
+     /// Insert a bare entry into PENDING so tests can drive callbacks directly.
+     fn insert_test_entry(id: [u8; 16]) -> Arc<PendingEntry> {
+-        let entry = Arc::new(PendingEntry {
+-            result: Mutex::new(NotificationResponse::None),
+-            done: AtomicBool::new(false),
+-            condvar: Condvar::new(),
+-            delivered: Mutex::new(false),
+-            delivered_cv: Condvar::new(),
+-        });
++        let entry = Arc::new(PendingEntry::new(false, None));
+         pending().lock().unwrap().insert(id, Arc::clone(&entry));
+         entry
+     }
+@@ -403,4 +422,69 @@ mod tests {
+         let unknown: [u8; 16] = [0xfb; 16];
+         rust_wait_for_notification(unknown.as_ptr());
+     }
++    // --- handlers (send_notification_with_handler) ---
++
++    fn insert_handler_entry(id: [u8; 16]) -> mpsc::Receiver<NotificationResponse> {
++        let (sender, receiver) = mpsc::channel();
++        let sender = Mutex::new(sender);
++        let handler: crate::pending_guard::Handler = Box::new(move |response| {
++            let _ = sender.lock().unwrap().send(response);
++        });
++        pending()
++            .lock()
++            .unwrap()
++            .insert(id, Arc::new(PendingEntry::new(false, Some(handler))));
++        receiver
++    }
++
++    #[test]
++    fn handler_is_called_once_and_forgotten() {
++        let id: [u8; 16] = [0xa0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7];
++        let responses = insert_handler_entry(id);
++        let value = CString::new("Archive").unwrap();
++
++        rust_notification_activated(id.as_ptr(), 1, value.as_ptr(), -1);
++        // A second callback (the dismissal that may follow) finds nothing.
++        rust_notification_dismissed(id.as_ptr(), value.as_ptr());
++
++        assert_eq!(
++            responses.try_recv(),
++            Ok(NotificationResponse::ActionButton("Archive".into()))
++        );
++        assert!(responses.try_recv().is_err());
++        assert!(pending().lock().unwrap().get(&id).is_none());
++    }
++
++    #[test]
++    fn handler_sees_a_click() {
++        let id: [u8; 16] = [0xa1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8];
++        let responses = insert_handler_entry(id);
++
++        rust_notification_activated(id.as_ptr(), 2, std::ptr::null(), -1);
++
++        assert_eq!(responses.try_recv(), Ok(NotificationResponse::Click));
++    }
++
++    #[test]
++    fn handlers_are_bounded() {
++        use crate::pending_guard::{MAX_HANDLERS, remember_handler, remembered_handlers};
++        let id_of = |i: usize| {
++            let mut id = [0xa2u8; 16];
++            id[..8].copy_from_slice(&(i as u64).to_le_bytes());
++            id
++        };
++        let mut receivers = Vec::new();
++        for i in 0..MAX_HANDLERS + 3 {
++            receivers.push(insert_handler_entry(id_of(i)));
++            remember_handler(id_of(i));
++        }
++        assert!(remembered_handlers() <= MAX_HANDLERS);
++        let pending = pending().lock().unwrap();
++        // The oldest are forgotten, the newest kept.
++        assert!((0..3).all(|i| pending.get(&id_of(i)).is_none()));
++        assert!(pending.get(&id_of(MAX_HANDLERS + 2)).is_some());
++        drop(pending);
++        // A forgotten handler is dropped, never called.
++        assert!(receivers[0].try_recv().is_err());
++    }
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index e4fe6c8..52a5e8e 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -22,9 +22,10 @@
+ use error::{ApplicationError, NotificationError, NotificationResult};
+ pub use notification::{MainButton, Notification, NotificationResponse, Sound};
+ use objc2_foundation::NSString;
++pub use pending_guard::MAX_HANDLERS;
+ use std::{
+     ops::Deref,
+-    sync::{Arc, Condvar, Mutex, Once, atomic::AtomicBool},
++    sync::{Arc, Once},
+ };
+ 
+ mod bridge;
+@@ -86,13 +87,7 @@ pub fn send_notification(
+ 
+     let id: [u8; 16] = uuid::Uuid::new_v4().into_bytes();
+ 
+-    let entry = Arc::new(pending_guard::PendingEntry {
+-        result: Mutex::new(NotificationResponse::None),
+-        done: AtomicBool::new(!should_wait),
+-        condvar: Condvar::new(),
+-        delivered: Mutex::new(false),
+-        delivered_cv: Condvar::new(),
+-    });
++    let entry = Arc::new(pending_guard::PendingEntry::new(!should_wait, None));
+     pending_guard::pending()
+         .lock()
+         .unwrap()
+@@ -116,6 +111,73 @@ pub fn send_notification(
+     Ok(result)
+ }
+ 
++/// Delivers a new notification without waiting for a response: `handler`
++/// is called once with it, when the notification is clicked, one of its
++/// buttons pressed or its close button pressed. Nothing blocks meanwhile,
++/// so any number of notifications can be answered at once.
++///
++/// Returns once the notification is delivered (or after a short timeout).
++/// Like waiting for a response, this needs the main run loop to be
++/// running: the notification center calls back on the main thread, and
++/// so `handler` is called there.
++///
++/// A notification dismissed without its close button (or removed from
++/// Notification Center) never calls back; at most [`MAX_HANDLERS`]
++/// handlers are kept, and past them the oldest are dropped uncalled.
++///
++/// # Example:
++///
++/// ```no_run
++/// # use mac_notification_sys::*;
++/// send_notification_with_handler("Title", None, "Body", None, |response| {
++///     println!("{response:?}");
++/// })
++/// .unwrap();
++/// ```
++pub fn send_notification_with_handler(
++    title: &str,
++    subtitle: Option<&str>,
++    message: &str,
++    options: Option<&Notification>,
++    handler: impl FnOnce(NotificationResponse) + Send + 'static,
++) -> NotificationResult<()> {
++    if let Some(delivery_date) = options.and_then(|o| o.delivery_date) {
++        ensure!(
++            delivery_date >= time::OffsetDateTime::now_utc().unix_timestamp() as f64,
++            NotificationError::ScheduleInThePast
++        );
++    }
++
++    ensure_application_set()?;
++    ensure_delegate_initiated();
++
++    let options_dict = options.unwrap_or(&Notification::new()).to_dictionary();
++    let id: [u8; 16] = uuid::Uuid::new_v4().into_bytes();
++
++    let entry = Arc::new(pending_guard::PendingEntry::new(
++        false,
++        Some(Box::new(handler)),
++    ));
++    pending_guard::pending()
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .insert(id, entry);
++    // Kept past this call, until answered or forgotten (`MAX_HANDLERS`).
++    pending_guard::remember_handler(id);
++
++    unsafe {
++        sys::sendNotification(
++            NSString::from_str(title).deref(),
++            NSString::from_str(subtitle.unwrap_or("")).deref(),
++            NSString::from_str(message).deref(),
++            options_dict.deref(),
++            id.as_ptr(),
++            false,
++        );
++    }
++    Ok(())
++}
++
+ /// Search for a possible BundleIdentifier of a given appname.
+ /// Defaults to "com.apple.Finder" if no BundleIdentifier is found.
+ pub fn get_bundle_identifier_or_default(app_name: &str) -> String {
+diff --git a/src/notification.rs b/src/notification.rs
+index 02cd28a..a94a4b0 100644
+--- a/src/notification.rs
++++ b/src/notification.rs
+@@ -317,6 +317,21 @@ impl<'a> Notification<'a> {
+     pub fn send(&self) -> NotificationResult<NotificationResponse> {
+         crate::send_notification(self.title, self.subtitle, self.message, Some(self))
+     }
++
++    /// Delivers this notification without waiting: `handler` is called
++    /// with the response (see [`crate::send_notification_with_handler`]).
++    pub fn send_with_handler(
++        &self,
++        handler: impl FnOnce(NotificationResponse) + Send + 'static,
++    ) -> NotificationResult<()> {
++        crate::send_notification_with_handler(
++            self.title,
++            self.subtitle,
++            self.message,
++            Some(self),
++            handler,
++        )
++    }
+ }
+ 
+ /// Response from the Notification
+diff --git a/src/pending_guard.rs b/src/pending_guard.rs
+index baf1218..b0053d8 100644
+--- a/src/pending_guard.rs
++++ b/src/pending_guard.rs
+@@ -1,9 +1,13 @@
+ use crate::notification::NotificationResponse;
+ use std::{
+-    collections::HashMap,
++    collections::{HashMap, VecDeque},
+     sync::{Arc, Condvar, LazyLock, Mutex, atomic::AtomicBool},
+ };
+ 
++/// What a notification sent with a handler (`send_notification_with_handler`)
++/// calls with its response.
++pub(crate) type Handler = Box<dyn FnOnce(NotificationResponse) + Send + 'static>;
++
+ pub(crate) struct PendingEntry {
+     pub(crate) result: Mutex<NotificationResponse>,
+ 
+@@ -18,6 +22,32 @@ pub(crate) struct PendingEntry {
+     /// `result`'s lock and the two wait conditions stay independent.
+     pub(crate) delivered: Mutex<bool>,
+     pub(crate) delivered_cv: Condvar,
++
++    /// Called (once) with the response instead of waking a waiting thread:
++    /// a notification sent with `send_notification_with_handler`, which
++    /// nothing waits on.
++    pub(crate) handler: Mutex<Option<Handler>>,
++}
++
++impl PendingEntry {
++    pub(crate) fn new(done: bool, handler: Option<Handler>) -> Self {
++        Self {
++            result: Mutex::new(NotificationResponse::None),
++            done: AtomicBool::new(done),
++            condvar: Condvar::new(),
++            delivered: Mutex::new(false),
++            delivered_cv: Condvar::new(),
++            handler: Mutex::new(handler),
++        }
++    }
++
++    /// Whether this entry answers through a handler rather than a waiting thread.
++    pub(crate) fn has_handler(&self) -> bool {
++        self.handler
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .is_some()
++    }
+ }
+ 
+ pub(crate) static PENDING: LazyLock<Mutex<HashMap<[u8; 16], Arc<PendingEntry>>>> =
+@@ -27,6 +57,52 @@ pub(crate) fn pending() -> &'static Mutex<HashMap<[u8; 16], Arc<PendingEntry>>>
+     &PENDING
+ }
+ 
++/// The most notifications whose handlers are kept at once. A notification
++/// the system drops without telling (it left Notification Center, or the
++/// person cleared it) never calls back, so its handler would otherwise stay
++/// forever; past this many, the oldest are forgotten (their notifications
++/// still show, and a click on one does nothing).
++pub const MAX_HANDLERS: usize = 1024;
++
++/// The ids of notifications sent with handlers, oldest first (at most
++/// `MAX_HANDLERS`): which to forget when another is sent.
++static HANDLER_ORDER: LazyLock<Mutex<VecDeque<[u8; 16]>>> =
++    LazyLock::new(|| Mutex::new(VecDeque::new()));
++
++/// Records `id` as sent with a handler, forgetting the oldest past
++/// `MAX_HANDLERS`. Entries already answered are gone from `PENDING`; their
++/// ids leave this queue in turn.
++pub(crate) fn remember_handler(id: [u8; 16]) {
++    let evicted: Vec<[u8; 16]> = {
++        let mut order = HANDLER_ORDER.lock().unwrap_or_else(|e| e.into_inner());
++        order.push_back(id);
++        let excess = order.len().saturating_sub(MAX_HANDLERS);
++        order.drain(..excess).collect()
++    };
++    if evicted.is_empty() {
++        return;
++    }
++    // Handlers are dropped outside the lock: a handler's captures may do
++    // anything as they drop.
++    let dropped: Vec<Arc<PendingEntry>> = {
++        let mut pending = pending().lock().unwrap_or_else(|e| e.into_inner());
++        evicted
++            .iter()
++            .filter_map(|id| pending.remove(id))
++            .collect()
++    };
++    drop(dropped);
++}
++
++/// How many notifications' handlers are kept (for tests).
++#[cfg(test)]
++pub(crate) fn remembered_handlers() -> usize {
++    HANDLER_ORDER
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .len()
++}
++
+ /// RAII guard — removes the `PENDING` entry for `id` on drop.
+ /// Ensures the entry is cleaned up even when `send_notification` panics between
+ /// the `insert` and the explicit `remove`.
+@@ -36,6 +112,9 @@ pub(crate) struct PendingGuard {
+ 
+ impl Drop for PendingGuard {
+     fn drop(&mut self) {
+-        pending().lock().unwrap().remove(&self.id);
++        pending()
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .remove(&self.id);
+     }
+ }

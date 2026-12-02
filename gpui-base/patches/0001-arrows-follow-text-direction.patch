@@ -1,0 +1,45 @@
+Left and Right move the way they point in the text's own direction
+
+diff --git a/src/input/base/movement.rs b/src/input/base/movement.rs
+index f048217..013d27e 100644
+--- a/src/input/base/movement.rs
++++ b/src/input/base/movement.rs
+@@ -293,8 +293,30 @@ impl<M: InputModeKind> InputBaseState<M> {
+     /// Whether Left and Right arrows are mirrored: a right-to-left paragraph
+     /// reads from the right, so Right moves back toward its start. Source code
+     /// stays left to right in any layout direction.
++    ///
++    /// The paragraph's direction is its text's: that of its first letter
++    /// (skipping isolated runs), as the text is laid out, so the arrows move
++    /// the way they point in Hebrew text in a left-to-right window and in
++    /// English text in a right-to-left one. A line without letters takes
++    /// the layout's direction: this crate's, or the window's (GPUI's).
+     pub(super) fn arrows_mirrored(&self, cx: &App) -> bool {
+-        crate::LayoutDirection::global(cx).is_rtl() && !self.is_code_editor()
++        if self.is_code_editor() {
++            return false;
++        }
++        let row = self.text.offset_to_point(self.cursor()).row;
++        let line: String = self
++            .text
++            .slice_line(row)
++            .chars()
++            .take(PARAGRAPH_DIRECTION_SCAN)
++            .collect();
++        match unicode_bidi::get_base_direction(line.as_str()) {
++            unicode_bidi::Direction::Rtl => true,
++            unicode_bidi::Direction::Ltr => false,
++            unicode_bidi::Direction::Mixed => {
++                crate::LayoutDirection::global(cx).is_rtl() || cx.layout_direction().is_rtl()
++            }
++        }
+     }
+ 
+     pub(super) fn left(&mut self, _: &MoveLeft, window: &mut Window, cx: &mut Context<Self>) {
+@@ -496,3 +518,6 @@ impl<M: InputModeKind> InputBaseState<M> {
+         );
+     }
+ }
++
++/// How many characters of a line are read for its direction.
++const PARAGRAPH_DIRECTION_SCAN: usize = 4096;
