@@ -120,6 +120,15 @@ there. The id is 1 to 255 objectid characters (letters, digits, `-`, `_`);
 a longer run is refused as soon as its 256th character arrives rather than
 waited on. Without it, a reply carrying MAILBOXID ends the session.
 
+### 0013 Unknown counts in BODYSTRUCTURE
+
+`body-fld-octets` and `body-fld-lines` may be `-1`, which reads as 0.
+Outlook sends -1 for a count it doesn't know. It does this when it
+describes a multipart message as a single part, as in
+`("multipart" "byteranges" ("boundary" "…") NIL NIL "7BIT" -1 NIL NIL NIL NIL)`.
+RFC 3501's `number` is unsigned, so the whole FETCH response was rejected
+and the message couldn't be described.
+
 Remove these patches when Picacho moves to an `imap`/`imap-proto` release that
 parses this data.
 

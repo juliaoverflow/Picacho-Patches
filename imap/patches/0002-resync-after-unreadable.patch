@@ -1,0 +1,74 @@
+Picacho patch 0002: an untagged response that is framed whole but doesn't parse is set aside, the rest of the reply is read up to the tagged one, and then the parse error is returned. Upstream stopped at the response it couldn't parse and left the rest of the reply unread, so the next command read this one's reply and the connection had to be dropped.
+
+diff --git a/src/client.rs b/src/client.rs
+index 8657551..1c9fd73 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -1347,6 +1347,10 @@ impl<T: Read + Write> Connection<T> {
+         // busy for hours with a few megabytes.
+         let mut try_first = !data.is_empty();
+         let match_tag = format!("{}{}", TAG_PREFIX, self.tag);
++        // Picacho patch 0002: the first untagged response the parser
++        // rejected, framed whole. The rest of the reply is still read, up
++        // to the tagged one, so the connection stays usable.
++        let mut unreadable: Option<Vec<u8>> = None;
+         loop {
+             let line_start = if try_first {
+                 try_first = false;
+@@ -1388,6 +1392,19 @@ impl<T: Read + Write> Connection<T> {
+                         });
+                     }
+                     Ok((..)) => break None,
++                    // Picacho patch 0002: an untagged response that was
++                    // framed whole but doesn't parse (a server's malformed
++                    // BODYSTRUCTURE, say) is set aside, and the rest of the
++                    // reply read; upstream stopped here and left the rest
++                    // unread, so the next command read this one's reply.
++                    Err(nom::Err::Error(_)) | Err(nom::Err::Failure(_))
++                        if line.starts_with(b"* ") =>
++                    {
++                        let bad = line.to_vec();
++                        unreadable.get_or_insert(bad);
++                        data.truncate(line_start);
++                        break None;
++                    }
+                     // The parser expects more than the framing found: a
+                     // literal ending a line taken for text (a status
+                     // response's code, say). What it announces is read,
+@@ -1410,6 +1427,9 @@ impl<T: Read + Write> Connection<T> {
+             match break_with {
+                 Some(Ok(_)) => {
+                     data.truncate(line_start);
++                    if let Some(bad) = unreadable {
++                        break Err(Error::Parse(ParseError::Invalid(bad)));
++                    }
+                     break Ok(());
+                 }
+                 Some(Err((status, expl))) => {
+@@ -1655,6 +1675,26 @@ mod tests {
+         assert!(matches!(session.read_response(), Err(Error::Parse(_))));
+     }
+ 
++    /// Picacho patch 0002: an untagged response that doesn't parse is an
++    /// error once the whole reply is read, so the next command reads its
++    /// own reply rather than the rest of this one.
++    #[test]
++    fn unparsable_responses_leave_the_connection_usable() {
++        let bad = b"* 2 FETCH (UID 5 BODYSTRUCTURE (\"text\" \"plain\" () NIL NIL \"7bit\" 1 1))\r\n";
++        let mut response = b"* 1 FETCH (UID 4 FLAGS ())\r\n".to_vec();
++        response.extend_from_slice(bad);
++        response.extend_from_slice(b"* 3 FETCH (UID 6 BODY[] {5}\r\n)\r\n\r\n)\r\na1 OK done\r\n");
++        response.extend_from_slice(b"* 4 FETCH (UID 7 FLAGS ())\r\na2 OK done\r\n");
++        let mut session = mock_session!(MockStream::new(response));
++        session.conn.tag = 1;
++        match session.read_response() {
++            Err(Error::Parse(ParseError::Invalid(data))) => assert_eq!(data, bad.to_vec()),
++            other => panic!("{:?}", other),
++        }
++        session.conn.tag = 2;
++        assert_eq!(session.read_response().unwrap(), b"* 4 FETCH (UID 7 FLAGS ())\r\n");
++    }
++
+     #[test]
+     fn read_greeting() {
+         let greeting = "* OK Dovecot ready.\r\n";

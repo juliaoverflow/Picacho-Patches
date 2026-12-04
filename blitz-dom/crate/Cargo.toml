@@ -58,6 +58,7 @@ svg = [
     "dep:usvg",
     "dep:svgtypes",
     "dep:png",
+    "dep:imagesize",
 ]
 system-fonts = ["parley/system"]
 text-transform-icu = [
@@ -157,6 +158,10 @@ version = "2.3.1"
 
 [dependencies.png]
 version = "0.18"
+optional = true
+
+[dependencies.imagesize]
+version = "0.15.0"
 optional = true
 
 [dependencies.rayon]

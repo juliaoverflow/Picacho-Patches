@@ -109,6 +109,7 @@ dependencies = [
  "icu_properties",
  "icu_segmenter",
  "image",
+ "imagesize",
  "keyboard-types",
  "kurbo",
  "linebender_resource_handle",

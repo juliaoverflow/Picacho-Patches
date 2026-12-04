@@ -35,6 +35,22 @@ size; and the debug output no longer panics on a line shorter than CRLF.
 Remove this patch when Picacho moves to an `imap` release that reads
 responses this way.
 
+### 0002 Resync after unreadable
+
+`read_response_onto` sets aside an untagged response that was framed whole
+but doesn't parse. For example, Outlook's BODYSTRUCTURE for some messages
+has raw 8-bit names or empty parameter lists. It then reads the rest of the
+reply up to the tagged one, and returns `Error::Parse(ParseError::Invalid)`
+holding just that response. Upstream stopped at the response it couldn't
+parse and left the rest unread. The next command then read this reply as
+its own, so the connection had to be dropped. Now Picacho can ask again on
+the same connection, one message at a time, and download the messages it
+can't describe whole.
+
+A response the parser asks more of than its framing found (`Incomplete`
+after the retries), and a tagged reply that doesn't parse, are still
+errors at once, as before.
+
 ## Upgrading
 
 ```sh

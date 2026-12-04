@@ -6,7 +6,7 @@ which crates.io doesn't carry, as a Git dependency).
 
 | Software | Patches |
 | --- | --- |
-| [blitz-dom](blitz-dom) 0.3.0-beta.6 | Tables restacked for narrow screens; text selection hit where it is painted; blocks in tables; email legacy attributes; media device pixel ratio; reduced motion and contrast preferences |
+| [blitz-dom](blitz-dom) 0.3.0-beta.6 | Tables restacked for narrow screens; text selection hit where it is painted; blocks in tables; email legacy attributes; media device pixel ratio; reduced motion and contrast preferences; SVG images stay inside; inline SVG text stays text, and an SVG's pictures share a pixel budget |
 | [blitz-paint](blitz-paint) 0.3.0-beta.6 | Inline gradient backgrounds; anonymous table rows; SVG image layers |
 | [fcm_receiver_rs](fcm_receiver_rs) `fc43098` | Android messaging tokens use the Firebase installation ID and auth token; received messages are acknowledged, so they aren't delivered again |
 | [gpui-base](gpui-base) 0.11.0 | Arrow keys follow the text's direction |

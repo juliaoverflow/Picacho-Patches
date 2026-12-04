@@ -117,6 +117,28 @@ image cache, loaded through its net provider, rather than from disk.
 
 Keep: Picacho relies on it for mail.
 
+### 0010 SVG markup and pixel budget
+
+`Node::svg_source` in `src/node/serialize.rs` and `parse_svg` in
+`src/util.rs`:
+
+- An inline `<svg>` is written out as XML for usvg, and the text of HTML's
+  raw text elements (`<style>`, `<plaintext>`, `<xmp>`, …) was written
+  unescaped, as HTML serialization does. Inside an `<svg>` they are reached
+  through HTML integration points (`<desc>`, `<title>`, `<foreignObject>`),
+  and what they hold is text in the DOM: written out raw, markup in it
+  became elements of the SVG (an `<image>` the embedder never saw, and so
+  never checked). XML output now escapes all text.
+- Every picture an SVG holds (its `data:` pictures, those from the image
+  cache, and those of SVGs inside it, read with the same options) is paid
+  for from one budget: at most 40 megapixels each and 160 megapixels in all,
+  read from the picture's header (`imagesize`, which usvg uses too) before
+  usvg decodes it. A `data:` picture over 8 MiB, or whose size can't be read,
+  is left out. Many pictures each within a limit could otherwise add up to
+  gigabytes once decoded.
+
+Keep: Picacho relies on it for mail.
+
 ## Upgrading
 
 ```sh

@@ -207,7 +207,12 @@ impl Node {
                                     | "plaintext"
                             )
                     });
-                if in_raw_text_element {
+                // Picacho patch: XML has no raw text elements. An HTML one
+                // inside an `<svg>` (`<svg><desc><style>`, an HTML integration
+                // point) holds markup as text, which written out unescaped
+                // would become elements of the SVG usvg reads (an `<image>`
+                // the embedder never saw in the DOM). Escaped, it stays text.
+                if in_raw_text_element && !opts.xml_namespaces {
                     writer.push_str(data.content.as_str());
                 } else {
                     encode_text_to_string(data.content.as_str(), writer);
@@ -396,6 +401,41 @@ mod tests {
             let source = doc.get_node(svg).unwrap().svg_source();
             let image = crate::util::parse_svg(source.as_bytes(), None).unwrap();
             assert!(image.tree.root().children().is_empty(), "{source}");
+        }
+    }
+
+    /// Markup held as text by an HTML raw text element inside an `<svg>`
+    /// (`<svg><desc><plaintext>`) stays text in the SVG handed to usvg, rather
+    /// than becoming an `<image>` that was never an element of the DOM.
+    #[test]
+    fn svg_source_escapes_raw_text() {
+        for raw in ["plaintext", "style", "xmp", "noembed", "script"] {
+            let mut doc = BaseDocument::new(DocumentConfig::default());
+            let svg = doc.create_node(NodeData::Element(Box::new(ElementData::new(
+                qual_name(None, ns!(svg), "svg"),
+                vec![],
+            ))));
+            let desc = doc.create_node(NodeData::Element(Box::new(ElementData::new(
+                qual_name(None, ns!(svg), "desc"),
+                vec![],
+            ))));
+            let element = doc.create_node(NodeData::Element(Box::new(ElementData::new(
+                qual_name(None, ns!(html), raw),
+                vec![],
+            ))));
+            let text = doc.create_text_node(
+                r#"</desc><image href="/etc/passwd" width="9" height="9"/><desc>"#,
+            );
+            doc.mutate().append_children(element, &[text]);
+            doc.mutate().append_children(desc, &[element]);
+            doc.mutate().append_children(svg, &[desc]);
+
+            let source = doc.get_node(svg).unwrap().svg_source();
+            assert!(!source.contains("<image"), "{raw}: {source}");
+            assert!(source.contains("&lt;image"), "{raw}: {source}");
+            // HTML serialization keeps raw text raw.
+            let html = doc.get_node(element).unwrap().outer_html();
+            assert!(html.contains("<image"), "{raw}: {html}");
         }
     }
 }
