@@ -1,0 +1,408 @@
+Limits on what decoding a PDF's streams and images may allocate: limits::max_decoded_stream for each filter's output (Flate, LZW, RunLength) and limits::max_image_pixels for the images DCT, JPX, JBIG2 and CCITT decode.
+
+diff --git a/src/filter/ccitt.rs b/src/filter/ccitt.rs
+index f35aa20..fff1b61 100644
+--- a/src/filter/ccitt.rs
++++ b/src/filter/ccitt.rs
+@@ -25,6 +25,14 @@ pub(crate) fn decode(
+     };
+     let output_len = (columns as usize).checked_mul(rows as usize)?;
+ 
++    // Rows unknown (0): the output grows as rows are decoded, up to the
++    // most rows the limit allows of this width.
++    if !crate::limits::image_allowed(columns, rows.max(1)) {
++        return None;
++    }
++    let max_rows = (crate::limits::max_image_pixels() / u64::from(columns.max(1)))
++        .min(u64::from(u32::MAX)) as u32;
++
+     let settings = DecodeSettings {
+         columns,
+         rows,
+@@ -60,10 +68,15 @@ pub(crate) fn decode(
+             /// The bits of the last byte in a row that belong to the image.
+             last_byte_mask: u8,
+             decoded_rows: u32,
++            max_rows: u32,
+         }
+ 
+         impl Decoder for BitPackDecoder {
+             fn push_row(&mut self, changes: &[u32]) {
++                if self.decoded_rows >= self.max_rows {
++                    return;
++                }
++
+                 let start = self.decoded_rows as usize * self.stride;
+                 let end = start + self.stride;
+ 
+@@ -106,6 +119,7 @@ pub(crate) fn decode(
+             white,
+             last_byte_mask: 0xFF_u8 << ((8 - columns % 8) % 8),
+             decoded_rows: 0,
++            max_rows,
+         };
+         let mut context = DecoderContext::new(settings);
+         let result = hayro_ccitt::decode(data, &mut decoder, &mut context);
+@@ -127,10 +141,15 @@ pub(crate) fn decode(
+             columns: u32,
+             white: u8,
+             decoded_rows: u32,
++            max_rows: u32,
+         }
+ 
+         impl Decoder for Luma8Decoder {
+             fn push_row(&mut self, changes: &[u32]) {
++                if self.decoded_rows >= self.max_rows {
++                    return;
++                }
++
+                 let start = self.decoded_rows as usize * self.columns as usize;
+                 let end = start + self.columns as usize;
+ 
+@@ -154,6 +173,7 @@ pub(crate) fn decode(
+             columns,
+             white,
+             decoded_rows: 0,
++            max_rows,
+         };
+         let mut context = DecoderContext::new(settings);
+         let result = hayro_ccitt::decode(data, &mut decoder, &mut context);
+diff --git a/src/filter/dct.rs b/src/filter/dct.rs
+index a4fbd17..bdedfa0 100644
+--- a/src/filter/dct.rs
++++ b/src/filter/dct.rs
+@@ -17,6 +17,10 @@ pub(crate) fn decode(
+         return None;
+     }
+ 
++    if !crate::limits::image_allowed(image_params.width, image_params.height) {
++        return None;
++    }
++
+     // Some PDFs have weird JPEGs where the JPEG metadata is completely wrong
+     // (for example indicating that one of the dimensions is u16::MAX), but the
+     // metadata in the PDF image dictionary is correct. Therefore, we first
+@@ -30,6 +34,12 @@ pub(crate) fn decode(
+     let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(&*data), options);
+     decoder.decode_headers().ok()?;
+ 
++    // The JPEG's own size, which is what is decoded.
++    let (jpeg_width, jpeg_height) = decoder.dimensions()?;
++    if !crate::limits::image_allowed(jpeg_width as u32, jpeg_height as u32) {
++        return None;
++    }
++
+     let color_transform = params.get::<u8>(COLOR_TRANSFORM);
+     let input_color_space = decoder.input_colorspace().unwrap();
+ 
+diff --git a/src/filter/jbig2.rs b/src/filter/jbig2.rs
+index 0235ffa..8ed0aa9 100644
+--- a/src/filter/jbig2.rs
++++ b/src/filter/jbig2.rs
+@@ -27,6 +27,10 @@ pub(crate) fn decode(
+         .ok()?;
+     let page = hayro_jbig2::Page::new_embedded(data, globals.as_ref(), &settings).ok()?;
+ 
++    if !crate::limits::image_allowed(page.width(), page.height()) {
++        return None;
++    }
++
+     // Whenever possible (if we don't have an indexed color space), we convert
+     // the data as 8-bit instead of 1-bit, so that it can be easier converted
+     // into an RGBA8 image.
+diff --git a/src/filter/jpx.rs b/src/filter/jpx.rs
+index 1caafe5..865a721 100644
+--- a/src/filter/jpx.rs
++++ b/src/filter/jpx.rs
+@@ -30,6 +30,10 @@ pub(crate) fn decode(data: &[u8], params: &ImageDecodeParams) -> Option<FilterRe
+ 
+     let width = image.width();
+     let height = image.height();
++
++    if !crate::limits::image_allowed(width, height) {
++        return None;
++    }
+     let bpc = if params.is_indexed {
+         params.bpc.unwrap_or(image.original_bit_depth())
+     } else {
+diff --git a/src/filter/lzw_flate.rs b/src/filter/lzw_flate.rs
+index eaeb560..6e783a6 100644
+--- a/src/filter/lzw_flate.rs
++++ b/src/filter/lzw_flate.rs
+@@ -15,16 +15,25 @@ pub(crate) mod flate {
+         use flate2::read::{DeflateDecoder, ZlibDecoder};
+         use std::io::Read;
+ 
+-        fn zlib_stream(data: &[u8]) -> Option<Vec<u8>> {
+-            let mut decoder = ZlibDecoder::new(data);
++        // At most `limits::max_decoded_stream()` bytes: past that, the
++        // stream is undecodable rather than inflated without end.
++        fn bounded(mut reader: impl Read) -> Option<Vec<u8>> {
++            let max = crate::limits::max_decoded_stream();
+             let mut result = Vec::new();
+-            decoder.read_to_end(&mut result).ok().map(|_| result)
++            reader
++                .by_ref()
++                .take(max as u64 + 1)
++                .read_to_end(&mut result)
++                .ok()?;
++            (result.len() <= max).then_some(result)
++        }
++
++        fn zlib_stream(data: &[u8]) -> Option<Vec<u8>> {
++            bounded(ZlibDecoder::new(data))
+         }
+ 
+         fn deflate_stream(data: &[u8]) -> Option<Vec<u8>> {
+-            let mut decoder = DeflateDecoder::new(data);
+-            let mut result = Vec::new();
+-            decoder.read_to_end(&mut result).ok().map(|_| result)
++            bounded(DeflateDecoder::new(data))
+         }
+ 
+         let decoded = zlib_stream(data)
+@@ -76,6 +85,10 @@ pub(crate) mod flate {
+             code_size: u8,
+             output: Vec<u8>,
+             eof: bool,
++            /// `limits::max_decoded_stream()`, and whether the output
++            /// reached it.
++            limit: usize,
++            over: bool,
+         }
+ 
+         impl<'a> FlateStream<'a> {
+@@ -87,6 +100,8 @@ pub(crate) mod flate {
+                     code_size: 0,
+                     output: Vec::new(),
+                     eof: false,
++                    limit: crate::limits::max_decoded_stream(),
++                    over: false,
+                 }
+             }
+ 
+@@ -95,9 +110,25 @@ pub(crate) mod flate {
+                     self.read_block();
+                 }
+ 
++                if self.over {
++                    return None;
++                }
++
+                 Some(core::mem::take(&mut self.output))
+             }
+ 
++            /// Whether `n` more bytes of output stay within the limit; if
++            /// not, decoding stops.
++            fn room_for(&mut self, n: usize) -> bool {
++                if self.output.len().saturating_add(n) > self.limit {
++                    self.over = true;
++                    self.eof = true;
++                    false
++                } else {
++                    true
++                }
++            }
++
+             fn get_byte(&mut self) -> Option<u8> {
+                 if self.pos >= self.data.len() {
+                     None
+@@ -242,6 +273,9 @@ pub(crate) mod flate {
+                     }
+                 } else {
+                     let block = self.get_bytes(block_len as usize);
++                    if !self.room_for(block.len()) {
++                        return;
++                    }
+                     self.output.extend_from_slice(&block);
+                     if block.len() < block_len as usize {
+                         self.eof = true;
+@@ -272,6 +306,9 @@ pub(crate) mod flate {
+                     };
+ 
+                     if code1 < 256 {
++                        if !self.room_for(1) {
++                            return;
++                        }
+                         self.output.push(code1 as u8);
+                     } else if code1 == 256 {
+                         return;
+@@ -318,6 +355,10 @@ pub(crate) mod flate {
+                             }
+                         }
+ 
++                        if !self.room_for(length) {
++                            return;
++                        }
++
+                         // Copy from previous output
+                         let start = self.output.len().wrapping_sub(distance);
+                         for _ in 0..length {
+@@ -576,6 +617,8 @@ pub(crate) mod lzw {
+         let mut reader = BitReader::new(data);
+         let mut decoded = vec![];
+         let mut prev = None;
++        // Past `limits::max_decoded_stream()`, the stream is undecodable.
++        let limit = crate::limits::max_decoded_stream();
+ 
+         loop {
+             let next = match reader.read(bit_size) {
+@@ -597,6 +640,11 @@ pub(crate) mod lzw {
+                         return None;
+                     }
+ 
++                    // An entry is at most `MAX_ENTRIES` bytes long.
++                    if decoded.len() > limit.saturating_sub(MAX_ENTRIES) {
++                        return None;
++                    }
++
+                     if new < table.size() {
+                         let entry = table.get(new)?;
+                         let first_byte = entry[0];
+@@ -1008,6 +1056,28 @@ mod tests {
+     use crate::filter::lzw_flate::{PredictorParams, apply_predictor, flate, lzw};
+     use crate::object::Dict;
+ 
++    /// A deflate stream of `blocks` stored blocks of 65,535 zeros each.
++    fn stored_zeros(blocks: usize) -> alloc::vec::Vec<u8> {
++        let mut out = alloc::vec::Vec::new();
++        for i in 0..blocks {
++            out.push(u8::from(i + 1 == blocks));
++            out.extend_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
++            out.extend(core::iter::repeat_n(0, 65_535));
++        }
++        out
++    }
++
++    #[test]
++    fn flate_output_is_bounded() {
++        let dict = Dict::default();
++        // Within the default limit.
++        let small = flate::decode(&stored_zeros(4), &dict).unwrap();
++        assert_eq!(small.len(), 4 * 65_535);
++        // Past it: undecodable, rather than allocated.
++        let blocks = crate::limits::DEFAULT_MAX_DECODED_STREAM / 65_535 + 2;
++        assert!(flate::decode(&stored_zeros(blocks), &dict).is_none());
++    }
++
+     #[test]
+     fn decode_lzw() {
+         let input = [0x80, 0x0B, 0x60, 0x50, 0x22, 0x0C, 0x0C, 0x85, 0x01];
+diff --git a/src/filter/run_length.rs b/src/filter/run_length.rs
+index e66d9ec..052988d 100644
+--- a/src/filter/run_length.rs
++++ b/src/filter/run_length.rs
+@@ -5,8 +5,15 @@ use alloc::vec::Vec;
+ pub(crate) fn decode(data: &[u8]) -> Option<Vec<u8>> {
+     let mut reader = Reader::new(data);
+     let mut decoded = vec![];
++    // Each run is at most 128 bytes; past `limits::max_decoded_stream()`,
++    // the stream is undecodable.
++    let limit = crate::limits::max_decoded_stream();
+ 
+     loop {
++        if decoded.len() > limit.saturating_sub(128) {
++            return None;
++        }
++
+         let length = reader.read_byte()?;
+ 
+         match length {
+diff --git a/src/lib.rs b/src/lib.rs
+index b8d5a34..6ade5a6 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -90,6 +90,7 @@ pub(crate) mod util;
+ 
+ pub mod content;
+ mod crypto;
++pub mod limits;
+ pub mod metadata;
+ pub mod object;
+ pub mod page;
+diff --git b/src/limits.rs b/src/limits.rs
+new file mode 100644
+index 0000000..5e3039b
+--- /dev/null
++++ b/src/limits.rs
+@@ -0,0 +1,80 @@
++//! Limits on what decoding a PDF's streams and images may allocate.
++//!
++//! A PDF's streams and images name their own sizes: a few kilobytes of
++//! deflated zeros inflate to gigabytes, and an image dictionary may claim
++//! any width and height. Decoding past these limits fails (the stream or
++//! image is treated as undecodable) rather than allocating without bound.
++//!
++//! The limits are process-wide, so that an application can set them once
++//! for every document it opens.
++
++use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
++
++/// The default for [`max_decoded_stream`]: 256 MiB.
++pub const DEFAULT_MAX_DECODED_STREAM: usize = 256 << 20;
++/// The default for [`max_image_pixels`]: 100 million pixels (10,000 ×
++/// 10,000), larger than an A3 page scanned at 600 dpi.
++pub const DEFAULT_MAX_IMAGE_PIXELS: u64 = 100_000_000;
++
++static MAX_DECODED_STREAM: AtomicUsize = AtomicUsize::new(DEFAULT_MAX_DECODED_STREAM);
++static MAX_IMAGE_PIXELS: AtomicU64 = AtomicU64::new(DEFAULT_MAX_IMAGE_PIXELS);
++
++/// The most bytes one filter of a stream may decode to.
++pub fn max_decoded_stream() -> usize {
++    MAX_DECODED_STREAM.load(Ordering::Relaxed)
++}
++
++/// Sets [`max_decoded_stream`] (at least 1 MiB).
++pub fn set_max_decoded_stream(bytes: usize) {
++    MAX_DECODED_STREAM.store(bytes.max(1 << 20), Ordering::Relaxed);
++}
++
++/// The most pixels (width × height) one image may have.
++pub fn max_image_pixels() -> u64 {
++    MAX_IMAGE_PIXELS.load(Ordering::Relaxed)
++}
++
++/// Sets [`max_image_pixels`] (at least one million).
++pub fn set_max_image_pixels(pixels: u64) {
++    MAX_IMAGE_PIXELS.store(pixels.max(1_000_000), Ordering::Relaxed);
++}
++
++/// Whether an image of `width` × `height` pixels is within
++/// [`max_image_pixels`].
++pub fn image_allowed(width: u32, height: u32) -> bool {
++    u64::from(width)
++        .checked_mul(u64::from(height))
++        .is_some_and(|pixels| pixels <= max_image_pixels())
++}
++
++/// Whether an image of `width` × `height` pixels with `components` samples
++/// each is within [`max_image_pixels`], counting each sample beyond the
++/// fourth as more pixels: an image in a `DeviceN` space of 32 colorants takes
++/// eight times the memory of an RGBA one.
++pub fn image_samples_allowed(width: u32, height: u32, components: usize) -> bool {
++    let Some(pixels) = u64::from(width).checked_mul(u64::from(height)) else {
++        return false;
++    };
++    let components = components.max(1) as u64;
++    let weighted = if components > 4 {
++        pixels.checked_mul(components.div_ceil(4))
++    } else {
++        Some(pixels)
++    };
++    weighted.is_some_and(|p| p <= max_image_pixels())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn images_within_limits() {
++        assert!(image_allowed(10_000, 10_000));
++        assert!(!image_allowed(10_001, 10_000));
++        assert!(!image_allowed(u32::MAX, u32::MAX));
++        assert!(image_samples_allowed(10_000, 10_000, 4));
++        assert!(!image_samples_allowed(10_000, 10_000, 5));
++        assert!(image_samples_allowed(5_000, 5_000, 16));
++    }
++}

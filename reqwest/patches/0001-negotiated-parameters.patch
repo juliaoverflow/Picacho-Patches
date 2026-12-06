@@ -1,0 +1,231 @@
+Picacho patch 0001: TlsInfo says the TLS version (version, which the native-tls backend left unset) and the cipher suite (cipher, new) each native-tls connection settled on, through native-tls's own patch 0001, for Picacho's Settings → Diagnostics.
+
+diff --git a/src/connect.rs b/src/connect.rs
+index e36ccf9..fa2210f 100644
+--- a/src/connect.rs
++++ b/src/connect.rs
+@@ -978,16 +978,8 @@ impl TlsInfoFactory for tokio::net::TcpStream {
+ #[cfg(feature = "__native-tls")]
+ impl TlsInfoFactory for tokio_native_tls::TlsStream<TokioIo<TokioIo<tokio::net::TcpStream>>> {
+     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
+-        let peer_certificate = self
+-            .get_ref()
+-            .peer_certificate()
+-            .ok()
+-            .flatten()
+-            .and_then(|c| c.to_der().ok());
+-        Some(crate::tls::TlsInfo {
+-            peer_certificate,
+-            version: None,
+-        })
++        // Picacho patch 0001: the version and cipher suite too.
++        Some(crate::tls::TlsInfo::from_native_tls(self.get_ref()))
+     }
+ }
+ 
+@@ -998,16 +990,8 @@ impl TlsInfoFactory
+     >
+ {
+     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
+-        let peer_certificate = self
+-            .get_ref()
+-            .peer_certificate()
+-            .ok()
+-            .flatten()
+-            .and_then(|c| c.to_der().ok());
+-        Some(crate::tls::TlsInfo {
+-            peer_certificate,
+-            version: None,
+-        })
++        // Picacho patch 0001: the version and cipher suite too.
++        Some(crate::tls::TlsInfo::from_native_tls(self.get_ref()))
+     }
+ }
+ 
+@@ -1035,6 +1019,7 @@ impl TlsInfoFactory for tokio_rustls::client::TlsStream<TokioIo<TokioIo<tokio::n
+         Some(crate::tls::TlsInfo {
+             peer_certificate,
+             version,
++            cipher: None,
+         })
+     }
+ }
+@@ -1057,6 +1042,7 @@ impl TlsInfoFactory
+         Some(crate::tls::TlsInfo {
+             peer_certificate,
+             version,
++            cipher: None,
+         })
+     }
+ }
+@@ -1085,16 +1071,8 @@ impl TlsInfoFactory for tokio::net::UnixStream {
+ #[cfg(unix)]
+ impl TlsInfoFactory for tokio_native_tls::TlsStream<TokioIo<TokioIo<tokio::net::UnixStream>>> {
+     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
+-        let peer_certificate = self
+-            .get_ref()
+-            .peer_certificate()
+-            .ok()
+-            .flatten()
+-            .and_then(|c| c.to_der().ok());
+-        Some(crate::tls::TlsInfo {
+-            peer_certificate,
+-            version: None,
+-        })
++        // Picacho patch 0001: the version and cipher suite too.
++        Some(crate::tls::TlsInfo::from_native_tls(self.get_ref()))
+     }
+ }
+ 
+@@ -1106,16 +1084,8 @@ impl TlsInfoFactory
+     >
+ {
+     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
+-        let peer_certificate = self
+-            .get_ref()
+-            .peer_certificate()
+-            .ok()
+-            .flatten()
+-            .and_then(|c| c.to_der().ok());
+-        Some(crate::tls::TlsInfo {
+-            peer_certificate,
+-            version: None,
+-        })
++        // Picacho patch 0001: the version and cipher suite too.
++        Some(crate::tls::TlsInfo::from_native_tls(self.get_ref()))
+     }
+ }
+ 
+@@ -1145,6 +1115,7 @@ impl TlsInfoFactory for tokio_rustls::client::TlsStream<TokioIo<TokioIo<tokio::n
+         Some(crate::tls::TlsInfo {
+             peer_certificate,
+             version,
++            cipher: None,
+         })
+     }
+ }
+@@ -1168,6 +1139,7 @@ impl TlsInfoFactory
+         Some(crate::tls::TlsInfo {
+             peer_certificate,
+             version,
++            cipher: None,
+         })
+     }
+ }
+@@ -1201,16 +1173,8 @@ impl TlsInfoFactory
+     >
+ {
+     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
+-        let peer_certificate = self
+-            .get_ref()
+-            .peer_certificate()
+-            .ok()
+-            .flatten()
+-            .and_then(|c| c.to_der().ok());
+-        Some(crate::tls::TlsInfo {
+-            peer_certificate,
+-            version: None,
+-        })
++        // Picacho patch 0001: the version and cipher suite too.
++        Some(crate::tls::TlsInfo::from_native_tls(self.get_ref()))
+     }
+ }
+ 
+@@ -1224,16 +1188,8 @@ impl TlsInfoFactory
+     >
+ {
+     fn tls_info(&self) -> Option<crate::tls::TlsInfo> {
+-        let peer_certificate = self
+-            .get_ref()
+-            .peer_certificate()
+-            .ok()
+-            .flatten()
+-            .and_then(|c| c.to_der().ok());
+-        Some(crate::tls::TlsInfo {
+-            peer_certificate,
+-            version: None,
+-        })
++        // Picacho patch 0001: the version and cipher suite too.
++        Some(crate::tls::TlsInfo::from_native_tls(self.get_ref()))
+     }
+ }
+ 
+@@ -1269,6 +1225,7 @@ impl TlsInfoFactory
+         Some(crate::tls::TlsInfo {
+             peer_certificate,
+             version,
++            cipher: None,
+         })
+     }
+ }
+@@ -1296,6 +1253,7 @@ impl TlsInfoFactory
+         Some(crate::tls::TlsInfo {
+             peer_certificate,
+             version,
++            cipher: None,
+         })
+     }
+ }
+diff --git a/src/tls.rs b/src/tls.rs
+index ce3c82d..59a7e06 100644
+--- a/src/tls.rs
++++ b/src/tls.rs
+@@ -790,6 +790,8 @@ impl ServerCertVerifier for IgnoreHostname {
+ pub struct TlsInfo {
+     pub(crate) peer_certificate: Option<Vec<u8>>,
+     pub(crate) version: Option<Version>,
++    // Picacho patch 0001: the cipher suite, where the backend says.
++    pub(crate) cipher: Option<String>,
+ }
+ 
+ impl TlsInfo {
+@@ -801,16 +803,48 @@ impl TlsInfo {
+     /// Get the TLS protocol version negotiated with the peer.
+     ///
+     /// Returns `None` if the TLS backend cannot report it. The `native-tls`
+-    /// backend never reports a version.
++    /// backend reports it through Picacho's patched native-tls (its patch
++    /// 0001, `negotiated_protocol`).
+     pub fn version(&self) -> Option<Version> {
+         self.version
+     }
++
++    /// Picacho patch 0001: the cipher suite negotiated with the peer, by the
++    /// name the TLS backend gives it; `None` if it cannot report it.
++    pub fn cipher(&self) -> Option<&str> {
++        self.cipher.as_deref()
++    }
++
++    /// Picacho patch 0001: what a native-tls connection says of itself.
++    #[cfg(feature = "__native-tls")]
++    pub(crate) fn from_native_tls<S: std::io::Read + std::io::Write>(
++        stream: &native_tls_crate::TlsStream<S>,
++    ) -> Self {
++        let peer_certificate = stream
++            .peer_certificate()
++            .ok()
++            .flatten()
++            .and_then(|c| c.to_der().ok());
++        let version = match stream.negotiated_protocol().ok().flatten() {
++            Some(native_tls_crate::Protocol::Tlsv10) => Some(Version::TLS_1_0),
++            Some(native_tls_crate::Protocol::Tlsv11) => Some(Version::TLS_1_1),
++            Some(native_tls_crate::Protocol::Tlsv12) => Some(Version::TLS_1_2),
++            Some(native_tls_crate::Protocol::Tlsv13) => Some(Version::TLS_1_3),
++            _ => None,
++        };
++        TlsInfo {
++            peer_certificate,
++            version,
++            cipher: stream.negotiated_cipher().ok().flatten(),
++        }
++    }
+ }
+ 
+ impl std::fmt::Debug for TlsInfo {
+     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+         f.debug_struct("TlsInfo")
+             .field("version", &self.version)
++            .field("cipher", &self.cipher)
+             .finish()
+     }
+ }

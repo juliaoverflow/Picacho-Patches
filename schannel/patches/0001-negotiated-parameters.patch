@@ -1,0 +1,83 @@
+Picacho patch 0001: TlsStream::negotiated_protocol and TlsStream::negotiated_cipher_suite ask SChannel which protocol version (SECPKG_ATTR_CONNECTION_INFO) and cipher suite (SECPKG_ATTR_CIPHER_INFO) a connection's handshake settled on, for native-tls's patch 0001.
+
+diff --git a/src/security_context.rs b/src/security_context.rs
+index e5153b3..10990e4 100644
+--- a/src/security_context.rs
++++ b/src/security_context.rs
+@@ -118,6 +118,29 @@ impl SecurityContext {
+         unsafe { self.attribute(Identity::SECPKG_ATTR_STREAM_SIZES) }
+     }
+ 
++    // Picacho patch 0001: the protocol and cipher suite negotiated.
++    pub fn connection_info(&self) -> io::Result<Identity::SecPkgContext_ConnectionInfo> {
++        unsafe { self.attribute(Identity::SECPKG_ATTR_CONNECTION_INFO) }
++    }
++
++    // Picacho patch 0001: SECPKG_ATTR_CIPHER_INFO (Windows Vista and
++    // later) asks for the structure's version to be set before the call.
++    pub fn cipher_info(&self) -> io::Result<Identity::SecPkgContext_CipherInfo> {
++        unsafe {
++            let mut value: Identity::SecPkgContext_CipherInfo = mem::zeroed();
++            value.dwVersion = Identity::SECPKGCONTEXT_CIPHERINFO_V1;
++            let status = Identity::QueryContextAttributesW(
++                &self.0,
++                Identity::SECPKG_ATTR_CIPHER_INFO,
++                &mut value as *mut _ as *mut _,
++            );
++            match status {
++                Foundation::SEC_E_OK => Ok(value),
++                err => Err(io::Error::from_raw_os_error(err)),
++            }
++        }
++    }
++
+     pub fn remote_cert(&self) -> io::Result<CertContext> {
+         unsafe {
+             self.attribute(Identity::SECPKG_ATTR_REMOTE_CERT_CONTEXT)
+diff --git a/src/tls_stream.rs b/src/tls_stream.rs
+index ce591f2..f622212 100644
+--- a/src/tls_stream.rs
++++ b/src/tls_stream.rs
+@@ -385,6 +385,42 @@ where
+         ))
+     }
+ 
++    /// Picacho patch 0001: the protocol negotiated
++    /// (`SecPkgContext_ConnectionInfo::dwProtocol`, client or server);
++    /// `None` where it is none of `Protocol`'s.
++    pub fn negotiated_protocol(&self) -> io::Result<Option<crate::schannel_cred::Protocol>> {
++        use crate::schannel_cred::Protocol;
++        let flags = self.context.connection_info()?.dwProtocol;
++        let has = |client: u32, server: u32| flags & (client | server) != 0;
++        Ok(
++            if has(Identity::SP_PROT_TLS1_3_CLIENT, Identity::SP_PROT_TLS1_3_SERVER) {
++                Some(Protocol::Tls13)
++            } else if has(Identity::SP_PROT_TLS1_2_CLIENT, Identity::SP_PROT_TLS1_2_SERVER) {
++                Some(Protocol::Tls12)
++            } else if has(Identity::SP_PROT_TLS1_1_CLIENT, Identity::SP_PROT_TLS1_1_SERVER) {
++                Some(Protocol::Tls11)
++            } else if has(Identity::SP_PROT_TLS1_0_CLIENT, Identity::SP_PROT_TLS1_0_SERVER) {
++                Some(Protocol::Tls10)
++            } else if has(Identity::SP_PROT_SSL3_CLIENT, Identity::SP_PROT_SSL3_SERVER) {
++                Some(Protocol::Ssl3)
++            } else {
++                None
++            },
++        )
++    }
++
++    /// Picacho patch 0001: the cipher suite negotiated, by the name
++    /// SChannel gives it (`SecPkgContext_CipherInfo::szCipherSuite`, the
++    /// IANA name such as `TLS_AES_256_GCM_SHA384`); `None` where it gives
++    /// none.
++    pub fn negotiated_cipher_suite(&self) -> io::Result<Option<String>> {
++        let info = self.context.cipher_info()?;
++        let name = &info.szCipherSuite;
++        let len = name.iter().position(|c| *c == 0).unwrap_or(name.len());
++        let name = String::from_utf16_lossy(&name[..len]);
++        Ok(if name.is_empty() { None } else { Some(name) })
++    }
++
+     /// Returns whether or not the session was resumed.
+     pub fn session_resumed(&self) -> io::Result<bool> {
+         let session_info = self.context.session_info()?;

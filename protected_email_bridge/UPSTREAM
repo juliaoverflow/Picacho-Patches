@@ -1,0 +1,3 @@
+url=https://github.com/pinaltech/Protected-Email-Bridge
+commit=57ea63b135108e5a87e71ff7ef82763c95b92cda
+paths=Cargo.toml src README.md LICENSE

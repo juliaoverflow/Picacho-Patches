@@ -1,0 +1,131 @@
+No compiler warnings: u32::MAX for the deprecated u32::max_value(), the elided lifetimes of returned borrows written as '_, and CertChain's context, kept only to keep the chain alive, marked as such.
+
+diff --git a/src/cert_chain.rs b/src/cert_chain.rs
+index 9a2f740..4192ae3 100644
+--- a/src/cert_chain.rs
++++ b/src/cert_chain.rs
+@@ -58,7 +58,7 @@ impl CertChainContext {
+     }
+ 
+     /// Return an iterator over all certificate chains in this context
+-    pub fn chains(&self) -> CertificateChains {
++    pub fn chains(&self) -> CertificateChains<'_> {
+         CertificateChains {
+             context: self,
+             idx: 0,
+@@ -67,7 +67,12 @@ impl CertChainContext {
+ }
+ 
+ /// A (simple) certificate chain
+-pub struct CertChain(*mut Cryptography::CERT_SIMPLE_CHAIN, CertChainContext);
++pub struct CertChain(
++    *mut Cryptography::CERT_SIMPLE_CHAIN,
++    // Picacho patch 0002: never read, but keeps the chain context (and
++    // so the chain the pointer is into) alive.
++    #[allow(dead_code)] CertChainContext,
++);
+ 
+ impl CertChain {
+     /// Returns the number of certificates in the chain
+@@ -98,7 +103,7 @@ impl CertChain {
+     }
+ 
+     /// Return an iterator over all certificates in this chain
+-    pub fn certificates(&self) -> Certificates {
++    pub fn certificates(&self) -> Certificates<'_> {
+         Certificates {
+             chain: self,
+             idx: 0,
+diff --git a/src/cert_context.rs b/src/cert_context.rs
+index 191c4ea..40ca195 100644
+--- a/src/cert_context.rs
++++ b/src/cert_context.rs
+@@ -149,7 +149,7 @@ impl CertContext {
+     /// Decodes a PEM-formatted X509 certificate.
+     pub fn from_pem(pem: &str) -> io::Result<CertContext> {
+         unsafe {
+-            assert!(pem.len() <= u32::max_value() as usize);
++            assert!(pem.len() <= u32::MAX as usize);
+ 
+             let mut len = 0;
+             let ok = Cryptography::CryptStringToBinaryA(
+@@ -296,7 +296,7 @@ impl CertContext {
+     }
+ 
+     /// Returns a builder used to acquire the private key corresponding to this certificate.
+-    pub fn private_key(&self) -> AcquirePrivateKeyOptions {
++    pub fn private_key(&self) -> AcquirePrivateKeyOptions<'_> {
+         AcquirePrivateKeyOptions {
+             cert: self,
+             flags: 0,
+@@ -317,7 +317,7 @@ impl CertContext {
+     }
+ 
+     /// Returns a builder used to set the private key associated with this certificate.
+-    pub fn set_key_prov_info(&self) -> SetKeyProvInfo {
++    pub fn set_key_prov_info(&self) -> SetKeyProvInfo<'_> {
+         SetKeyProvInfo {
+             cert: self,
+             container: None,
+diff --git a/src/cert_store.rs b/src/cert_store.rs
+index 7c9e04a..84dab49 100644
+--- a/src/cert_store.rs
++++ b/src/cert_store.rs
+@@ -146,7 +146,7 @@ impl CertStore {
+     }
+ 
+     /// Returns an iterator over the certificates in this certificate store.
+-    pub fn certs(&self) -> Certs {
++    pub fn certs(&self) -> Certs<'_> {
+         Certs {
+             store: self,
+             cur: None,
+@@ -376,7 +376,7 @@ impl PfxImportOptions {
+     pub fn import(&self, data: &[u8]) -> io::Result<CertStore> {
+         unsafe {
+             let blob = Cryptography::CRYPT_INTEGER_BLOB {
+-                cbData: cmp::min(data.len(), u32::max_value() as usize) as u32,
++                cbData: cmp::min(data.len(), u32::MAX as usize) as u32,
+                 pbData: data.as_ptr() as *mut _,
+             };
+             let password = self.password.as_ref().map_or(ptr::null(), |p| p.as_ptr());
+diff --git a/src/crypt_prov.rs b/src/crypt_prov.rs
+index 5c383ba..983abcc 100644
+--- a/src/crypt_prov.rs
++++ b/src/crypt_prov.rs
+@@ -25,7 +25,7 @@ inner!(CryptProv, Cryptography::HCRYPTPROV_OR_NCRYPT_KEY_HANDLE);
+ 
+ impl CryptProv {
+     /// Imports a key into this provider.
+-    pub fn import(&mut self) -> ImportOptions {
++    pub fn import(&mut self) -> ImportOptions<'_> {
+         ImportOptions {
+             prov: self,
+             flags: 0,
+@@ -185,7 +185,7 @@ impl<'a> ImportOptions<'a> {
+     /// Imports a DER-encoded PKCS1 private key.
+     pub fn import(&mut self, der: &[u8]) -> io::Result<CryptKey> {
+         unsafe {
+-            assert!(der.len() <= u32::max_value() as usize);
++            assert!(der.len() <= u32::MAX as usize);
+             let mut buf = ptr::null_mut();
+             let mut len = 0;
+             let res = Cryptography::CryptDecodeObjectEx(
+@@ -217,7 +217,7 @@ impl<'a> ImportOptions<'a> {
+     /// Imports a DER-encoded PKCS8 private key.
+     pub fn import_pkcs8(&mut self, der: &[u8]) -> io::Result<CryptKey> {
+         unsafe {
+-            assert!(der.len() <= u32::max_value() as usize);
++            assert!(der.len() <= u32::MAX as usize);
+ 
+             // Decode the der format into a CRYPT_PRIVATE_KEY_INFO struct
+             let mut buf = ptr::null_mut();
+@@ -264,7 +264,7 @@ impl<'a> ImportOptions<'a> {
+             ));
+         }
+         unsafe {
+-            assert!(pem.len() <= u32::max_value() as usize);
++            assert!(pem.len() <= u32::MAX as usize);
+ 
+             // Decode the pem wrapper before passing it to import_pkcs8
+             // Call once first to figure out the necessary buffer size

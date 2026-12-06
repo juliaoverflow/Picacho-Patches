@@ -1,0 +1,170 @@
+Picacho patch 0001: TlsStream::negotiated_protocol and TlsStream::negotiated_cipher say which TLS version and cipher suite a connection's handshake settled on, on every backend (OpenSSL, Secure Transport, SChannel through schannel's patch 0001), for Settings → Diagnostics.
+
+diff --git a/src/imp/openssl.rs b/src/imp/openssl.rs
+index 8595008..0f7786f 100644
+--- a/src/imp/openssl.rs
++++ b/src/imp/openssl.rs
+@@ -464,6 +464,28 @@ impl<S: io::Read + io::Write> TlsStream<S> {
+             .map(|alpn| alpn.to_vec()))
+     }
+ 
++    // Picacho patch 0001: the protocol version and cipher suite negotiated.
++    pub fn negotiated_protocol(&self) -> Result<Option<Protocol>, Error> {
++        use openssl::ssl::SslVersion;
++        Ok(match self.0.ssl().version2() {
++            Some(SslVersion::SSL3) => Some(Protocol::Sslv3),
++            Some(SslVersion::TLS1) => Some(Protocol::Tlsv10),
++            Some(SslVersion::TLS1_1) => Some(Protocol::Tlsv11),
++            Some(SslVersion::TLS1_2) => Some(Protocol::Tlsv12),
++            Some(SslVersion::TLS1_3) => Some(Protocol::Tlsv13),
++            _ => None,
++        })
++    }
++
++    pub fn negotiated_cipher(&self) -> Result<Option<String>, Error> {
++        Ok(self
++            .0
++            .ssl()
++            .current_cipher()
++            .map(|cipher| cipher.name().to_owned())
++            .filter(|name| !name.is_empty() && name != "(NONE)"))
++    }
++
+     pub fn tls_server_end_point(&self) -> Result<Option<Vec<u8>>, Error> {
+         let cert = if self.0.ssl().is_server() {
+             self.0.ssl().certificate().map(|x| x.to_owned())
+diff --git a/src/imp/schannel.rs b/src/imp/schannel.rs
+index 4e3dddd..fc77c60 100644
+--- a/src/imp/schannel.rs
++++ b/src/imp/schannel.rs
+@@ -408,6 +408,26 @@ impl<S: io::Read + io::Write> TlsStream<S> {
+         Ok(self.0.negotiated_application_protocol()?)
+     }
+ 
++    // Picacho patch 0001: the protocol version and cipher suite negotiated
++    // (schannel's patch 0001 asks SChannel for them).
++    pub fn negotiated_protocol(&self) -> Result<Option<crate::Protocol>, Error> {
++        Ok(self
++            .0
++            .negotiated_protocol()?
++            .and_then(|protocol| match protocol {
++                Protocol::Ssl3 => Some(crate::Protocol::Sslv3),
++                Protocol::Tls10 => Some(crate::Protocol::Tlsv10),
++                Protocol::Tls11 => Some(crate::Protocol::Tlsv11),
++                Protocol::Tls12 => Some(crate::Protocol::Tlsv12),
++                Protocol::Tls13 => Some(crate::Protocol::Tlsv13),
++                _ => None,
++            }))
++    }
++
++    pub fn negotiated_cipher(&self) -> Result<Option<String>, Error> {
++        Ok(self.0.negotiated_cipher_suite()?)
++    }
++
+     pub fn tls_server_end_point(&self) -> Result<Option<Vec<u8>>, Error> {
+         let cert = if self.0.is_server() {
+             self.0.certificate()
+diff --git a/src/imp/security_framework.rs b/src/imp/security_framework.rs
+index 23d7b1a..5307d23 100644
+--- a/src/imp/security_framework.rs
++++ b/src/imp/security_framework.rs
+@@ -30,6 +30,39 @@ use security_framework::os::macos::keychain::{self, KeychainSettings, SecKeychai
+ 
+ use crate::{Protocol, TlsAcceptorBuilder, TlsConnectorBuilder};
+ 
++/// Picacho patch 0001: the IANA names of the cipher suites Secure
++/// Transport negotiates (its numbers are IANA's; the TLS Cipher Suites
++/// registry), for `TlsStream::negotiated_cipher`.
++fn cipher_suite_name(suite: u16) -> Option<&'static str> {
++    Some(match suite {
++        0x1301 => "TLS_AES_128_GCM_SHA256",
++        0x1302 => "TLS_AES_256_GCM_SHA384",
++        0x1303 => "TLS_CHACHA20_POLY1305_SHA256",
++        0xC02B => "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
++        0xC02C => "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
++        0xC02F => "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
++        0xC030 => "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
++        0xCCA8 => "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
++        0xCCA9 => "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
++        0xC023 => "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256",
++        0xC024 => "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384",
++        0xC027 => "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256",
++        0xC028 => "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384",
++        0xC009 => "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA",
++        0xC00A => "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA",
++        0xC013 => "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA",
++        0xC014 => "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA",
++        0x009C => "TLS_RSA_WITH_AES_128_GCM_SHA256",
++        0x009D => "TLS_RSA_WITH_AES_256_GCM_SHA384",
++        0x003C => "TLS_RSA_WITH_AES_128_CBC_SHA256",
++        0x003D => "TLS_RSA_WITH_AES_256_CBC_SHA256",
++        0x002F => "TLS_RSA_WITH_AES_128_CBC_SHA",
++        0x0035 => "TLS_RSA_WITH_AES_256_CBC_SHA",
++        0x000A => "TLS_RSA_WITH_3DES_EDE_CBC_SHA",
++        _ => return None,
++    })
++}
++
+ #[cfg(target_os = "macos")]
+ static SET_AT_EXIT: Once = Once::new();
+ 
+@@ -484,6 +517,32 @@ impl<S: io::Read + io::Write> TlsStream<S> {
+         Ok(trust.certificate_at_index(0).map(Certificate))
+     }
+ 
++    // Picacho patch 0001: the protocol version and cipher suite negotiated.
++    pub fn negotiated_protocol(&self) -> Result<Option<Protocol>, Error> {
++        let version = self.stream.context().negotiated_protocol_version()?;
++        Ok(if version == SslProtocol::SSL3 {
++            Some(Protocol::Sslv3)
++        } else if version == SslProtocol::TLS1 {
++            Some(Protocol::Tlsv10)
++        } else if version == SslProtocol::TLS11 {
++            Some(Protocol::Tlsv11)
++        } else if version == SslProtocol::TLS12 {
++            Some(Protocol::Tlsv12)
++        } else if version == SslProtocol::TLS13 {
++            Some(Protocol::Tlsv13)
++        } else {
++            None
++        })
++    }
++
++    pub fn negotiated_cipher(&self) -> Result<Option<String>, Error> {
++        let suite = self.stream.context().negotiated_cipher()?.to_raw();
++        Ok(Some(match cipher_suite_name(suite) {
++            Some(name) => name.to_owned(),
++            None => format!("0x{suite:04X}"),
++        }))
++    }
++
+     #[cfg(feature = "alpn")]
+     pub fn negotiated_alpn(&self) -> Result<Option<Vec<u8>>, Error> {
+         match self.stream.context().alpn_protocols() {
+diff --git a/src/lib.rs b/src/lib.rs
+index abc6f14..f7df75f 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -702,6 +702,22 @@ impl<S: io::Read + io::Write> TlsStream<S> {
+         Ok(self.0.negotiated_alpn()?)
+     }
+ 
++    /// Picacho patch 0001: the protocol version the handshake settled on;
++    /// `None` where the platform doesn't say, or names one this crate has
++    /// no `Protocol` for.
++    pub fn negotiated_protocol(&self) -> Result<Option<Protocol>> {
++        Ok(self.0.negotiated_protocol()?)
++    }
++
++    /// Picacho patch 0001: the cipher suite the handshake settled on, by
++    /// the name the platform's TLS library gives it (OpenSSL's own names,
++    /// such as `ECDHE-RSA-AES128-GCM-SHA256`; IANA's on Windows and Apple
++    /// platforms, such as `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`, or the
++    /// suite's number in hex where Apple's isn't one this crate knows).
++    pub fn negotiated_cipher(&self) -> Result<Option<String>> {
++        Ok(self.0.negotiated_cipher()?)
++    }
++
+     /// Shuts down the TLS session.
+     pub fn shutdown(&mut self) -> io::Result<()> {
+         self.0.shutdown()?;

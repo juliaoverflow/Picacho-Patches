@@ -1,0 +1,54 @@
+Images over hayro_syntax::limits' pixel limit (by their dictionary's size, and by the size decoded with samples beyond four a pixel counted as more pixels) aren't decoded: buffers are sized from these before any data is read.
+
+diff --git a/src/x_object/decode/mod.rs b/src/x_object/decode/mod.rs
+index 827db88..942ce7c 100644
+--- a/src/x_object/decode/mod.rs
++++ b/src/x_object/decode/mod.rs
+@@ -94,6 +94,18 @@ fn decode_context<'a>(
+         .or(dict_bpc)
+         .unwrap_or(fallback_bpc);
+ 
++    // The size decoded may differ from the dictionary's (a JPEG's own), and
++    // samples beyond four a pixel take more memory: within the limit
++    // images are held to, as buffers are sized from these.
++    if !hayro_syntax::limits::image_samples_allowed(
++        width,
++        height,
++        color_space.num_components() as usize,
++    ) {
++        (obj.warning_sink)(InterpreterWarning::ImageDecodeFailure);
++        return None;
++    }
++
+     let decode_arr = dict
+         .get::<Array<'_>>(D)
+         .or_else(|| dict.get::<Array<'_>>(DECODE))
+diff --git a/src/x_object/image.rs b/src/x_object/image.rs
+index 018ea58..5b9ee53 100644
+--- a/src/x_object/image.rs
++++ b/src/x_object/image.rs
+@@ -6,7 +6,9 @@ use crate::color::ColorSpace;
+ use crate::context::Context;
+ use crate::device::Device;
+ use crate::interpret::state::ActiveTransferFunction;
+-use crate::{BlendMode, CacheKey, Image, ImageDrawProps, RasterImage, StencilImage};
++use crate::{
++    BlendMode, CacheKey, Image, ImageDrawProps, InterpreterWarning, RasterImage, StencilImage,
++};
+ use hayro_syntax::object::dict::keys::*;
+ use hayro_syntax::object::{Name, Object, Stream};
+ use kurbo::Affine;
+@@ -115,6 +117,13 @@ impl<'a> ImageXObject<'a> {
+             return None;
+         }
+ 
++        // Within the limit images are held to, before anything is decoded:
++        // buffers are sized from these.
++        if !hayro_syntax::limits::image_allowed(width, height) {
++            (warning_sink)(InterpreterWarning::ImageDecodeFailure);
++            return None;
++        }
++
+         Some(Self {
+             width,
+             cache: cache.clone(),
