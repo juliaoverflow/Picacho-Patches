@@ -1,22 +1,40 @@
-Picacho patch 0001: TlsStream::negotiated_protocol and TlsStream::negotiated_cipher say which TLS version and cipher suite a connection's handshake settled on, on every backend (OpenSSL, Secure Transport, SChannel through schannel's patch 0001), for Settings → Diagnostics.
+Picacho patch 0001: TlsStream::negotiated_protocol and TlsStream::negotiated_cipher say which TLS version and cipher suite a connection's handshake settled on, on every backend (OpenSSL, by SSL_get_version's name so any OpenSSL or LibreSSL builds; Secure Transport, whose suite numbers are u32 on Intel Macs; SChannel through schannel's patch 0001), for Settings → Diagnostics. Cargo.lock takes schannel 0.1.30, the release schannel's patch is made for.
 
+diff --git a/Cargo.lock b/Cargo.lock
+index 933227c..b2a8d81 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -369,9 +369,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "schannel"
+-version = "0.1.28"
++version = "0.1.30"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "891d81b926048e76efe18581bf793546b4c0eaf8448d72be8de2bbee5fd166e1"
++checksum = "9cb23c424d8ee841bb4d813677ca237e2a610067d594fec130f87d6093495ab5"
+ dependencies = [
+  "windows-sys",
+ ]
 diff --git a/src/imp/openssl.rs b/src/imp/openssl.rs
-index 8595008..0f7786f 100644
+index 8595008..7196e39 100644
 --- a/src/imp/openssl.rs
 +++ b/src/imp/openssl.rs
-@@ -464,6 +464,28 @@ impl<S: io::Read + io::Write> TlsStream<S> {
+@@ -464,6 +464,30 @@ impl<S: io::Read + io::Write> TlsStream<S> {
              .map(|alpn| alpn.to_vec()))
      }
  
 +    // Picacho patch 0001: the protocol version and cipher suite negotiated.
++    // By SSL_get_version's name rather than `SslVersion`, whose `TLS1_3`
++    // only exists when built against OpenSSL 1.1.1 or later: this builds
++    // against every OpenSSL and LibreSSL the crate supports.
 +    pub fn negotiated_protocol(&self) -> Result<Option<Protocol>, Error> {
-+        use openssl::ssl::SslVersion;
-+        Ok(match self.0.ssl().version2() {
-+            Some(SslVersion::SSL3) => Some(Protocol::Sslv3),
-+            Some(SslVersion::TLS1) => Some(Protocol::Tlsv10),
-+            Some(SslVersion::TLS1_1) => Some(Protocol::Tlsv11),
-+            Some(SslVersion::TLS1_2) => Some(Protocol::Tlsv12),
-+            Some(SslVersion::TLS1_3) => Some(Protocol::Tlsv13),
++        Ok(match self.0.ssl().version_str() {
++            "SSLv3" => Some(Protocol::Sslv3),
++            "TLSv1" => Some(Protocol::Tlsv10),
++            "TLSv1.1" => Some(Protocol::Tlsv11),
++            "TLSv1.2" => Some(Protocol::Tlsv12),
++            "TLSv1.3" => Some(Protocol::Tlsv13),
 +            _ => None,
 +        })
 +    }
@@ -65,7 +83,7 @@ index 4e3dddd..fc77c60 100644
          let cert = if self.0.is_server() {
              self.0.certificate()
 diff --git a/src/imp/security_framework.rs b/src/imp/security_framework.rs
-index 23d7b1a..5307d23 100644
+index 23d7b1a..daaea1e 100644
 --- a/src/imp/security_framework.rs
 +++ b/src/imp/security_framework.rs
 @@ -30,6 +30,39 @@ use security_framework::os::macos::keychain::{self, KeychainSettings, SecKeychai
@@ -108,7 +126,7 @@ index 23d7b1a..5307d23 100644
  #[cfg(target_os = "macos")]
  static SET_AT_EXIT: Once = Once::new();
  
-@@ -484,6 +517,32 @@ impl<S: io::Read + io::Write> TlsStream<S> {
+@@ -484,6 +517,36 @@ impl<S: io::Read + io::Write> TlsStream<S> {
          Ok(trust.certificate_at_index(0).map(Certificate))
      }
  
@@ -131,8 +149,12 @@ index 23d7b1a..5307d23 100644
 +    }
 +
 +    pub fn negotiated_cipher(&self) -> Result<Option<String>, Error> {
++        // `SSLCipherSuite` is a u32 on Intel Macs and a u16 elsewhere; IANA's
++        // numbers fit in 16 bits.
 +        let suite = self.stream.context().negotiated_cipher()?.to_raw();
-+        Ok(Some(match cipher_suite_name(suite) {
++        #[allow(clippy::useless_conversion)]
++        let name = u16::try_from(suite).ok().and_then(cipher_suite_name);
++        Ok(Some(match name {
 +            Some(name) => name.to_owned(),
 +            None => format!("0x{suite:04X}"),
 +        }))

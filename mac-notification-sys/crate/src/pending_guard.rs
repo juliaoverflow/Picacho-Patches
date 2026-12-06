@@ -57,24 +57,30 @@ pub(crate) fn pending() -> &'static Mutex<HashMap<[u8; 16], Arc<PendingEntry>>> 
     &PENDING
 }
 
-/// The most notifications whose handlers are kept at once. A notification
-/// the system drops without telling (it left Notification Center, or the
-/// person cleared it) never calls back, so its handler would otherwise stay
+/// The most notifications whose handlers are kept at once, of those shown
+/// now and, separately, of those scheduled for later. A notification the
+/// system drops without telling (it left Notification Center, or the person
+/// cleared it) never calls back, so its handler would otherwise stay
 /// forever; past this many, the oldest are forgotten (their notifications
-/// still show, and a click on one does nothing).
+/// still show, and a click on one does nothing). Scheduled notifications
+/// keep their own count, so that many shown now don't forget the handlers
+/// of those still to come.
 pub const MAX_HANDLERS: usize = 1024;
 
 /// The ids of notifications sent with handlers, oldest first (at most
-/// `MAX_HANDLERS`): which to forget when another is sent.
-static HANDLER_ORDER: LazyLock<Mutex<VecDeque<[u8; 16]>>> =
-    LazyLock::new(|| Mutex::new(VecDeque::new()));
+/// `MAX_HANDLERS`): which to forget when another is sent. Those shown now,
+/// then those scheduled.
+static HANDLER_ORDER: LazyLock<Mutex<[VecDeque<[u8; 16]>; 2]>> =
+    LazyLock::new(|| Mutex::new([VecDeque::new(), VecDeque::new()]));
 
-/// Records `id` as sent with a handler, forgetting the oldest past
-/// `MAX_HANDLERS`. Entries already answered are gone from `PENDING`; their
-/// ids leave this queue in turn.
-pub(crate) fn remember_handler(id: [u8; 16]) {
+/// Records `id` as sent with a handler (`scheduled` for later, or shown
+/// now), forgetting the oldest of its kind past `MAX_HANDLERS`. Entries
+/// already answered are gone from `PENDING`; their ids leave this queue in
+/// turn.
+pub(crate) fn remember_handler(id: [u8; 16], scheduled: bool) {
     let evicted: Vec<[u8; 16]> = {
-        let mut order = HANDLER_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        let mut orders = HANDLER_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        let order = &mut orders[usize::from(scheduled)];
         order.push_back(id);
         let excess = order.len().saturating_sub(MAX_HANDLERS);
         order.drain(..excess).collect()
@@ -94,13 +100,61 @@ pub(crate) fn remember_handler(id: [u8; 16]) {
     drop(dropped);
 }
 
-/// How many notifications' handlers are kept (for tests).
+/// How many notifications' handlers are kept, of those shown now or
+/// scheduled (for tests).
 #[cfg(test)]
-pub(crate) fn remembered_handlers() -> usize {
-    HANDLER_ORDER
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .len()
+pub(crate) fn remembered_handlers(scheduled: bool) -> usize {
+    HANDLER_ORDER.lock().unwrap_or_else(|e| e.into_inner())[usize::from(scheduled)].len()
+}
+
+/// Calls `handler` with `response` on the main queue's next turn, once the
+/// notification center's callback (on the main thread) has returned. A
+/// panic in the handler is caught: it would otherwise unwind into libdispatch.
+///
+/// Tests call it at once: nothing drains the main queue under the test
+/// harness.
+pub(crate) fn call_later(handler: Handler, response: NotificationResponse) {
+    #[cfg(not(test))]
+    {
+        use std::ffi::c_void;
+
+        /// libdispatch's queue type, only pointed to.
+        #[repr(C)]
+        struct DispatchQueue {
+            _opaque: [u8; 0],
+        }
+
+        unsafe extern "C" {
+            /// The main queue (`dispatch_get_main_queue()` is a macro for
+            /// its address). libdispatch is part of libSystem.
+            static _dispatch_main_q: DispatchQueue;
+            fn dispatch_async_f(
+                queue: *const DispatchQueue,
+                context: *mut c_void,
+                work: extern "C" fn(*mut c_void),
+            );
+        }
+
+        type Job = (Handler, NotificationResponse);
+
+        extern "C" fn run(context: *mut c_void) {
+            // Safety: `context` is the `Box<Job>` leaked below, run once.
+            let job = unsafe { Box::from_raw(context.cast::<Job>()) };
+            let (handler, response) = *job;
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || handler(response)))
+                .is_err()
+            {
+                log::error!("a notification handler panicked");
+            }
+        }
+
+        let job: *mut Job = Box::into_raw(Box::new((handler, response)));
+        // Safety: the main queue lives as long as the process; `run` takes
+        // the job back exactly once.
+        unsafe { dispatch_async_f(&raw const _dispatch_main_q, job.cast(), run) };
+    }
+    #[cfg(test)]
+    handler(response);
 }
 
 /// RAII guard — removes the `PENDING` entry for `id` on drop.

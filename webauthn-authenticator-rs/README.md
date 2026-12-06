@@ -33,7 +33,8 @@ request extensions and reads none back.
   key-agreement key, the salts encrypted with the shared secret and their
   MAC, and the PIN/UV protocol unless it is one), whose output is decrypted
   into `HmacSecretOutput` (zeroized on drop), with the credential that
-  answered and whether the user was verified (the `UV` flag, which on CTAP
+  answered (an answer naming one that wasn't asked for is
+  `InvalidAssertion`) and whether the user was verified (the `UV` flag, which on CTAP
   2.1 authenticators chooses the secret used).
 
 With `verify`, the user is verified through the same PIN/UV token logic as

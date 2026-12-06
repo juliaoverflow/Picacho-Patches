@@ -374,7 +374,7 @@ impl<T: Token, U: UiCallback> Ctap20Authenticator<'_, T, U> {
             input.insert(Value::Integer(4), Value::Integer(protocol.into()));
         }
 
-        let only = (credentials.len() == 1).then(|| credentials[0].clone());
+        let asked = credentials.clone();
         let request = ExtendedGetAssertion {
             request: GetAssertionRequest {
                 rp_id,
@@ -395,11 +395,14 @@ impl<T: Token, U: UiCallback> Ctap20Authenticator<'_, T, U> {
         };
         let ret = self.token.transmit(request, ui).await?;
         // The credential may go unsaid when only one was allowed (§6.2).
-        let credential_id = ret
-            .credential
-            .map(|c| c.id)
-            .or(only)
-            .ok_or(WebauthnCError::Cbor)?;
+        // One named must be one asked for: the caller picks what to unwrap
+        // by it.
+        let credential_id = match ret.credential.map(|c| c.id) {
+            Some(id) if asked.contains(&id) => id,
+            Some(_) => return Err(WebauthnCError::InvalidAssertion),
+            None if asked.len() == 1 => asked[0].clone(),
+            None => return Err(WebauthnCError::Cbor),
+        };
         let auth_data = ret.auth_data.ok_or(WebauthnCError::Cbor)?;
         let parsed = parse_auth_data(&auth_data)?;
         let Some(Value::Bytes(encrypted)) = parsed
@@ -476,6 +479,8 @@ mod tests {
         key: Mutex<Option<PinUvPlatformInterface>>,
         cred: Mutex<Option<Credential>>,
         seen: Mutex<Vec<u8>>,
+        /// Answers naming this credential rather than the one it has.
+        names: Mutex<Option<Vec<u8>>>,
     }
 
     impl Emulated {
@@ -485,6 +490,7 @@ mod tests {
                 key: Mutex::new(None),
                 cred: Mutex::new(None),
                 seen: Mutex::new(vec![]),
+                names: Mutex::new(None),
             }
         }
         fn iface(&self) -> PinUvPlatformInterface {
@@ -661,7 +667,9 @@ mod tests {
                         (0x03, Value::Bytes(vec![0; 70])),
                     ]);
                     // Named unless it was the only one allowed (§6.2).
-                    if allow.len() > 1 {
+                    let named = self.names.lock().unwrap().clone();
+                    if allow.len() > 1 || named.is_some() {
+                        let id = named.unwrap_or(id);
                         answer.insert(
                             0x01,
                             Value::Map(BTreeMap::from([
@@ -751,6 +759,18 @@ mod tests {
                 crate::error::CtapError::Ctap2NoCredentials
             ))
         ));
+        // An answer naming a credential that wasn't asked for is refused:
+        // the caller picks what to unwrap by the credential named.
+        *auth.token.names.lock().unwrap() = Some(vec![5; 16]);
+        let stray = futures::executor::block_on(auth.get_hmac_secret(
+            vec![0; 32],
+            "app:test".into(),
+            vec![vec![1; 16], vec![7u8; 48]],
+            &salt1,
+            None,
+            false,
+        ));
+        assert!(matches!(stray, Err(WebauthnCError::InvalidAssertion)));
     }
 
     #[test]

@@ -127,7 +127,10 @@ Outlook sends -1 for a count it doesn't know. It does this when it
 describes a multipart message as a single part, as in
 `("multipart" "byteranges" ("boundary" "…") NIL NIL "7BIT" -1 NIL NIL NIL NIL)`.
 RFC 3501's `number` is unsigned, so the whole FETCH response was rejected
-and the message couldn't be described.
+and the message couldn't be described. Only `-1` is read this way; other
+negative numbers are still refused. A 0 can therefore mean "unknown": code
+that sizes downloads from `octets` or `lines` must not take it for an empty
+part (Picacho reads neither).
 
 Remove these patches when Picacho moves to an `imap`/`imap-proto` release that
 parses this data.

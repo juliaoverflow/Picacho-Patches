@@ -94,7 +94,7 @@ index 3d09d77..d7cbc23 100644
 +    }
  }
 diff --git a/src/util.rs b/src/util.rs
-index 247e5ca..7917ce8 100644
+index 247e5ca..b2e382c 100644
 --- a/src/util.rs
 +++ b/src/util.rs
 @@ -176,19 +176,51 @@ pub(crate) fn parse_svg(
@@ -152,7 +152,7 @@ index 247e5ca..7917ce8 100644
              }),
          },
          ..Default::default()
-@@ -196,6 +228,30 @@ pub(crate) fn parse_svg(
+@@ -196,6 +228,39 @@ pub(crate) fn parse_svg(
      crate::node::SvgImageData::from_data(source, &options)
  }
  
@@ -172,18 +172,27 @@ index 247e5ca..7917ce8 100644
 +#[cfg(feature = "svg")]
 +fn take_pixels(budget: &std::sync::atomic::AtomicU64, pixels: u64) -> bool {
 +    use std::sync::atomic::Ordering;
-+    pixels <= SVG_MAX_IMAGE_PIXELS
-+        && budget
-+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-+                left.checked_sub(pixels)
-+            })
-+            .is_ok()
++    if pixels > SVG_MAX_IMAGE_PIXELS {
++        return false;
++    }
++    // A compare-and-swap loop: `AtomicU64::try_update` is younger than the
++    // crate's rust-version (1.91), and `fetch_update` is deprecated for it.
++    let mut left = budget.load(Ordering::Relaxed);
++    loop {
++        let Some(rest) = left.checked_sub(pixels) else {
++            return false;
++        };
++        match budget.compare_exchange_weak(left, rest, Ordering::Relaxed, Ordering::Relaxed) {
++            Ok(_) => return true,
++            Err(now) => left = now,
++        }
++    }
 +}
 +
  /// A loaded image as an image usvg can render
  #[cfg(feature = "svg")]
  fn svg_image_kind(image: &crate::node::ImageData) -> Option<usvg::ImageKind> {
-@@ -242,6 +298,63 @@ impl ToColorColor for AbsoluteColor {
+@@ -242,6 +307,63 @@ impl ToColorColor for AbsoluteColor {
  mod svg_tests {
      use super::parse_svg;
  

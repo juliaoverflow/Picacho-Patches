@@ -24,10 +24,20 @@ notifications for each; Picacho capped how many waited (32), so later
 notifications couldn't be clicked.
 
 The handler is kept in the same table the waiting path uses (`PENDING`), and
-`complete_notification` takes it out and calls it outside the table's lock.
-A notification that leaves Notification Center without calling back would
-keep its handler forever, so at most `MAX_HANDLERS` (1024) are kept: past
-them the oldest are dropped uncalled.
+`complete_notification` takes it out and has it called outside the table's
+lock, on the main queue's next turn (`dispatch_async_f`): not inside the
+notification center's delegate callback, where a handler that sent a
+notification would spin the run loop waiting for its delivery before the
+center was done with this one. A panic in a handler is caught, rather than
+unwinding into libdispatch. A notification that leaves Notification Center
+without calling back would keep its handler forever, so at most
+`MAX_HANDLERS` (1024) are kept: past them the oldest are dropped uncalled.
+Notifications scheduled for later (`delivery_date`) are counted apart, so
+many shown now don't drop the handlers of those still to come.
+
+The crate's tests run the handler at once (nothing drains the main queue
+under the test harness). On another system, `DOCS_RS=1 cargo check --target
+aarch64-apple-darwin --all-targets` checks the Rust side.
 
 Remove this patch when Picacho moves to an upstream release that answers
 notifications by callback (or to UNUserNotificationCenter with a delegate of

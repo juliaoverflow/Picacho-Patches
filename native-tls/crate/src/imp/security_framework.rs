@@ -536,8 +536,12 @@ impl<S: io::Read + io::Write> TlsStream<S> {
     }
 
     pub fn negotiated_cipher(&self) -> Result<Option<String>, Error> {
+        // `SSLCipherSuite` is a u32 on Intel Macs and a u16 elsewhere; IANA's
+        // numbers fit in 16 bits.
         let suite = self.stream.context().negotiated_cipher()?.to_raw();
-        Ok(Some(match cipher_suite_name(suite) {
+        #[allow(clippy::useless_conversion)]
+        let name = u16::try_from(suite).ok().and_then(cipher_suite_name);
+        Ok(Some(match name {
             Some(name) => name.to_owned(),
             None => format!("0x{suite:04X}"),
         }))

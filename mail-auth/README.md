@@ -18,8 +18,13 @@ draft) to the header. Upstream had no way to, so such an entry could only be
 appended to the rendered header, and was missing from the
 `ARC-Authentication-Results` an `ArcSealer` writes from the same builder.
 An entry is refused (nothing is added) when the method isn't a method name
-or the entry holds a CR, LF, other control character, an unclosed quote or a
-`;` outside quotes, so it can't split the header or add other entries.
+or the entry holds a CR, LF or other control character, a `;` outside a
+quoted string, a quoted string or comment left open, a `)` closing no
+comment, or a `\` outside a quoted string or comment. Comments are read as
+header parsers read them (a `"` inside one is an ordinary character), so an
+entry can't split the header, add entries of its own (`pass (") ;
+dmarc=pass (")`), or hide the entries added after it in a comment it leaves
+open.
 
 Remove this patch when Picacho Server moves to a `mail-auth` release that
 can add entries for other methods.

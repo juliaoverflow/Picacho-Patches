@@ -66,8 +66,40 @@ unsafe impl Sync for WindowListWrapper {}
 /// `IosPlatformWindow`); a window leaves this list as GPUI lets it go.
 pub(crate) static IOS_WINDOW_LIST: OnceLock<WindowListWrapper> = OnceLock::new();
 
+/// Windows that have left `IOS_WINDOW_LIST`, kept as `Weak`s for the
+/// process's life: a `Weak` keeps the window's allocation (not the window,
+/// which is dropped), so no later window is ever made at an address a host
+/// may still hold. A stale pointer then matches no open window, rather than
+/// a new one that happens to live where the old one did. Each costs its
+/// allocation, a few hundred bytes, for as many windows as are closed.
+static RETIRED_WINDOWS: OnceLock<WindowListWrapper> = OnceLock::new();
+
 fn window_list() -> &'static WindowListWrapper {
     IOS_WINDOW_LIST.get_or_init(|| WindowListWrapper(std::cell::UnsafeCell::new(Vec::new())))
+}
+
+/// Moves the windows `leaving` picks from the open list to
+/// `RETIRED_WINDOWS`.
+///
+/// Main thread only.
+fn retire_windows(leaving: impl Fn(&Weak<IosWindow>) -> bool) {
+    let retired =
+        RETIRED_WINDOWS.get_or_init(|| WindowListWrapper(std::cell::UnsafeCell::new(Vec::new())));
+    // Safety: main thread only; the two lists are distinct, and neither
+    // borrow outlives this call.
+    unsafe {
+        let list = &mut *window_list().0.get();
+        let retired = &mut *retired.0.get();
+        let mut index = 0;
+        while index < list.len() {
+            if leaving(&list[index]) {
+                // `remove`, not `swap_remove`: the list stays oldest first.
+                retired.push(list.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+    }
 }
 
 /// The open windows, oldest first, each held for as long as the caller
@@ -275,11 +307,11 @@ pub extern "C" fn gpui_ios_initialize() -> *mut c_void {
 /// # Safety
 /// This must only be called from the main thread.
 pub(crate) fn register_window(window: &Rc<IosWindow>) {
+    // Windows GPUI dropped without deregistering (none should) go too.
+    retire_windows(|w| w.strong_count() == 0);
     // Safety: main thread only.
     unsafe {
         let list = &mut *window_list().0.get();
-        // Windows GPUI dropped without deregistering (none should) go too.
-        list.retain(|w| w.strong_count() > 0);
         if !list.iter().any(|w| Weak::as_ptr(w) == Rc::as_ptr(window)) {
             list.push(Rc::downgrade(window));
         }
@@ -298,10 +330,7 @@ pub(crate) fn register_window(window: &Rc<IosWindow>) {
 /// # Safety
 /// This must only be called from the main thread.
 pub(crate) fn deregister_window(window: *const IosWindow) {
-    // Safety: main thread only.
-    unsafe {
-        (*window_list().0.get()).retain(|w| Weak::as_ptr(w) != window && w.strong_count() > 0);
-    }
+    retire_windows(|w| Weak::as_ptr(w) == window || w.strong_count() == 0);
     log::info!("GPUI iOS: Deregistered window {:p}", window);
 }
 

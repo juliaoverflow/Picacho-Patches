@@ -1,0 +1,602 @@
+Picacho patch 0001: limits::max_decode_bytes bounds what one decode allocates (bitmaps, gray-scale arrays, symbol lists, kept contexts, copies of exported symbols), counted per decode; a decode stopped by it fails, even in lenient mode. Symbol dictionaries of empty height classes or empty export runs, which never ended, are errors, and symbol lists are no longer set aside for as many symbols as a header claims.
+
+diff --git a/src/bitmap.rs b/src/bitmap.rs
+index 98e4b4b..4f81114 100644
+--- a/src/bitmap.rs
++++ b/src/bitmap.rs
+@@ -60,6 +60,7 @@ impl Bitmap {
+         }
+ 
+         let stride = width.div_ceil(WORD_BITS);
++        crate::limits::charge_elements::<Word>(stride as usize * height as usize)?;
+ 
+         Ok(Self {
+             width,
+@@ -84,6 +85,7 @@ impl Bitmap {
+         }
+ 
+         let stride = width.div_ceil(WORD_BITS);
++        crate::limits::charge_elements::<Word>(stride as usize * height as usize)?;
+         let default_word: Word = if default_pixel { !0 } else { 0 };
+         let data = vec![default_word; stride as usize * height as usize];
+         let mut bitmap = Self {
+@@ -113,6 +115,7 @@ impl Bitmap {
+         }
+ 
+         let stride = width.div_ceil(WORD_BITS);
++        crate::limits::charge_elements::<Word>(stride as usize * height as usize)?;
+         let default_word: Word = if default_pixel { !0 } else { 0 };
+         self.width = width;
+         self.height = height;
+@@ -130,6 +133,13 @@ impl Bitmap {
+         Ok(())
+     }
+ 
++    /// A copy, charged to the decode's budget (Picacho patch 0001), where
++    /// `clone` would allocate unseen.
++    pub(crate) fn try_clone(&self) -> Result<Self> {
++        crate::limits::charge_elements::<Word>(self.data.len())?;
++        Ok(self.clone())
++    }
++
+     fn clear_padding(&mut self) {
+         let trailing = self.width % WORD_BITS;
+         if trailing == 0 {
+diff --git a/src/decode/halftone.rs b/src/decode/halftone.rs
+index 5c0546f..fc328fa 100644
+--- a/src/decode/halftone.rs
++++ b/src/decode/halftone.rs
+@@ -226,6 +226,7 @@ fn compute_skip_bitmap(
+     let len = stride
+         .checked_mul(grid.height)
+         .ok_or(OverflowError::BitmapDimension)? as usize;
++    crate::limits::charge_elements::<u32>(len)?;
+     let mut hskip = vec![0_u32; len];
+     let mut coords = GridCoords::new(grid, &header.grid_vector);
+ 
+diff --git a/src/decode/pattern.rs b/src/decode/pattern.rs
+index dae0919..0ec8ee3 100644
+--- a/src/decode/pattern.rs
++++ b/src/decode/pattern.rs
+@@ -135,6 +135,9 @@ pub(crate) fn decode(
+     // the whole process.
+     let shifted_patterns = if pattern_width <= WORD_BITS && pattern_height <= WORD_BITS {
+         let h = pattern_height as usize;
++        // Picacho patch 0001: 64 words a row for each of up to 65,535
++        // patterns, charged.
++        crate::limits::charge_elements::<Word>(patterns.len() * 32 * h * 2)?;
+         let mut data = Vec::with_capacity(patterns.len() * 32 * h * 2);
+         for pattern in &patterns {
+             for k in 0..32_u32 {
+diff --git a/src/decode/symbol.rs b/src/decode/symbol.rs
+index c4fb9ee..4f7b700 100644
+--- a/src/decode/symbol.rs
++++ b/src/decode/symbol.rs
+@@ -33,12 +33,16 @@ pub(crate) fn decode(
+     input_contexts: Option<&RetainedContexts>,
+ ) -> Result<SymbolDictionary> {
+     let num_new_symbols = header.num_new_symbols;
++    // Picacho patch 0001: the header alone may claim a million symbols, so
++    // room is set aside for no more than the segment has bytes (the lists
++    // grow past that as symbols are decoded, each charged below).
++    let capacity = (num_new_symbols as usize).min(header.data.len());
+ 
+     let mut ctx = SymbolDecodeContext {
+         a_ctx: ArithmeticContext::new(header.data, header, input_contexts)?,
+         h_ctx: HuffmanContext::new(header.data, header, referred_tables, standard_tables)?,
+-        symbols: Symbols::new(input_symbols, num_new_symbols as usize),
+-        symbol_widths: Vec::with_capacity(num_new_symbols as usize),
++        symbols: Symbols::new(input_symbols, capacity),
++        symbol_widths: Vec::with_capacity(capacity),
+         height_class_first_symbol: 0,
+         symbols_decoded_count: 0,
+         total_width: 0,
+@@ -73,6 +77,11 @@ pub(crate) fn decode(
+         }
+     };
+ 
++    // Picacho patch 0001: a height class without symbols decodes none, so
++    // a stream of empty ones never ended (CPU without end). No more empty
++    // classes than symbols are taken.
++    let mut remaining_empty_height_classes = num_new_symbols;
++
+     while ctx.symbols_decoded_count < num_new_symbols {
+         let height_class_delta =
+             read_height_class_delta(&mut ctx)?.ok_or(SymbolError::UnexpectedOob)?;
+@@ -133,6 +142,14 @@ pub(crate) fn decode(
+             }
+ 
+             ctx.symbols_decoded_count += 1;
++            // Picacho patch 0001: its place in the lists of symbols.
++            crate::limits::charge(size_of::<Bitmap>() + size_of::<u32>())?;
++        }
++
++        if ctx.symbols_decoded_count == ctx.height_class_first_symbol {
++            remaining_empty_height_classes = remaining_empty_height_classes
++                .checked_sub(1)
++                .ok_or(SymbolError::Invalid)?;
+         }
+ 
+         if ctx.header.flags.use_huffman && !ctx.header.flags.use_refagg {
+@@ -509,6 +526,11 @@ impl<'a> ArithmeticContext<'a> {
+                     vec![ArithmeticDecoderContext::default(); num_refinement_contexts],
+                 )
+             };
++        // Picacho patch 0001: a dictionary may keep these for the next (up to
++        // 128 KiB each), so they are charged too.
++        crate::limits::charge_elements::<ArithmeticDecoderContext>(
++            generic_region_contexts.len() + refinement_region_contexts.len(),
++        )?;
+ 
+         Ok(Self {
+             decoder,
+@@ -705,11 +727,19 @@ fn export_symbols(ctx: &mut SymbolDecodeContext<'_>) -> Result<Vec<Bitmap>> {
+ 
+         u32::try_from(value).map_err(|_| HuffmanError::InvalidCode.into())
+     };
+-    let mut exported = Vec::with_capacity(ctx.header.num_exported_symbols as usize);
++    // Picacho patch 0001: no more set aside than there are symbols.
++    let capacity = ctx.header.num_exported_symbols.min(total_symbols) as usize;
++    crate::limits::charge_elements::<Bitmap>(capacity)?;
++    let mut exported = Vec::with_capacity(capacity);
+     let mut index: u32 = 0;
+     let mut should_export = false;
++    // Picacho patch 0001: runs of length 0 advance nothing, so a stream of
++    // them never ended (CPU without end). Two runs a symbol, and two more,
++    // is as many as a real list needs.
++    let mut remaining_runs = total_symbols.saturating_mul(2).saturating_add(2);
+ 
+     while index < total_symbols {
++        remaining_runs = remaining_runs.checked_sub(1).ok_or(SymbolError::Invalid)?;
+         let run_length = read_run_length()?;
+ 
+         let end_index = index.checked_add(run_length).ok_or(OverflowError::Index)?;
+@@ -719,11 +749,13 @@ fn export_symbols(ctx: &mut SymbolDecodeContext<'_>) -> Result<Vec<Bitmap>> {
+ 
+         if should_export {
+             for symbol_idx in index..end_index {
++                // Picacho patch 0001: charged, as dictionaries can export
++                // copies of one another's symbols over and over.
+                 let symbol = ctx
+                     .symbols
+                     .get(symbol_idx as usize)
+                     .ok_or(SymbolError::OutOfRange)?
+-                    .clone();
++                    .try_clone()?;
+                 exported.push(symbol);
+             }
+         }
+diff --git a/src/decode/text.rs b/src/decode/text.rs
+index 6a7c462..0070ff5 100644
+--- a/src/decode/text.rs
++++ b/src/decode/text.rs
+@@ -707,6 +707,8 @@ fn decode_symbol_id_huffman_table(
+     }
+ 
+     let runcode_table = HuffmanTable::build(&runcode_lines)?;
++    // Picacho patch 0001: charged, as a region may have a million symbols.
++    crate::limits::charge(num_symbols as usize)?;
+     let mut symbol_code_lengths = Vec::with_capacity(num_symbols as usize);
+ 
+     while symbol_code_lengths.len() < num_symbols as usize {
+diff --git a/src/error.rs b/src/error.rs
+index b065eee..270eac7 100644
+--- a/src/error.rs
++++ b/src/error.rs
+@@ -141,6 +141,9 @@ pub enum OverflowError {
+     Index,
+     /// A symbol dictionary or region has too many symbols.
+     SymbolCount,
++    /// The decode would allocate more than `limits::max_decode_bytes`
++    /// (Picacho patch 0001).
++    MemoryLimit,
+ }
+ 
+ impl fmt::Display for DecodeError {
+@@ -163,6 +166,7 @@ impl fmt::Display for OverflowError {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         match self {
+             Self::BitmapDimension => write!(f, "overflow in bitmap dimension computation"),
++            Self::MemoryLimit => write!(f, "decoding would take more memory than allowed"),
+             Self::PlacementCoordinate => write!(f, "overflow in placement coordinate computation"),
+             Self::ReferenceOffset => write!(f, "overflow in reference offset computation"),
+             Self::Index => write!(f, "overflow in index computation"),
+diff --git a/src/gray_scale.rs b/src/gray_scale.rs
+index d21b2c6..4fbf064 100644
+--- a/src/gray_scale.rs
++++ b/src/gray_scale.rs
+@@ -189,10 +189,13 @@ where
+     F: FnMut(u32, &mut Bitmap) -> Result<()>,
+ {
+     let size = width as usize * height as usize;
++    // Picacho patch 0001: the values and the previous plane, charged.
++    crate::limits::charge_elements::<u32>(size)?;
+     // `GSVALS` - The decoded gray-scale image array.
+     let mut values = vec![0_u32; size];
+ 
+     let mut bitplane = Bitmap::new(width, height)?;
++    crate::limits::charge_elements::<crate::bitmap::Word>(bitplane.data.len())?;
+     let mut prev_plane = vec![0; bitplane.data.len()];
+ 
+     simd::dispatch!(Level::new(), simd => {
+diff --git a/src/lib.rs b/src/lib.rs
+index 82b1508..dab5d53 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -65,6 +65,7 @@ mod gray_scale;
+ mod huffman_table;
+ mod integer_decoder;
+ mod lazy;
++pub mod limits;
+ mod page_info;
+ mod reader;
+ mod segment;
+@@ -243,6 +244,9 @@ impl Globals {
+     }
+ 
+     fn from_segments(segments: &[Segment<'_>], strict: bool) -> Result<Self> {
++        // Picacho patch 0001: what decoding the globals allocates is
++        // charged to one budget (a page's, if a page is decoding them).
++        let _budget = limits::Budget::start();
+         let mut dictionaries = Dictionaries::default();
+         let standard_tables = StandardHuffmanTables::default();
+         let mut scratch_buffers = ScratchBuffers::default();
+@@ -333,6 +337,9 @@ impl<'a> Page<'a> {
+ 
+     /// Like [`Page::decode`], but reuses the allocations in `ctx` across pages.
+     pub fn decode_with<D: Decoder>(&self, decoder: &mut D, ctx: &mut DecoderContext) -> Result<()> {
++        // Picacho patch 0001: what decoding the page allocates (its globals
++        // too, if they're decoded now) is charged to one budget.
++        let _budget = limits::Budget::start();
+         let segments = match &self.segments {
+             PageSegments::Owned(segments) => segments,
+             PageSegments::Borrowed(segments) => *segments,
+@@ -501,8 +508,14 @@ fn decode_segments(
+             Ok(ControlFlow::Continue(())) => {}
+             Ok(ControlFlow::Break(())) => break,
+             // No other segment can refer to an immediate region, so the rest of
+-            // the page doesn't depend on it.
+-            Err(_) if !strict && seg.header.segment_type.is_immediate_region() => {
++            // the page doesn't depend on it. Picacho patch 0001: except when
++            // the memory limit stopped it: the decode stops there, rather
++            // than showing a page with its regions left out.
++            Err(e)
++                if !strict
++                    && seg.header.segment_type.is_immediate_region()
++                    && e != DecodeError::Overflow(OverflowError::MemoryLimit) =>
++            {
+                 // It might have been decoded directly into the page.
+                 page_state.page_pristine = false;
+             }
+diff --git b/src/limits.rs b/src/limits.rs
+new file mode 100644
+index 0000000..9c69a99
+--- /dev/null
++++ b/src/limits.rs
+@@ -0,0 +1,226 @@
++//! A limit on the memory one decode may take (Picacho patch 0001).
++//!
++//! A JBIG2 stream names the sizes of its bitmaps: each region, symbol,
++//! pattern and gray-scale image, and the page. Each is at most 65,535 ×
++//! 65,535 pixels (half a gigabyte), but many of them, or symbol dictionaries
++//! exporting copies of one another's symbols, can add up to far more.
++//! Every bitmap (and gray-scale value array) a decode allocates is charged
++//! to a budget of [`max_decode_bytes`]: past it, the decode fails with
++//! [`OverflowError::MemoryLimit`](crate::OverflowError::MemoryLimit) rather
++//! than allocating on.
++//!
++//! The budget is counted per decode: [`Globals::new`](crate::Globals::new),
++//! and [`Page::decode`](crate::Page::decode) (with the file's globals, if they
++//! are decoded then). What is charged isn't given back as bitmaps are freed,
++//! so the budget bounds everything a decode allocates, not only what it holds
++//! at once. Without the `std` feature (no thread-local storage) each
++//! allocation is held to the limit on its own.
++//!
++//! The limit is process-wide, so that an application sets it once.
++
++use crate::error::{OverflowError, Result};
++use core::sync::atomic::{AtomicUsize, Ordering};
++
++/// The default for [`max_decode_bytes`]: 256 MiB.
++pub const DEFAULT_MAX_DECODE_BYTES: usize = 256 << 20;
++
++/// The least [`set_max_decode_bytes`] accepts: 1 MiB.
++pub const MIN_MAX_DECODE_BYTES: usize = 1 << 20;
++
++static MAX_DECODE_BYTES: AtomicUsize = AtomicUsize::new(DEFAULT_MAX_DECODE_BYTES);
++
++/// The most bytes of bitmaps one decode may allocate.
++pub fn max_decode_bytes() -> usize {
++    MAX_DECODE_BYTES.load(Ordering::Relaxed)
++}
++
++/// Sets [`max_decode_bytes`] (at least [`MIN_MAX_DECODE_BYTES`]).
++pub fn set_max_decode_bytes(bytes: usize) {
++    MAX_DECODE_BYTES.store(bytes.max(MIN_MAX_DECODE_BYTES), Ordering::Relaxed);
++}
++
++#[cfg(feature = "std")]
++std::thread_local! {
++    /// The bytes charged to the decode running on this thread, if one is.
++    static SPENT: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
++}
++
++/// A decode's budget, from when it is made to when it is dropped. One made
++/// while another is alive (globals decoded for a page) shares its budget.
++pub(crate) struct Budget {
++    #[cfg(feature = "std")]
++    outermost: bool,
++}
++
++impl Budget {
++    pub(crate) fn start() -> Self {
++        #[cfg(feature = "std")]
++        {
++            let outermost = SPENT.with(|spent| {
++                if spent.get().is_none() {
++                    spent.set(Some(0));
++                    true
++                } else {
++                    false
++                }
++            });
++            Self { outermost }
++        }
++        #[cfg(not(feature = "std"))]
++        {
++            Self {}
++        }
++    }
++}
++
++impl Drop for Budget {
++    fn drop(&mut self) {
++        #[cfg(feature = "std")]
++        if self.outermost {
++            SPENT.with(|spent| spent.set(None));
++        }
++    }
++}
++
++/// Charges `bytes` to the running decode's budget (or, outside one, holds
++/// them to the limit on their own): an error past [`max_decode_bytes`].
++pub(crate) fn charge(bytes: usize) -> Result<()> {
++    let max = max_decode_bytes();
++    if bytes > max {
++        return Err(OverflowError::MemoryLimit.into());
++    }
++    #[cfg(feature = "std")]
++    {
++        let within = SPENT.with(|spent| match spent.get() {
++            Some(so_far) => match so_far.checked_add(bytes) {
++                Some(total) if total <= max => {
++                    spent.set(Some(total));
++                    true
++                }
++                _ => false,
++            },
++            None => true,
++        });
++        if !within {
++            return Err(OverflowError::MemoryLimit.into());
++        }
++    }
++    Ok(())
++}
++
++/// Charges `count` elements of `T`.
++pub(crate) fn charge_elements<T>(count: usize) -> Result<()> {
++    charge(
++        count
++            .checked_mul(size_of::<T>())
++            .ok_or(OverflowError::MemoryLimit)?,
++    )
++}
++
++#[cfg(all(test, feature = "std"))]
++mod tests {
++    use super::*;
++    use std::sync::Mutex;
++
++    /// The limit is process-wide: tests that change it, or rely on its
++    /// default, take turns.
++    static LIMIT: Mutex<()> = Mutex::new(());
++
++    /// Decodes every page of `data` with the limit at `bytes` (below the
++    /// least the setter takes, as the streams are small).
++    fn decode_with_limit(data: &[u8], bytes: usize) -> Result<()> {
++        struct Discard;
++        impl crate::Decoder for Discard {
++            fn push_pixel(&mut self, _: bool) {}
++            fn push_pixel_chunk(&mut self, _: bool, _: u32) {}
++            fn next_line(&mut self) {}
++        }
++        MAX_DECODE_BYTES.store(bytes, Ordering::Relaxed);
++        let result = (|| {
++            let file = crate::File::new(data, &crate::DecodeSettings::default())?;
++            for page in file.pages() {
++                page.decode(&mut Discard)?;
++            }
++            Ok(())
++        })();
++        MAX_DECODE_BYTES.store(DEFAULT_MAX_DECODE_BYTES, Ordering::Relaxed);
++        result
++    }
++
++    /// Streams from hayro's own test suite (hayro-jbig2/tests/streams),
++    /// made to need more memory than their size suggests.
++    #[test]
++    fn streams_are_held_to_the_limit() {
++        let _turn = LIMIT.lock().unwrap_or_else(|e| e.into_inner());
++        let over = Err(crate::DecodeError::Overflow(OverflowError::MemoryLimit));
++        for (name, data) in [
++            ("halftone grid", &include_bytes!("../tests/streams/memory_halftone_grid.jbig2")[..]),
++            ("immediate regions", include_bytes!("../tests/streams/memory_immediate_regions.jbig2")),
++            ("intermediate regions", include_bytes!("../tests/streams/memory_intermediate_regions.jbig2")),
++            ("page", include_bytes!("../tests/streams/memory_page.jbig2")),
++            ("many symbols", include_bytes!("../tests/streams/memory_symbol_dictionary_many_symbols.jbig2")),
++        ] {
++            assert!(decode_with_limit(data, DEFAULT_MAX_DECODE_BYTES).is_ok(), "{name}");
++            assert_eq!(decode_with_limit(data, 8192), over, "{name}");
++        }
++        // An ordinary stream fits in a small limit.
++        let symbol = include_bytes!("../tests/streams/symbol.jbig2");
++        assert!(decode_with_limit(symbol, 1 << 20).is_ok());
++    }
++
++    /// Symbol dictionaries of empty height classes, or of export runs of
++    /// length 0, never ended: they are now errors.
++    #[test]
++    fn empty_classes_and_runs_end() {
++        let _turn = LIMIT.lock().unwrap_or_else(|e| e.into_inner());
++        for data in [
++            &include_bytes!("../tests/streams/malformed_symbol_dictionary_empty_height_classes.jbig2")[..],
++            include_bytes!("../tests/streams/malformed_symbol_dictionary_empty_export_runs.jbig2"),
++        ] {
++            assert_eq!(
++                decode_with_limit(data, DEFAULT_MAX_DECODE_BYTES),
++                Err(crate::DecodeError::Symbol(crate::SymbolError::Invalid))
++            );
++        }
++    }
++
++    #[test]
++    fn a_decode_is_held_to_its_budget() {
++        let _turn = LIMIT.lock().unwrap_or_else(|e| e.into_inner());
++        let max = max_decode_bytes();
++        {
++            let _budget = Budget::start();
++            assert!(charge(max / 2).is_ok());
++            {
++                // Nested: the same budget.
++                let _inner = Budget::start();
++                assert!(charge(max / 2).is_ok());
++            }
++            assert!(charge(max / 2 + 1).is_err());
++        }
++        // A new decode, a new budget.
++        let _budget = Budget::start();
++        assert!(charge(max / 2).is_ok());
++        assert!(charge(max + 1).is_err());
++    }
++
++    #[test]
++    fn bitmaps_are_charged() {
++        let _turn = LIMIT.lock().unwrap_or_else(|e| e.into_inner());
++        use crate::bitmap::Bitmap;
++        // Half a gigabyte: over the default limit on its own.
++        assert!(Bitmap::new(65_535, 65_535).is_err());
++        // 2 MiB each, freed at once: the budget counts what was allocated,
++        // not what is held.
++        let small = Bitmap::new(8, 8).unwrap();
++        let _budget = Budget::start();
++        let fit = max_decode_bytes() / (4096 * 4096 / 8);
++        for _ in 0..fit {
++            assert!(Bitmap::new(4096, 4096).is_ok());
++        }
++        let over = Bitmap::new(4096, 4096).unwrap_err();
++        assert_eq!(over, crate::DecodeError::Overflow(OverflowError::MemoryLimit));
++        // Copies are charged too.
++        assert!(small.try_clone().is_err());
++    }
++}
+diff --git b/tests/streams/malformed_symbol_dictionary_empty_export_runs.jbig2 b/tests/streams/malformed_symbol_dictionary_empty_export_runs.jbig2
+new file mode 100644
+index 0000000000000000000000000000000000000000..fd71f3ada585cc9369759d3264ece4147a168779
+GIT binary patch
+literal 115
+zcmbR4<z&RmCB?<az`y{)3<h9In1O*o0D|QXF)+v-0?UD<Knx=W2Il{N|1<sj_YbO#
+wQLF3T%xS_eJ&oSIFbzDx^)Ptm-&8i0*p@kkj=|3L|JN`uFfbW{^fNF30BFA%$^ZZW
+
+literal 0
+HcmV?d00001
+
+diff --git b/tests/streams/malformed_symbol_dictionary_empty_height_classes.jbig2 b/tests/streams/malformed_symbol_dictionary_empty_height_classes.jbig2
+new file mode 100644
+index 0000000000000000000000000000000000000000..06770b3e1209a00863cb486d64a0dac44158d213
+GIT binary patch
+literal 90
+zcmbR4<z&RmCB?<az`y{)3<h9In1O*o0D|QXF)+v-0?UD<KnzI+2Il{N|1<sj_YbO#
+WaiQb=|MmaZFfcGM8G@8CFaQ7qB@XQX
+
+literal 0
+HcmV?d00001
+
+diff --git b/tests/streams/memory_halftone_grid.jbig2 b/tests/streams/memory_halftone_grid.jbig2
+new file mode 100644
+index 0000000000000000000000000000000000000000..d367c77b328cf7bad9efa291f8669f42f6245898
+GIT binary patch
+literal 125
+zcmbR4<z&RmCB?<az`y{)3<h9In1O+T1A^raF)+v-0?RQl3NV5gTnu1}QU3oL1_lNu
+eF$FMJ4Qd2P1p^GQFfcHHFoX}4Vm1U@!T<mdWd<?;
+
+literal 0
+HcmV?d00001
+
+diff --git b/tests/streams/memory_immediate_regions.jbig2 b/tests/streams/memory_immediate_regions.jbig2
+new file mode 100644
+index 0000000000000000000000000000000000000000..6ffb533443fb7b7c35fc97197515f8417eeb3148
+GIT binary patch
+literal 670
+zcmbR4<z&RmCB?<az`y{)3<h9In1O*|F#`ibE(3$yArJ=3F)*rwWEt-xWEr4<`TyVl
+zO#lA<^C@XL@$BV<3cuMCk1u)mXaBWL1=EZj6l=?r4n*#K@Sk1tfAL21oeoDA$X#!G
+zAZVIg+TnjpqgYa+t--C%o3X*}n~}=qrt@hA2?{5|XPpmL-uUGEo3!Y%L`R<W4<a6k
+zcefX_tyjIk|G)mx-i50f{?~u>KE=I6I9Kh2D}&jBPzl8{gGUURM?4ze$cJlek(-%p
+zCDjpp^v6cVw@dacnjFFE+o2qE?jVno*%_YMUH^6o-xJo_z!R=Idqv*&^V8$K7H<{b
+zIAz%a)>EI%Zq2scKB4xb=+EEhnj9@2#78i<W?psAb4}3@3#xM9lv#Gv?cBxvxq3`?
+z_3IZVci-e+-E+SCsp<zFwetNZBOHbQi~N;g*uJ1)Z9v+FcC8Pax6a{q{}Gv^`~Bg1
+zjp)C6TVAE)Z`YCwI<zj}{HdlF^Z#8<yY)*(|Kc8&=DL`mOxc{(AJ0E1_FbI)BzoS#
+zx!>}7k6T<`$8u__;$BDniJH+lRTk%YL(h1gd2s4N-p2iJE@#JXeLhJjeXDeDQn<i6
+zr&9Y*fm{O9UcKTx{G*U%)s%2SjrITQpY%HO)^3$KEHky_(B73U$98OwSa5Uw?{%Ih
+z;v7|`{ItqB<9XM){{I>V1_mZIP)sw(GcYiLc+gm8U|`^Y#q_pA@?e$BM5|;WS|zI?
+H*med0IsFY0
+
+literal 0
+HcmV?d00001
+
+diff --git b/tests/streams/memory_intermediate_regions.jbig2 b/tests/streams/memory_intermediate_regions.jbig2
+new file mode 100644
+index 0000000000000000000000000000000000000000..367d42b3827b96d2bd242ecb16331f869a762575
+GIT binary patch
+literal 180
+zcmbR4<z&RmCB?<az`y{)3<h9In1O*o0D|QXF)+v-Qe*%DMisEEJOcw00|bLa85kHi
+fnE(I%&-Cx#zio%)|E~eb5v`J$Xq7C6VA~l0F|HuE
+
+literal 0
+HcmV?d00001
+
+diff --git b/tests/streams/memory_page.jbig2 b/tests/streams/memory_page.jbig2
+new file mode 100644
+index 0000000000000000000000000000000000000000..1f902b54560ab38ddce3b5aa9eabd2b210c375d2
+GIT binary patch
+literal 54
+scmbR4<z&RmCB?<az`y{)3<h9In1O+X0fOZYF)+v-0?RQl8iHjR0DIsA(*OVf
+
+literal 0
+HcmV?d00001
+
+diff --git b/tests/streams/memory_symbol_dictionary_many_symbols.jbig2 b/tests/streams/memory_symbol_dictionary_many_symbols.jbig2
+new file mode 100644
+index 0000000000000000000000000000000000000000..a3d264bc2c3c2f99561e322d00621ecebd6030e5
+GIT binary patch
+literal 93
+zcmbR4<z&RmCB?<az`y{)3<h9In1O*o0D|QXF)+v-0?UD<KnxiM2Il{N|1<sj_m6>r
+bffa;>7nQHPcv4};|1}H@3`~X~l?)63HscTA
+
+literal 0
+HcmV?d00001
+
+diff --git b/tests/streams/symbol.jbig2 b/tests/streams/symbol.jbig2
+new file mode 100644
+index 0000000000000000000000000000000000000000..91df930a9fda27d6a79f6956588f8e681e62b244
+GIT binary patch
+literal 249
+zcmbR4<z&RmCB?<az`y{)3<h9In1O*|F#`ibE(3$yArJ=3F)%VPf*7$349x%k{%894
+z?;isL0}BXib={jeP57m!(YqI>fhV{g2G9JP%BB+AGN;h7Y1-vdPtKn=yCu@9_b=?P
+zyyofSA$V@({~*2}1#XhuPo<<@>=(Vi=*zJKsy_lu|F2<SU|?cb09)jba0UYe@JKK)
+zFhtGxQlM-9_G+W=iv=q#+b!5#qxfiXs9o6AsYiP%eN5xFZM4|8V}&A<;y=^1EsnA*
+T+DA-I3Tvu^jb=6kdyoMDnlnzJ
+
+literal 0
+HcmV?d00001
+

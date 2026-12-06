@@ -1057,8 +1057,8 @@ mod tests {
     use crate::object::Dict;
 
     /// A deflate stream of `blocks` stored blocks of 65,535 zeros each.
-    fn stored_zeros(blocks: usize) -> alloc::vec::Vec<u8> {
-        let mut out = alloc::vec::Vec::new();
+    fn stored_zeros(blocks: usize) -> Vec<u8> {
+        let mut out = Vec::new();
         for i in 0..blocks {
             out.push(u8::from(i + 1 == blocks));
             out.extend_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);

@@ -244,12 +244,21 @@ const SVG_MAX_DATA_BYTES: usize = 8 * 1024 * 1024;
 #[cfg(feature = "svg")]
 fn take_pixels(budget: &std::sync::atomic::AtomicU64, pixels: u64) -> bool {
     use std::sync::atomic::Ordering;
-    pixels <= SVG_MAX_IMAGE_PIXELS
-        && budget
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                left.checked_sub(pixels)
-            })
-            .is_ok()
+    if pixels > SVG_MAX_IMAGE_PIXELS {
+        return false;
+    }
+    // A compare-and-swap loop: `AtomicU64::try_update` is younger than the
+    // crate's rust-version (1.91), and `fetch_update` is deprecated for it.
+    let mut left = budget.load(Ordering::Relaxed);
+    loop {
+        let Some(rest) = left.checked_sub(pixels) else {
+            return false;
+        };
+        match budget.compare_exchange_weak(left, rest, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(now) => left = now,
+        }
+    }
 }
 
 /// A loaded image as an image usvg can render

@@ -305,35 +305,22 @@ impl<'x> AuthenticationResults<'x> {
     /// then any comment and properties (`pass header.d=example.com`).
     ///
     /// Nothing is added when `method` isn't a method name (ALPHA, DIGIT,
-    /// `-`, `_`, `.`), or `entry` holds a CR, LF, `;` outside a quoted
-    /// string, or another control character, so the header can't be split
-    /// or given other entries. Values from the message must be sanitized
-    /// or quoted by the caller, as RFC 8601's `pvalue` grammar requires.
+    /// `-`, `_`, `.`), or `entry` holds a CR, LF or other control
+    /// character, a `;` outside a quoted string, a quoted string or comment
+    /// that isn't closed, a `)` that closes no comment, or a `\` outside a
+    /// quoted string or comment, so the header can't be split or given
+    /// other entries, and entries added after this one can't be hidden in a
+    /// comment it leaves open. Comments (RFC 5322 §3.2.2) are read as a
+    /// header parser reads them: a `"` inside one is an ordinary character,
+    /// not the start of a quoted string. Values from the message must be
+    /// sanitized or quoted by the caller, as RFC 8601's `pvalue` grammar
+    /// requires.
     pub fn set_raw_result(&mut self, method: &str, entry: &str) {
         let method_ok = !method.is_empty()
             && method
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
-        let mut quoted = false;
-        let mut escaped = false;
-        let entry_ok = !entry.is_empty()
-            && entry.chars().all(|c| {
-                if c.is_control() {
-                    return false;
-                }
-                if escaped {
-                    escaped = false;
-                } else if quoted && c == '\\' {
-                    escaped = true;
-                } else if c == '"' {
-                    quoted = !quoted;
-                } else if c == ';' && !quoted {
-                    return false;
-                }
-                true
-            })
-            && !quoted;
-        if method_ok && entry_ok {
+        if method_ok && raw_entry_ok(entry) {
             self.auth_results.push_str(";\r\n\t");
             self.auth_results.push_str(method);
             self.auth_results.push('=');
@@ -821,3 +808,46 @@ fn push_qcontent(header: &mut String, value: &str) {
 
 #[cfg(test)]
 mod tests;
+
+/// Whether `entry` can follow `method=` in an Authentication-Results header
+/// without ending its entry or the header: see
+/// [`AuthenticationResults::set_raw_result`].
+fn raw_entry_ok(entry: &str) -> bool {
+    let mut depth = 0usize; // comment nesting
+    let mut quoted = false;
+    let mut escaped = false;
+    for c in entry.chars() {
+        if c.is_control() {
+            return false;
+        }
+        if escaped {
+            // quoted-pair: any visible character or space.
+            escaped = false;
+        } else if quoted {
+            match c {
+                '\\' => escaped = true,
+                '"' => quoted = false,
+                _ => {}
+            }
+        } else if depth > 0 {
+            // ctext: `"` is an ordinary character here. A `;` is refused
+            // even so, for parsers that split entries without reading
+            // comments.
+            match c {
+                '\\' => escaped = true,
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                ';' => return false,
+                _ => {}
+            }
+        } else {
+            match c {
+                '"' => quoted = true,
+                '(' => depth = 1,
+                ')' | ';' | '\\' => return false,
+                _ => {}
+            }
+        }
+    }
+    !entry.trim().is_empty() && !quoted && !escaped && depth == 0
+}

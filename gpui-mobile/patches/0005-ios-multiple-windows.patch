@@ -79,7 +79,7 @@ index 0a11540..e6896e6 100644
          return Err(anyhow!("No active iOS window to present a document picker"));
      }
 diff --git a/src/ios/ffi.rs b/src/ios/ffi.rs
-index 418c880..178eb29 100644
+index 418c880..a3df28a 100644
 --- a/src/ios/ffi.rs
 +++ b/src/ios/ffi.rs
 @@ -12,12 +12,30 @@
@@ -113,7 +113,7 @@ index 418c880..178eb29 100644
  /// Global storage for the GPUI application state.
  /// This is set during initialization and used by FFI callbacks.
  static IOS_APP_STATE: OnceLock<IosAppState> = OnceLock::new();
-@@ -40,14 +58,186 @@ unsafe impl Send for IosAppState {}
+@@ -40,14 +58,218 @@ unsafe impl Send for IosAppState {}
  unsafe impl Sync for IosAppState {}
  
  // Safety wrapper for window list - only accessed from main thread
@@ -128,8 +128,40 @@ index 418c880..178eb29 100644
 +/// `IosPlatformWindow`); a window leaves this list as GPUI lets it go.
  pub(crate) static IOS_WINDOW_LIST: OnceLock<WindowListWrapper> = OnceLock::new();
  
++/// Windows that have left `IOS_WINDOW_LIST`, kept as `Weak`s for the
++/// process's life: a `Weak` keeps the window's allocation (not the window,
++/// which is dropped), so no later window is ever made at an address a host
++/// may still hold. A stale pointer then matches no open window, rather than
++/// a new one that happens to live where the old one did. Each costs its
++/// allocation, a few hundred bytes, for as many windows as are closed.
++static RETIRED_WINDOWS: OnceLock<WindowListWrapper> = OnceLock::new();
++
 +fn window_list() -> &'static WindowListWrapper {
 +    IOS_WINDOW_LIST.get_or_init(|| WindowListWrapper(std::cell::UnsafeCell::new(Vec::new())))
++}
++
++/// Moves the windows `leaving` picks from the open list to
++/// `RETIRED_WINDOWS`.
++///
++/// Main thread only.
++fn retire_windows(leaving: impl Fn(&Weak<IosWindow>) -> bool) {
++    let retired =
++        RETIRED_WINDOWS.get_or_init(|| WindowListWrapper(std::cell::UnsafeCell::new(Vec::new())));
++    // Safety: main thread only; the two lists are distinct, and neither
++    // borrow outlives this call.
++    unsafe {
++        let list = &mut *window_list().0.get();
++        let retired = &mut *retired.0.get();
++        let mut index = 0;
++        while index < list.len() {
++            if leaving(&list[index]) {
++                // `remove`, not `swap_remove`: the list stays oldest first.
++                retired.push(list.remove(index));
++            } else {
++                index += 1;
++            }
++        }
++    }
 +}
 +
 +/// The open windows, oldest first, each held for as long as the caller
@@ -303,7 +335,7 @@ index 418c880..178eb29 100644
  /// Initialize the GPUI iOS application.
  ///
  /// This should be called from `application:didFinishLaunchingWithOptions:`
-@@ -70,7 +260,7 @@ pub extern "C" fn gpui_ios_initialize() -> *mut c_void {
+@@ -70,7 +292,7 @@ pub extern "C" fn gpui_ios_initialize() -> *mut c_void {
      }
  
      // Initialize the window list
@@ -312,7 +344,7 @@ index 418c880..178eb29 100644
  
      // Return a non-null pointer to indicate success
      // The actual state is stored in the static
-@@ -84,13 +274,17 @@ pub extern "C" fn gpui_ios_initialize() -> *mut c_void {
+@@ -84,13 +306,17 @@ pub extern "C" fn gpui_ios_initialize() -> *mut c_void {
  ///
  /// # Safety
  /// This must only be called from the main thread.
@@ -322,11 +354,11 @@ index 418c880..178eb29 100644
 -            (*wrapper.0.get()).push(window);
 -            log::info!("GPUI iOS: Registered window {:p}", window);
 +pub(crate) fn register_window(window: &Rc<IosWindow>) {
++    // Windows GPUI dropped without deregistering (none should) go too.
++    retire_windows(|w| w.strong_count() == 0);
 +    // Safety: main thread only.
 +    unsafe {
 +        let list = &mut *window_list().0.get();
-+        // Windows GPUI dropped without deregistering (none should) go too.
-+        list.retain(|w| w.strong_count() > 0);
 +        if !list.iter().any(|w| Weak::as_ptr(w) == Rc::as_ptr(window)) {
 +            list.push(Rc::downgrade(window));
          }
@@ -335,7 +367,7 @@ index 418c880..178eb29 100644
  }
  
  /// Deregister a window from the FFI layer.
-@@ -103,13 +297,12 @@ pub(crate) fn register_window(window: *const super::window::IosWindow) {
+@@ -103,13 +329,9 @@ pub(crate) fn register_window(window: *const super::window::IosWindow) {
  ///
  /// # Safety
  /// This must only be called from the main thread.
@@ -345,16 +377,14 @@ index 418c880..178eb29 100644
 -            (*wrapper.0.get()).retain(|&w| w != window);
 -            log::info!("GPUI iOS: Deregistered window {:p}", window);
 -        }
+-    }
 +pub(crate) fn deregister_window(window: *const IosWindow) {
-+    // Safety: main thread only.
-+    unsafe {
-+        (*window_list().0.get()).retain(|w| Weak::as_ptr(w) != window && w.strong_count() > 0);
-     }
++    retire_windows(|w| Weak::as_ptr(w) == window || w.strong_count() == 0);
 +    log::info!("GPUI iOS: Deregistered window {:p}", window);
  }
  
  /// Get the most recently created window pointer.
-@@ -118,17 +311,92 @@ pub(crate) fn deregister_window(window: *const super::window::IosWindow) {
+@@ -118,17 +340,92 @@ pub(crate) fn deregister_window(window: *const super::window::IosWindow) {
  /// or null if no windows have been created.
  #[unsafe(no_mangle)]
  pub extern "C" fn gpui_ios_get_window() -> *mut c_void {
@@ -456,7 +486,7 @@ index 418c880..178eb29 100644
  }
  
  /// Store the finish launching callback.
-@@ -173,91 +441,47 @@ pub extern "C" fn gpui_ios_did_finish_launching(_app_ptr: *mut c_void) {
+@@ -173,91 +470,47 @@ pub extern "C" fn gpui_ios_did_finish_launching(_app_ptr: *mut c_void) {
  
  /// Called when the iOS app will enter the foreground.
  ///
@@ -565,7 +595,7 @@ index 418c880..178eb29 100644
  }
  
  /// Called when the iOS app will terminate.
-@@ -284,12 +508,12 @@ pub extern "C" fn gpui_ios_handle_touch(
+@@ -284,12 +537,12 @@ pub extern "C" fn gpui_ios_handle_touch(
      touch_ptr: *mut c_void,
      event_ptr: *mut c_void,
  ) {
@@ -582,7 +612,7 @@ index 418c880..178eb29 100644
      window.handle_touch(
          touch_ptr as *mut objc2::runtime::AnyObject,
          event_ptr as *mut objc2::runtime::AnyObject,
-@@ -304,43 +528,49 @@ pub extern "C" fn gpui_ios_handle_touch(
+@@ -304,43 +557,49 @@ pub extern "C" fn gpui_ios_handle_touch(
  /// input is waiting). A host that registered a waker with
  /// [`gpui_ios_set_frame_waker`] can pause its display link on `false` and
  /// resume it from the waker; a host that ticks unconditionally may ignore
@@ -650,7 +680,7 @@ index 418c880..178eb29 100644
  }
  
  /// Register the host callback that resumes frame delivery.
-@@ -349,35 +579,25 @@ pub extern "C" fn gpui_ios_request_frame(window_ptr: *mut c_void) -> bool {
+@@ -349,35 +608,25 @@ pub extern "C" fn gpui_ios_request_frame(window_ptr: *mut c_void) -> bool {
  /// and the host may have stopped ticking: after `gpui_ios_request_frame`
  /// returned `false`, a notified view, an animation, arriving text input.
  /// Typically the callback un-pauses the `CADisplayLink`. Pass a null `waker`
@@ -693,7 +723,7 @@ index 418c880..178eb29 100644
  }
  
  /// Show the software keyboard.
-@@ -386,14 +606,10 @@ pub(crate) fn wake_windows() {
+@@ -386,14 +635,10 @@ pub(crate) fn wake_windows() {
  /// The window_ptr should be the value returned by gpui_ios_get_window().
  #[unsafe(no_mangle)]
  pub extern "C" fn gpui_ios_show_keyboard(window_ptr: *mut c_void) {
@@ -711,7 +741,7 @@ index 418c880..178eb29 100644
  }
  
  /// Hide the software keyboard.
-@@ -402,14 +618,10 @@ pub extern "C" fn gpui_ios_show_keyboard(window_ptr: *mut c_void) {
+@@ -402,14 +647,10 @@ pub extern "C" fn gpui_ios_show_keyboard(window_ptr: *mut c_void) {
  /// The window_ptr should be the value returned by gpui_ios_get_window().
  #[unsafe(no_mangle)]
  pub extern "C" fn gpui_ios_hide_keyboard(window_ptr: *mut c_void) {
@@ -729,7 +759,7 @@ index 418c880..178eb29 100644
  }
  
  /// Handle text input from the software keyboard.
-@@ -420,14 +632,12 @@ pub extern "C" fn gpui_ios_hide_keyboard(window_ptr: *mut c_void) {
+@@ -420,14 +661,12 @@ pub extern "C" fn gpui_ios_hide_keyboard(window_ptr: *mut c_void) {
  /// - `text_ptr`: Pointer to NSString with the entered text
  #[unsafe(no_mangle)]
  pub extern "C" fn gpui_ios_handle_text_input(window_ptr: *mut c_void, text_ptr: *mut c_void) {
@@ -748,7 +778,7 @@ index 418c880..178eb29 100644
  }
  
  /// Handle a key event from an external keyboard.
-@@ -444,19 +654,9 @@ pub extern "C" fn gpui_ios_handle_key_event(
+@@ -444,19 +683,9 @@ pub extern "C" fn gpui_ios_handle_key_event(
      modifiers: u32,
      is_key_down: bool,
  ) {
@@ -770,7 +800,7 @@ index 418c880..178eb29 100644
  }
  
  /// Called from ObjC when the app receives a URL to open.
-@@ -560,7 +760,7 @@ pub fn run_app() {
+@@ -560,7 +789,7 @@ pub fn run_app() {
              finish_launching: std::cell::UnsafeCell::new(None),
          };
          let _ = IOS_APP_STATE.set(state);
@@ -779,7 +809,7 @@ index 418c880..178eb29 100644
      }
  
      let platform = Rc::new(super::IosPlatform::new());
-@@ -613,31 +813,30 @@ pub extern "C" fn gpui_ios_set_embedded() {
+@@ -613,31 +842,30 @@ pub extern "C" fn gpui_ios_set_embedded() {
  
  /// Borrow the GPUI controller for UIKit child-controller containment.
  /// The application must remain alive while the host uses this controller.

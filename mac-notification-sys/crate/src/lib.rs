@@ -119,11 +119,15 @@ pub fn send_notification(
 /// Returns once the notification is delivered (or after a short timeout).
 /// Like waiting for a response, this needs the main run loop to be
 /// running: the notification center calls back on the main thread, and
-/// so `handler` is called there.
+/// `handler` is called there, on the main queue's next turn after that
+/// callback has returned (so it may send notifications itself). A panic in
+/// it is caught and logged.
 ///
 /// A notification dismissed without its close button (or removed from
 /// Notification Center) never calls back; at most [`MAX_HANDLERS`]
-/// handlers are kept, and past them the oldest are dropped uncalled.
+/// handlers are kept for notifications shown now, and as many for those
+/// scheduled for later (`delivery_date`), and past them the oldest of
+/// each are dropped uncalled.
 ///
 /// # Example:
 ///
@@ -163,7 +167,7 @@ pub fn send_notification_with_handler(
         .unwrap_or_else(|e| e.into_inner())
         .insert(id, entry);
     // Kept past this call, until answered or forgotten (`MAX_HANDLERS`).
-    pending_guard::remember_handler(id);
+    pending_guard::remember_handler(id, options.and_then(|o| o.delivery_date).is_some());
 
     unsafe {
         sys::sendNotification(

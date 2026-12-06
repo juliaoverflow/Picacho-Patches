@@ -25,6 +25,12 @@ CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/picacho-patches"
 
 die() { echo "error: $*" >&2; exit 1; }
 
+# Every scratch directory lives under one, removed however the script ends
+# (a `die` included), so none is left behind in the system's temp folder.
+SCRATCH="$(mktemp -d)"
+trap 'rm -rf "$SCRATCH"' EXIT
+scratch() { mktemp -d "$SCRATCH/XXXXXX"; }
+
 all_crates() {
     local dir
     for dir in "$ROOT"/*/crate/Cargo.toml; do
@@ -101,7 +107,7 @@ fetch_upstream() {
     file="$CACHE/$name-$commit.tar"
     if [ ! -f "$file" ]; then
         mkdir -p "$CACHE"
-        work="$(mktemp -d)"
+        work="$(scratch)"
         git -C "$work" init -q
         git -C "$work" fetch -q --depth 1 "$url" "$commit" || { rm -rf "$work"; die "cannot fetch $commit from $url"; }
         # shellcheck disable=SC2086 # paths is a list
@@ -156,6 +162,19 @@ patch_count() {
     echo "$count"
 }
 
+# The number the next patch takes: one past the highest (patches dropped
+# when upstream took them leave gaps, so the count would reuse a number).
+next_patch_number() {
+    local patch number highest=0
+    for patch in "$1"/patches/[0-9][0-9][0-9][0-9]-*.patch; do
+        [ -e "$patch" ] || continue
+        number="$(basename "$patch")"
+        number=$((10#${number:0:4}))
+        [ "$number" -gt "$highest" ] && highest="$number"
+    done
+    echo $((highest + 1))
+}
+
 # Files under a crate/ that git ignores (releases often ship a .gitignore
 # naming Cargo.lock): they're on disk here but never committed, so a fresh
 # clone lacks them. Add them with `git add -f`.
@@ -165,22 +184,28 @@ ignored_files() {
 }
 
 cmd_check() {
-    local crates name dir work ignored failed=0
+    local crates name dir work ignored ok failed=0
     if [ $# -gt 0 ]; then crates="$*"; else crates="$(all_crates)"; fi
     for name in $crates; do
         dir="$(crate_dir "$name")"
-        work="$(mktemp -d)"
+        work="$(scratch)"
         build "$name" "$(current_version "$dir")" "$work/crate"
+        # Both are reported: a crate can have ignored files and differ too.
         ignored="$(ignored_files "$name")"
+        ok=1
         if [ -n "$ignored" ]; then
             echo "IGNORED $name: git ignores these files of crate/, so they aren't committed (git add -f them):"
             echo "$ignored" | sed 's/^/  /'
-            failed=1
-        elif diff -rq "$work/crate" "$dir/crate" >/dev/null; then
-            echo "ok      $name $(current_version "$dir")"
-        else
+            ok=0
+        fi
+        if ! diff -rq "$work/crate" "$dir/crate" >/dev/null; then
             echo "DIFFERS $name: crate/ is not the release plus patches/:"
             diff -rq "$work/crate" "$dir/crate" | sed "s|$work/crate|release+patches|; s|$dir/crate|crate|" || true
+            ok=0
+        fi
+        if [ "$ok" = 1 ]; then
+            echo "ok      $name $(current_version "$dir")"
+        else
             failed=1
         fi
         rm -rf "$work"
@@ -193,7 +218,7 @@ cmd_rebuild() {
     local name="$1" dir version work
     dir="$(crate_dir "$name")"
     version="${2:-$(current_version "$dir")}"
-    work="$(mktemp -d)"
+    work="$(scratch)"
     build "$name" "$version" "$work/crate" keep
     rm -rf "$dir/crate"
     mv "$work/crate" "$dir/crate"
@@ -203,15 +228,14 @@ cmd_rebuild() {
 
 cmd_save() {
     [ $# -ge 2 ] || die "usage: vendor.sh save <crate> <name> [description...]"
-    local name="$1" patch_name="$2" dir work count out status
+    local name="$1" patch_name="$2" dir work out status
     shift 2
     dir="$(crate_dir "$name")"
-    work="$(mktemp -d)"
+    work="$(scratch)"
     build "$name" "$(current_version "$dir")" "$work/a"
     cp -R "$dir/crate" "$work/b"
     mkdir -p "$dir/patches"
-    count="$(patch_count "$dir")"
-    out="$dir/patches/$(printf '%04d' $((count + 1)))-$patch_name.patch"
+    out="$dir/patches/$(printf '%04d' "$(next_patch_number "$dir")")-$patch_name.patch"
     {
         [ $# -gt 0 ] && printf '%s\n\n' "$*"
         status=0

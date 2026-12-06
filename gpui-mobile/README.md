@@ -80,7 +80,10 @@ that keeps the scenes (Picacho's `packaging/ios/main.m`):
   that update, which can be a touch on the window's own close button. The
   window's views, FFI calls and keyboard observers hold it through their
   calls, and every function taking a window pointer checks it is one still
-  open. Windows release their UIKit objects and renderer once closed.
+  open. A closed window's allocation is kept (a `Weak` of it, a few hundred
+  bytes each), so no later window is made at its address: a host's stale
+  pointer matches no window rather than a new one. Windows release their
+  UIKit objects and renderer once closed.
 - Windows share one GPU context (one Metal device), made with the first.
 - `viewDidLayoutSubviews` lays out its own window only; the status bar
   style goes to every window. Keyboard and safe-area calls that name no

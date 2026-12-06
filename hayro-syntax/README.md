@@ -24,16 +24,28 @@ application sets them once for every document):
   the pure-Rust fallback, checked before each write), LZW and RunLength fail
   past it, as an undecodable stream does. Upstream, a few kilobytes of
   deflated zeros inflated to whatever they stood for (`read_to_end`), and a
-  RunLength stream to 64 times its size.
+  RunLength stream to 64 times its size. The limit is per filter: a chain
+  of filters frees each output once the next has read it, so at most two
+  are held at once. The default suits a computer; an application on a
+  phone sets less (Picacho sets 64 MiB there, 128 MiB in its renderer
+  process).
 - `max_image_pixels` (default 100 million, at least one million): the most
   pixels one image may have. DCT (the dictionary's size and the JPEG's own,
   read from its headers before decoding), JPX (before decoding), JBIG2 (the
   page's size, before its output is allocated) and CCITT (columns × rows,
   and with no rows given, the rows decoded) fail past it. Upstream sized
   their output from these, up to 65,535 × 65,535 pixels (12 GB for a JPEG).
+  `set_max_image_pixels` also sets what one JBIG2 decode may allocate in
+  all, four bytes a pixel (hayro-jbig2's `limits::set_max_decode_bytes`):
+  the page's size bounds only the page, not its symbol dictionaries and
+  regions. This needs [hayro-jbig2](../hayro-jbig2)'s patch 0001, so that
+  crate is patched wherever this one is.
 
 `image_allowed` and `image_samples_allowed` are for hayro-interpret's
 checks (its patch 0001).
+
+To run the crate's tests, add `hayro-jbig2 = { path = "../hayro-jbig2/crate" }`
+(adjusted to where `crate/` is copied) under `[patch.crates-io]`.
 
 The two upstream tests `pdf::tests::pdf_version_catalog` and
 `pdf_version_header` need test files the crates.io release doesn't include;

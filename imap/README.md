@@ -32,6 +32,12 @@ a literal size too large to hold is an error rather than a wait; literal
 bytes are read as they arrive, not into memory set aside for the announced
 size; and the debug output no longer panics on a line shorter than CRLF.
 
+The crate doesn't bound a response's size itself: a literal or a line is
+read for as long as it goes on. Picacho bounds every command's responses
+underneath it, at the socket (`RESPONSE_LIMIT`, 32 MB, in its
+`src/sync/wire.rs`), so a server can't make it allocate more; another user
+of this patch needs a bound of its own there.
+
 Remove this patch when Picacho moves to an `imap` release that reads
 responses this way.
 
@@ -46,6 +52,10 @@ parse and left the rest unread. The next command then read this reply as
 its own, so the connection had to be dropped. Now Picacho can ask again on
 the same connection, one message at a time, and download the messages it
 can't describe whole.
+
+The parsed responses around the unreadable one in the same reply are not
+returned (the error holds only the unreadable one): the caller asks again,
+for less, as Picacho does.
 
 A response the parser asks more of than its framing found (`Incomplete`
 after the retries), and a tagged reply that doesn't parse, are still

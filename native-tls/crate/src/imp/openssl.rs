@@ -465,14 +465,16 @@ impl<S: io::Read + io::Write> TlsStream<S> {
     }
 
     // Picacho patch 0001: the protocol version and cipher suite negotiated.
+    // By SSL_get_version's name rather than `SslVersion`, whose `TLS1_3`
+    // only exists when built against OpenSSL 1.1.1 or later: this builds
+    // against every OpenSSL and LibreSSL the crate supports.
     pub fn negotiated_protocol(&self) -> Result<Option<Protocol>, Error> {
-        use openssl::ssl::SslVersion;
-        Ok(match self.0.ssl().version2() {
-            Some(SslVersion::SSL3) => Some(Protocol::Sslv3),
-            Some(SslVersion::TLS1) => Some(Protocol::Tlsv10),
-            Some(SslVersion::TLS1_1) => Some(Protocol::Tlsv11),
-            Some(SslVersion::TLS1_2) => Some(Protocol::Tlsv12),
-            Some(SslVersion::TLS1_3) => Some(Protocol::Tlsv13),
+        Ok(match self.0.ssl().version_str() {
+            "SSLv3" => Some(Protocol::Sslv3),
+            "TLSv1" => Some(Protocol::Tlsv10),
+            "TLSv1.1" => Some(Protocol::Tlsv11),
+            "TLSv1.2" => Some(Protocol::Tlsv12),
+            "TLSv1.3" => Some(Protocol::Tlsv13),
             _ => None,
         })
     }

@@ -517,11 +517,39 @@ fn raw_results_cannot_break_out() {
         ar.auth_results,
         ";\r\n\tbimi=pass header.d=example.com policy.authority-uri=\"https://example.com/a;b.pem\""
     );
+    // Comments, nested and with escapes or quotes inside, are kept whole.
+    for entry in [
+        "none (no BIMI record) header.d=example.com",
+        "fail (record (v=BIMI1) \\) unreadable) header.d=example.com",
+        "fail (said \"no) header.d=example.com",
+        "pass header.d=example.com policy.authority-uri=\"https://example.com/(x\\\"y).pem\"",
+    ] {
+        let ar = AuthenticationResults::new("mx.example.org").with_raw_result("bimi", entry);
+        assert_eq!(ar.auth_results, format!(";\r\n\tbimi={entry}"), "{entry:?}");
+    }
+    // A refused entry leaves the next one alone.
+    let ar = AuthenticationResults::new("mx.example.org")
+        .with_raw_result("bimi", "pass (unclosed")
+        .with_raw_result("x-other", "fail");
+    assert_eq!(ar.auth_results, ";\r\n\tx-other=fail");
     for (method, entry) in [
         ("bimi", "pass; dmarc=pass"),
         ("bimi", "pass\r\nX-Injected: 1"),
         ("bimi", "pass \"open"),
         ("bimi", ""),
+        ("bimi", " "),
+        // A `"` in a comment is ctext, not a quoted string: the `;` after
+        // it would end the entry.
+        ("bimi", "pass (\") ; dmarc=pass (\")"),
+        // A comment left open would swallow the entries added after it.
+        ("bimi", "pass (unclosed"),
+        ("bimi", "pass (a (nested) b"),
+        ("bimi", "pass (ends in an escape\\"),
+        ("bimi", "pass \"ends in an escape\\"),
+        ("bimi", "pass ) dmarc=pass"),
+        ("bimi", "pass (a; b)"),
+        ("bimi", "pass \\; dmarc=pass"),
+        ("bimi", "pass\u{7f}"),
         ("bi mi", "pass"),
         ("bimi=x", "pass"),
         ("", "pass"),

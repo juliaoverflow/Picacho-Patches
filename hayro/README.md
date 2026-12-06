@@ -19,9 +19,11 @@ these limits are what stand between a hostile PDF and the app.
 The renderer's caches are kept to a number of entries, each emptied when
 full:
 
-- soft masks, at most 16 per page render (`MAX_CACHED_SOFT_MASKS`): each is
-  as large as the page's pixmap, and a page with thousands of distinct soft
-  masks kept one for each;
+- soft masks, at most 16 per page render (`MAX_CACHED_SOFT_MASKS`) and at
+  most 64 MiB of them (`MAX_CACHED_SOFT_MASK_BYTES`; a mask takes a byte a
+  pixel of the page, so at high resolutions fewer fit, and one larger than
+  that is drawn but not kept): each is as large as the page's pixmap, and a
+  page with thousands of distinct soft masks kept one for each;
 - rasterized glyphs, at most 8,192 per `RenderCache` (`MAX_CACHED_GLYPHS`,
   each at most 128 × 128 pixels);
 - glyph outlines, at most 65,536 per `RenderCache` (`MAX_CACHED_OUTLINES`).

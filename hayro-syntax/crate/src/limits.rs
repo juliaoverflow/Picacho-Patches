@@ -6,7 +6,10 @@
 //! image is treated as undecodable) rather than allocating without bound.
 //!
 //! The limits are process-wide, so that an application can set them once
-//! for every document it opens.
+//! for every document it opens. JBIG2 images are also held to a budget of
+//! memory for each decode (hayro-jbig2's patch 0001), which
+//! [`set_max_image_pixels`] sets too; until it is called, hayro-jbig2's own
+//! default (256 MiB) applies.
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -35,8 +38,18 @@ pub fn max_image_pixels() -> u64 {
 }
 
 /// Sets [`max_image_pixels`] (at least one million).
+///
+/// JBIG2 decoding (hayro-jbig2's patch 0001) is held to four bytes a pixel
+/// of it in all: what one JBIG2 image's decode may allocate, its symbol
+/// dictionaries, regions and page bitmap together (a page bitmap takes an
+/// eighth of a byte a pixel).
 pub fn set_max_image_pixels(pixels: u64) {
-    MAX_IMAGE_PIXELS.store(pixels.max(1_000_000), Ordering::Relaxed);
+    let pixels = pixels.max(1_000_000);
+    MAX_IMAGE_PIXELS.store(pixels, Ordering::Relaxed);
+    #[cfg(feature = "images")]
+    hayro_jbig2::limits::set_max_decode_bytes(
+        usize::try_from(pixels.saturating_mul(4)).unwrap_or(usize::MAX),
+    );
 }
 
 /// Whether an image of `width` × `height` pixels is within
@@ -76,5 +89,16 @@ mod tests {
         assert!(image_samples_allowed(10_000, 10_000, 4));
         assert!(!image_samples_allowed(10_000, 10_000, 5));
         assert!(image_samples_allowed(5_000, 5_000, 16));
+    }
+
+    #[cfg(feature = "images")]
+    #[test]
+    fn jbig2_follows_the_pixel_limit() {
+        // The default again (other tests rely on it): four bytes a pixel.
+        set_max_image_pixels(DEFAULT_MAX_IMAGE_PIXELS);
+        assert_eq!(
+            hayro_jbig2::limits::max_decode_bytes() as u64,
+            DEFAULT_MAX_IMAGE_PIXELS * 4
+        );
     }
 }

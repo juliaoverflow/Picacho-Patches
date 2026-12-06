@@ -45,7 +45,10 @@ fn complete_notification(id: &[u8; 16], response: NotificationResponse) {
     });
     if let Some(handler) = handler {
         log::trace!("complete_notification: calling the handler: {response:?}");
-        handler(response);
+        // Not from inside the notification center's callback: a handler
+        // that sends a notification spins the run loop there (waiting for
+        // its delivery), and the center finishes with this one first.
+        crate::pending_guard::call_later(handler, response);
         return;
     }
     if let Some(entry) = entry {
@@ -473,16 +476,23 @@ mod tests {
             id[..8].copy_from_slice(&(i as u64).to_le_bytes());
             id
         };
+        // One scheduled for later, before many shown now.
+        let scheduled = id_of(usize::MAX);
+        let _scheduled_responses = insert_handler_entry(scheduled);
+        remember_handler(scheduled, true);
         let mut receivers = Vec::new();
         for i in 0..MAX_HANDLERS + 3 {
             receivers.push(insert_handler_entry(id_of(i)));
-            remember_handler(id_of(i));
+            remember_handler(id_of(i), false);
         }
-        assert!(remembered_handlers() <= MAX_HANDLERS);
+        assert!(remembered_handlers(false) <= MAX_HANDLERS);
         let pending = pending().lock().unwrap();
         // The oldest are forgotten, the newest kept.
         assert!((0..3).all(|i| pending.get(&id_of(i)).is_none()));
         assert!(pending.get(&id_of(MAX_HANDLERS + 2)).is_some());
+        // Shown notifications don't count against scheduled ones.
+        assert!(pending.get(&scheduled).is_some());
+        assert_eq!(remembered_handlers(true), 1);
         drop(pending);
         // A forgotten handler is dropped, never called.
         assert!(receivers[0].try_recv().is_err());

@@ -1,4 +1,4 @@
-Limits on what decoding a PDF's streams and images may allocate: limits::max_decoded_stream for each filter's output (Flate, LZW, RunLength) and limits::max_image_pixels for the images DCT, JPX, JBIG2 and CCITT decode.
+Limits on what decoding a PDF's streams and images may allocate: limits::max_decoded_stream for each filter's output (Flate, LZW, RunLength) and limits::max_image_pixels for the images DCT, JPX, JBIG2 and CCITT decode, which also sets hayro-jbig2's limit on one JBIG2 decode (its patch 0001).
 
 diff --git a/src/filter/ccitt.rs b/src/filter/ccitt.rs
 index f35aa20..fff1b61 100644
@@ -126,7 +126,7 @@ index 1caafe5..865a721 100644
          params.bpc.unwrap_or(image.original_bit_depth())
      } else {
 diff --git a/src/filter/lzw_flate.rs b/src/filter/lzw_flate.rs
-index eaeb560..6e783a6 100644
+index eaeb560..e4a1445 100644
 --- a/src/filter/lzw_flate.rs
 +++ b/src/filter/lzw_flate.rs
 @@ -15,16 +15,25 @@ pub(crate) mod flate {
@@ -264,8 +264,8 @@ index eaeb560..6e783a6 100644
      use crate::object::Dict;
  
 +    /// A deflate stream of `blocks` stored blocks of 65,535 zeros each.
-+    fn stored_zeros(blocks: usize) -> alloc::vec::Vec<u8> {
-+        let mut out = alloc::vec::Vec::new();
++    fn stored_zeros(blocks: usize) -> Vec<u8> {
++        let mut out = Vec::new();
 +        for i in 0..blocks {
 +            out.push(u8::from(i + 1 == blocks));
 +            out.extend_from_slice(&[0xFF, 0xFF, 0x00, 0x00]);
@@ -322,10 +322,10 @@ index b8d5a34..6ade5a6 100644
  pub mod page;
 diff --git b/src/limits.rs b/src/limits.rs
 new file mode 100644
-index 0000000..5e3039b
+index 0000000..f8a7194
 --- /dev/null
 +++ b/src/limits.rs
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,104 @@
 +//! Limits on what decoding a PDF's streams and images may allocate.
 +//!
 +//! A PDF's streams and images name their own sizes: a few kilobytes of
@@ -334,7 +334,10 @@ index 0000000..5e3039b
 +//! image is treated as undecodable) rather than allocating without bound.
 +//!
 +//! The limits are process-wide, so that an application can set them once
-+//! for every document it opens.
++//! for every document it opens. JBIG2 images are also held to a budget of
++//! memory for each decode (hayro-jbig2's patch 0001), which
++//! [`set_max_image_pixels`] sets too; until it is called, hayro-jbig2's own
++//! default (256 MiB) applies.
 +
 +use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 +
@@ -363,8 +366,18 @@ index 0000000..5e3039b
 +}
 +
 +/// Sets [`max_image_pixels`] (at least one million).
++///
++/// JBIG2 decoding (hayro-jbig2's patch 0001) is held to four bytes a pixel
++/// of it in all: what one JBIG2 image's decode may allocate, its symbol
++/// dictionaries, regions and page bitmap together (a page bitmap takes an
++/// eighth of a byte a pixel).
 +pub fn set_max_image_pixels(pixels: u64) {
-+    MAX_IMAGE_PIXELS.store(pixels.max(1_000_000), Ordering::Relaxed);
++    let pixels = pixels.max(1_000_000);
++    MAX_IMAGE_PIXELS.store(pixels, Ordering::Relaxed);
++    #[cfg(feature = "images")]
++    hayro_jbig2::limits::set_max_decode_bytes(
++        usize::try_from(pixels.saturating_mul(4)).unwrap_or(usize::MAX),
++    );
 +}
 +
 +/// Whether an image of `width` × `height` pixels is within
@@ -404,5 +417,16 @@ index 0000000..5e3039b
 +        assert!(image_samples_allowed(10_000, 10_000, 4));
 +        assert!(!image_samples_allowed(10_000, 10_000, 5));
 +        assert!(image_samples_allowed(5_000, 5_000, 16));
++    }
++
++    #[cfg(feature = "images")]
++    #[test]
++    fn jbig2_follows_the_pixel_limit() {
++        // The default again (other tests rely on it): four bytes a pixel.
++        set_max_image_pixels(DEFAULT_MAX_IMAGE_PIXELS);
++        assert_eq!(
++            hayro_jbig2::limits::max_decode_bytes() as u64,
++            DEFAULT_MAX_IMAGE_PIXELS * 4
++        );
 +    }
 +}

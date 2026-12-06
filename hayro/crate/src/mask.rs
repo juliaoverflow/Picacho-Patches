@@ -7,6 +7,10 @@ use vello_cpu::{Mask, Pixmap, RenderSettings};
 
 /// The most soft masks a renderer keeps drawn (`Renderer::cached_soft_mask`).
 const MAX_CACHED_SOFT_MASKS: usize = 16;
+/// The most bytes of soft masks a renderer keeps drawn: a mask takes a byte
+/// a pixel of the page, so at high resolutions far fewer than
+/// `MAX_CACHED_SOFT_MASKS` fit.
+const MAX_CACHED_SOFT_MASK_BYTES: usize = 64 << 20;
 
 impl Renderer<'_> {
     pub(super) fn apply_soft_mask(&mut self, mask: Option<&SoftMask<'_>>) {
@@ -56,16 +60,25 @@ impl Renderer<'_> {
 
     /// The soft mask cached as `key`, else drawn with `draw` and cached.
     /// Each mask is as large as the page's pixmap, so at most
-    /// `MAX_CACHED_SOFT_MASKS` are kept: a page with many distinct soft
-    /// masks would otherwise keep a page-sized mask for each.
+    /// `MAX_CACHED_SOFT_MASKS` are kept, and no more than
+    /// `MAX_CACHED_SOFT_MASK_BYTES` of them: a page with many distinct soft
+    /// masks would otherwise keep a page-sized mask for each. A mask larger
+    /// than that on its own is drawn but not kept.
     fn cached_soft_mask(&mut self, key: u128, draw: impl FnOnce() -> Mask) -> Mask {
         if let Some(mask) = self.soft_mask_cache.get(&key) {
             return mask.clone();
         }
-        if self.soft_mask_cache.len() >= MAX_CACHED_SOFT_MASKS {
+        let mask = draw();
+        let bytes = mask_bytes(&mask);
+        if bytes > MAX_CACHED_SOFT_MASK_BYTES {
+            return mask;
+        }
+        let cached: usize = self.soft_mask_cache.values().map(mask_bytes).sum();
+        if self.soft_mask_cache.len() >= MAX_CACHED_SOFT_MASKS
+            || cached + bytes > MAX_CACHED_SOFT_MASK_BYTES
+        {
             self.soft_mask_cache.clear();
         }
-        let mask = draw();
         self.soft_mask_cache.insert(key, mask.clone());
         mask
     }
@@ -73,6 +86,11 @@ impl Renderer<'_> {
     pub(super) fn pop_transparency_group(&mut self) {
         self.ctx.pop_layer();
     }
+}
+
+/// The bytes a soft mask holds: one a pixel.
+fn mask_bytes(mask: &Mask) -> usize {
+    usize::from(mask.width()) * usize::from(mask.height())
 }
 
 fn draw_soft_mask(
