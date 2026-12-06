@@ -22,7 +22,6 @@ which crates.io doesn't carry, as a Git dependency).
 | [imap-proto](imap-proto) 0.10.2 | Gmail FETCH attributes; unmodeled untagged data; builds as a patched dependency; extension data (thread/email ids, PREVIEW, SAVEDATE, BINARY, ESEARCH, SORT, THREAD, VANISHED); IMAP4rev2-only servers; UIDONLY's UIDFETCH; STATUS=SIZE and URLAUTH; literals in extension replies; STATUS APPENDLIMIT; any METADATA entry; FETCH ANNOTATION; STATUS MAILBOXID |
 | [mac-notification-sys](mac-notification-sys) 0.6.15 | Notifications answered by a callback rather than a waiting thread each |
 | [native-tls](native-tls) 0.2.18 | The negotiated TLS version and cipher suite (`negotiated_protocol`, `negotiated_cipher`) |
-| [protected_email_bridge](protected_email_bridge) `57ea63b` | A proxy for the API client and file storage (per-account proxies and Tor for Proton accounts) |
 | [reqwest](reqwest) 0.13.5 | The negotiated TLS version and cipher suite in `TlsInfo` with native-tls |
 | [schannel](schannel) 0.1.30 | The negotiated protocol and cipher suite, for native-tls |
 | [stylo](stylo) 0.24.0 | prefers-reduced-motion and prefers-contrast media features |
