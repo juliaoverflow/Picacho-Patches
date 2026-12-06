@@ -9,6 +9,7 @@
 #
 #   scripts/vendor.sh add <crate> <ver>       start a folder from a release
 #   scripts/vendor.sh check [crate...]        crate/ equals its release + patches
+#                                             (and git ignores none of it)
 #   scripts/vendor.sh rebuild <crate> [ver]   rebuild crate/ from release ver
 #                                             (default: the current one; a
 #                                             Git crate uses its UPSTREAM)
@@ -155,14 +156,27 @@ patch_count() {
     echo "$count"
 }
 
+# Files under a crate/ that git ignores (releases often ship a .gitignore
+# naming Cargo.lock): they're on disk here but never committed, so a fresh
+# clone lacks them. Add them with `git add -f`.
+ignored_files() {
+    git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
+    git -C "$ROOT" ls-files --others --ignored --exclude-standard -- "$1/crate"
+}
+
 cmd_check() {
-    local crates name dir work failed=0
+    local crates name dir work ignored failed=0
     if [ $# -gt 0 ]; then crates="$*"; else crates="$(all_crates)"; fi
     for name in $crates; do
         dir="$(crate_dir "$name")"
         work="$(mktemp -d)"
         build "$name" "$(current_version "$dir")" "$work/crate"
-        if diff -rq "$work/crate" "$dir/crate" >/dev/null; then
+        ignored="$(ignored_files "$name")"
+        if [ -n "$ignored" ]; then
+            echo "IGNORED $name: git ignores these files of crate/, so they aren't committed (git add -f them):"
+            echo "$ignored" | sed 's/^/  /'
+            failed=1
+        elif diff -rq "$work/crate" "$dir/crate" >/dev/null; then
             echo "ok      $name $(current_version "$dir")"
         else
             echo "DIFFERS $name: crate/ is not the release plus patches/:"
@@ -218,5 +232,5 @@ case "${1:-}" in
     check) shift; cmd_check "$@" ;;
     rebuild) shift; cmd_rebuild "$@" ;;
     save) shift; cmd_save "$@" ;;
-    *) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    *) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
