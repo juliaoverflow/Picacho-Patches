@@ -1,0 +1,122 @@
+Authentication-Results entries for methods the crate doesn't build (bimi), also in ARC seals
+
+diff --git a/src/arc/seal.rs b/src/arc/seal.rs
+index 4d80641..b6c09d0 100644
+--- a/src/arc/seal.rs
++++ b/src/arc/seal.rs
+@@ -330,13 +330,23 @@ mod test {
+             "ARC validation failed: {:?}",
+             arc_result.result()
+         );
+-        let auth_results = AuthenticationResults::new(d).with_dkim_results(&dkim_result, d);
++        // An entry the crate doesn't build is sealed too, and the next hop
++        // verifies the seal over it.
++        let auth_results = AuthenticationResults::new(d)
++            .with_dkim_results(&dkim_result, d)
++            .with_raw_result("bimi", "none (no BIMI record) header.d=manchego.org");
+         let arc = ArcSealer::from_key(pk)
+             .domain(d)
+             .selector(s)
+             .headers(["From", "To", "Subject", "DKIM-Signature"])
+             .seal(&message, &auth_results, &arc_result)
+             .unwrap_or_else(|err| panic!("Got {err:?} for {raw_message}"));
++        assert!(
++            arc.to_header()
++                .contains(";\r\n\tbimi=none (no BIMI record) header.d=manchego.org"),
++            "{}",
++            arc.to_header()
++        );
+         format!(
+             "{}{}{}",
+             arc.to_header(),
+diff --git a/src/auth_results/tests.rs b/src/auth_results/tests.rs
+index 9e118ef..b5b5722 100644
+--- a/src/auth_results/tests.rs
++++ b/src/auth_results/tests.rs
+@@ -506,3 +506,27 @@ fn dkim2_comment_is_escaped() {
+         "permerror (DKIM2-Signature i=2 MAIL FROM <alice\\(work\\)\\\\x@example.com> did not match)"
+     );
+ }
++
++// Entries this crate doesn't build are added as given, unless they could
++// split the header or add entries of their own.
++#[test]
++fn raw_results_cannot_break_out() {
++    let ar = AuthenticationResults::new("mx.example.org")
++        .with_raw_result("bimi", "pass header.d=example.com policy.authority-uri=\"https://example.com/a;b.pem\"");
++    assert_eq!(
++        ar.auth_results,
++        ";\r\n\tbimi=pass header.d=example.com policy.authority-uri=\"https://example.com/a;b.pem\""
++    );
++    for (method, entry) in [
++        ("bimi", "pass; dmarc=pass"),
++        ("bimi", "pass\r\nX-Injected: 1"),
++        ("bimi", "pass \"open"),
++        ("bimi", ""),
++        ("bi mi", "pass"),
++        ("bimi=x", "pass"),
++        ("", "pass"),
++    ] {
++        let ar = AuthenticationResults::new("mx.example.org").with_raw_result(method, entry);
++        assert!(ar.auth_results.is_empty(), "{method:?} {entry:?}");
++    }
++}
+diff --git a/src/auth_results.rs b/src/auth_results.rs
+index 1fa225e..fdb3adc 100644
+--- a/src/auth_results.rs
++++ b/src/auth_results.rs
+@@ -293,6 +293,54 @@ impl<'x> AuthenticationResults<'x> {
+         });
+     }
+ 
++    /// Adds a method entry this crate doesn't build itself (for example
++    /// `bimi`). See [`set_raw_result`](Self::set_raw_result).
++    pub fn with_raw_result(mut self, method: &str, entry: &str) -> Self {
++        self.set_raw_result(method, entry);
++        self
++    }
++
++    /// Adds a method entry this crate doesn't build itself: `method` is the
++    /// method name (`bimi`), `entry` what follows `method=`: the result,
++    /// then any comment and properties (`pass header.d=example.com`).
++    ///
++    /// Nothing is added when `method` isn't a method name (ALPHA, DIGIT,
++    /// `-`, `_`, `.`), or `entry` holds a CR, LF, `;` outside a quoted
++    /// string, or another control character, so the header can't be split
++    /// or given other entries. Values from the message must be sanitized
++    /// or quoted by the caller, as RFC 8601's `pvalue` grammar requires.
++    pub fn set_raw_result(&mut self, method: &str, entry: &str) {
++        let method_ok = !method.is_empty()
++            && method
++                .bytes()
++                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
++        let mut quoted = false;
++        let mut escaped = false;
++        let entry_ok = !entry.is_empty()
++            && entry.chars().all(|c| {
++                if c.is_control() {
++                    return false;
++                }
++                if escaped {
++                    escaped = false;
++                } else if quoted && c == '\\' {
++                    escaped = true;
++                } else if c == '"' {
++                    quoted = !quoted;
++                } else if c == ';' && !quoted {
++                    return false;
++                }
++                true
++            })
++            && !quoted;
++        if method_ok && entry_ok {
++            self.auth_results.push_str(";\r\n\t");
++            self.auth_results.push_str(method);
++            self.auth_results.push('=');
++            self.auth_results.push_str(entry);
++        }
++    }
++
+     /// Adds an `iprev` entry. See [`set_iprev_result`](Self::set_iprev_result).
+     pub fn with_iprev_result(mut self, iprev: &IprevOutput, remote_ip: IpAddr) -> Self {
+         self.set_iprev_result(iprev, remote_ip);

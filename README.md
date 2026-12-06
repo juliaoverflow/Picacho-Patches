@@ -1,6 +1,7 @@
 # Picacho Patches
 
-Third-party crates that [Picacho](https://github.com/pinaltech/Picacho) uses
+Third-party crates that [Picacho](https://github.com/pinaltech/Picacho) (and
+[Picacho Server](https://github.com/pinaltech/Picacho-Server)) use
 with small patches, pulled in through Cargo's `[patch.crates-io]` (gpui-mobile,
 which crates.io doesn't carry, as a Git dependency).
 
@@ -20,6 +21,7 @@ which crates.io doesn't carry, as a Git dependency).
 | [hayro-syntax](hayro-syntax) 0.9.0 | Limits on decoded stream sizes and image pixels |
 | [imap](imap) 2.4.1 | Responses read whole by their literals' sizes and parsed once (not again after every line) |
 | [imap-proto](imap-proto) 0.10.2 | Gmail FETCH attributes; unmodeled untagged data; builds as a patched dependency; extension data (thread/email ids, PREVIEW, SAVEDATE, BINARY, ESEARCH, SORT, THREAD, VANISHED); IMAP4rev2-only servers; UIDONLY's UIDFETCH; STATUS=SIZE and URLAUTH; literals in extension replies; STATUS APPENDLIMIT; any METADATA entry; FETCH ANNOTATION; STATUS MAILBOXID |
+| [mail-auth](mail-auth) 0.15.1 | Authentication-Results entries for methods the crate doesn't build (Picacho Server's `bimi`), also in ARC seals |
 | [mac-notification-sys](mac-notification-sys) 0.6.15 | Notifications answered by a callback rather than a waiting thread each |
 | [native-tls](native-tls) 0.2.18 | The negotiated TLS version and cipher suite (`negotiated_protocol`, `negotiated_cipher`) |
 | [reqwest](reqwest) 0.13.5 | The negotiated TLS version and cipher suite in `TlsInfo` with native-tls |
