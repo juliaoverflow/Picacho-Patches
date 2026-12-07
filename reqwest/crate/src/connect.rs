@@ -1019,7 +1019,10 @@ impl TlsInfoFactory for tokio_rustls::client::TlsStream<TokioIo<TokioIo<tokio::n
         Some(crate::tls::TlsInfo {
             peer_certificate,
             version,
-            cipher: None,
+            // Picacho patch 0001: the cipher suite, as rustls names it.
+            cipher: conn
+                .negotiated_cipher_suite()
+                .map(|suite| format!("{:?}", suite.suite())),
         })
     }
 }
@@ -1042,7 +1045,10 @@ impl TlsInfoFactory
         Some(crate::tls::TlsInfo {
             peer_certificate,
             version,
-            cipher: None,
+            // Picacho patch 0001: the cipher suite, as rustls names it.
+            cipher: conn
+                .negotiated_cipher_suite()
+                .map(|suite| format!("{:?}", suite.suite())),
         })
     }
 }
@@ -1115,7 +1121,10 @@ impl TlsInfoFactory for tokio_rustls::client::TlsStream<TokioIo<TokioIo<tokio::n
         Some(crate::tls::TlsInfo {
             peer_certificate,
             version,
-            cipher: None,
+            // Picacho patch 0001: the cipher suite, as rustls names it.
+            cipher: conn
+                .negotiated_cipher_suite()
+                .map(|suite| format!("{:?}", suite.suite())),
         })
     }
 }
@@ -1139,7 +1148,10 @@ impl TlsInfoFactory
         Some(crate::tls::TlsInfo {
             peer_certificate,
             version,
-            cipher: None,
+            // Picacho patch 0001: the cipher suite, as rustls names it.
+            cipher: conn
+                .negotiated_cipher_suite()
+                .map(|suite| format!("{:?}", suite.suite())),
         })
     }
 }
@@ -1225,7 +1237,10 @@ impl TlsInfoFactory
         Some(crate::tls::TlsInfo {
             peer_certificate,
             version,
-            cipher: None,
+            // Picacho patch 0001: the cipher suite, as rustls names it.
+            cipher: conn
+                .negotiated_cipher_suite()
+                .map(|suite| format!("{:?}", suite.suite())),
         })
     }
 }
@@ -1253,7 +1268,10 @@ impl TlsInfoFactory
         Some(crate::tls::TlsInfo {
             peer_certificate,
             version,
-            cipher: None,
+            // Picacho patch 0001: the cipher suite, as rustls names it.
+            cipher: conn
+                .negotiated_cipher_suite()
+                .map(|suite| format!("{:?}", suite.suite())),
         })
     }
 }

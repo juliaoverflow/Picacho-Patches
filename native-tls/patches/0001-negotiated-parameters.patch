@@ -1,4 +1,4 @@
-Picacho patch 0001: TlsStream::negotiated_protocol and TlsStream::negotiated_cipher say which TLS version and cipher suite a connection's handshake settled on, on every backend (OpenSSL, by SSL_get_version's name so any OpenSSL or LibreSSL builds; Secure Transport, whose suite numbers are u32 on Intel Macs; SChannel through schannel's patch 0001), for Settings → Diagnostics. Cargo.lock takes schannel 0.1.30, the release schannel's patch is made for.
+Picacho patch 0001: TlsStream::negotiated_protocol and TlsStream::negotiated_cipher say which TLS version and cipher suite a connection's handshake settled on, on every backend (OpenSSL, by SSL_get_version's name so any OpenSSL or LibreSSL builds; Secure Transport, whose suite numbers are u32 on Intel Macs; SChannel through schannel's patch 0001), for Settings → Developer → Sync Diagnostics. Cargo.lock takes schannel 0.1.30, the release schannel's patch is made for.
 
 diff --git a/Cargo.lock b/Cargo.lock
 index 933227c..b2a8d81 100644

@@ -810,7 +810,9 @@ impl TlsInfo {
     }
 
     /// Picacho patch 0001: the cipher suite negotiated with the peer, by the
-    /// name the TLS backend gives it; `None` if it cannot report it.
+    /// name the TLS backend gives it (native-tls's platform library's, or
+    /// rustls's, such as `TLS13_AES_256_GCM_SHA384`); `None` if it cannot
+    /// report it.
     pub fn cipher(&self) -> Option<&str> {
         self.cipher.as_deref()
     }

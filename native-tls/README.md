@@ -34,10 +34,10 @@ Windows with schannel patched (`[patch.crates-io]` ignores a patch the lock
 file doesn't select).
 
 Upstream has no way to ask (it exposes the peer's certificate, the channel
-binding and ALPN only), so Picacho's Settings → Diagnostics couldn't say how
-its connections to mail servers were secured: only a second connection made
-with OpenSSL could, which on macOS and Windows isn't the TLS library the
-accounts' connections use.
+binding and ALPN only), so Picacho's Settings → Developer → Sync Diagnostics
+couldn't say how its connections to mail servers were secured: only a second
+connection made with OpenSSL could, which on macOS and Windows isn't the TLS
+library the accounts' connections use.
 
 Remove this patch when Picacho moves to an upstream release that exposes the
 negotiated protocol and cipher suite.
