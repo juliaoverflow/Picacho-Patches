@@ -34,6 +34,8 @@ mod extensions;
 #[cfg(feature = "win10")]
 mod gui;
 #[cfg(feature = "win10")]
+pub mod hmac_secret;
+#[cfg(feature = "win10")]
 mod native;
 #[cfg(feature = "win10")]
 mod rp;
@@ -76,15 +78,21 @@ use windows::{
 use std::{pin::Pin, slice::from_raw_parts};
 
 /// Authenticator backend for Windows Hello WebAuthn API.
-pub struct Win10 {}
-
-impl Default for Win10 {
-    fn default() -> Self {
-        Self {}
-    }
+#[derive(Default)]
+pub struct Win10 {
+    /// Once set, the operation under way is cancelled (its dialog closes).
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Win10 {
+    /// A backend whose operations are cancelled, and their dialog closed,
+    /// once `cancel` is set (`WebAuthNCancelCurrentOperation`).
+    pub fn cancellable(cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self {
+            cancel: Some(cancel),
+        }
+    }
+
     /// Returns the Windows WebAuthn API version.
     ///
     /// This may change at runtime if connecting to a Windows PC via RDP.
@@ -142,6 +150,7 @@ impl AuthenticatorBackend for Win10 {
                 None => Default::default(),
             };
         // trace!("native extn: {:?}", extensions.native_ptr());
+        let mut cancel_id = self.cancel.as_ref().and_then(|_| hmac_secret::cancellation_id());
 
         let makecredopts = WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS {
             dwVersion: WEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS_CURRENT_VERSION,
@@ -173,7 +182,10 @@ impl AuthenticatorBackend for Win10 {
             ),
             dwAttestationConveyancePreference: 0,
             dwFlags: 0,
-            pCancellationId: std::ptr::null_mut(),
+            pCancellationId: match &mut cancel_id {
+                Some(g) => g as *mut _,
+                None => std::ptr::null_mut(),
+            },
             pExcludeCredentialList: match &mut exclude_credentials {
                 None => std::ptr::null(),
                 Some(l) => &l.native,
@@ -187,19 +199,17 @@ impl AuthenticatorBackend for Win10 {
         // trace!("native: {:?}", extensions.native_ptr());
         // trace!(?makecredopts);
         let a = unsafe {
-            let r = WebAuthNAuthenticatorMakeCredential(
-                &hwnd,
-                rp.native_ptr(),
-                userinfo.native_ptr(),
-                pubkeycredparams.native_ptr(),
-                clientdata.native_ptr(),
-                Some(&makecredopts),
-            )
-            .map_err(|e| {
-                // TODO: map error codes, if we learn them...
-                error!("Error: {:?}", e);
-                WebauthnCError::Internal
-            })?;
+            let r = hmac_secret::cancellable(cancel_id, self.cancel.as_deref(), || {
+                WebAuthNAuthenticatorMakeCredential(
+                    &hwnd,
+                    rp.native_ptr(),
+                    userinfo.native_ptr(),
+                    pubkeycredparams.native_ptr(),
+                    clientdata.native_ptr(),
+                    Some(&makecredopts),
+                )
+            })
+            .map_err(|e| hmac_secret::from_hresult(e.code()))?;
 
             WinPtr::new(r, |a| WebAuthNFreeCredentialAttestation(Some(a)))
                 .ok_or(WebauthnCError::Internal)?
@@ -296,6 +306,7 @@ impl AuthenticatorBackend for Win10 {
         //     None => Box::pin(WinExtensionsRequest::<WinExtensionGetAssertionRequest>::default()),
         // };
 
+        let mut cancel_id = self.cancel.as_ref().and_then(|_| hmac_secret::cancellation_id());
         let getassertopts = WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS {
             dwVersion: WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS_CURRENT_VERSION,
             dwTimeoutMilliseconds: timeout_ms,
@@ -316,7 +327,10 @@ impl AuthenticatorBackend for Win10 {
                 Some(l) => l.into(),
             },
             pbU2fAppId: std::ptr::addr_of_mut!(app_id_used),
-            pCancellationId: std::ptr::null_mut(),
+            pCancellationId: match &mut cancel_id {
+                Some(g) => g as *mut _,
+                None => std::ptr::null_mut(),
+            },
             pAllowCredentialList: allow_credentials.native() as *mut WEBAUTHN_CREDENTIAL_LIST,
             dwCredLargeBlobOperation: 0,
             cbCredLargeBlob: 0,
@@ -325,17 +339,15 @@ impl AuthenticatorBackend for Win10 {
 
         // trace!("WebAuthNAuthenticatorGetAssertion()");
         let a = unsafe {
-            let r = WebAuthNAuthenticatorGetAssertion(
-                &hwnd,
-                &rp_id,
-                clientdata.native_ptr(),
-                Some(&getassertopts),
-            )
-            .map_err(|e| {
-                // TODO: map error codes, if we learn them...
-                error!("Error: {:?}", e);
-                WebauthnCError::Internal
-            })?;
+            let r = hmac_secret::cancellable(cancel_id, self.cancel.as_deref(), || {
+                WebAuthNAuthenticatorGetAssertion(
+                    &hwnd,
+                    &rp_id,
+                    clientdata.native_ptr(),
+                    Some(&getassertopts),
+                )
+            })
+            .map_err(|e| hmac_secret::from_hresult(e.code()))?;
 
             WinPtr::new(r, WebAuthNFreeAssertion).ok_or(WebauthnCError::Internal)?
         };

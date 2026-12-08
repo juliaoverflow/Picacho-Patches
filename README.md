@@ -31,7 +31,7 @@ which crates.io doesn't carry, as a Git dependency).
 | [stylo_atoms](stylo_atoms) 0.24.0 | Atoms for those media features |
 | [stylo_derive](stylo_derive) 0.24.0 | ToCss explicit error type |
 | [wasm_thread](wasm_thread) 0.3.3 | No `eval` (strict content security policies) |
-| [webauthn-authenticator-rs](webauthn-authenticator-rs) 0.6.2 | The `hmac-secret` extension on makeCredential and getAssertion |
+| [webauthn-authenticator-rs](webauthn-authenticator-rs) 0.6.2 | The `hmac-secret` extension on makeCredential and getAssertion, also through Windows' WebAuthn API; cancellable Windows Hello operations |
 
 Each folder has the crate (`crate/`), its patches, its license and a README.
 A folder with an `UPSTREAM` file takes its crate from a Git commit rather
