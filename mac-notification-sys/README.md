@@ -1,7 +1,7 @@
 # mac-notification-sys
 
 Upstream: [`mac-notification-sys`](https://crates.io/crates/mac-notification-sys)
-0.6.15, from [h4llow3En/mac-notification-sys](https://github.com/h4llow3En/mac-notification-sys).
+0.6.16, from [h4llow3En/mac-notification-sys](https://github.com/h4llow3En/mac-notification-sys).
 License: MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`). Copyright belongs
 to Felix Döring, Hendrik Sollich and the mac-notification-sys contributors.
 
