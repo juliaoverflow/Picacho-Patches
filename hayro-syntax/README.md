@@ -1,6 +1,6 @@
 # hayro-syntax
 
-Upstream: [`hayro-syntax`](https://crates.io/crates/hayro-syntax) 0.9.0, from
+Upstream: [`hayro-syntax`](https://crates.io/crates/hayro-syntax) 0.10.0, from
 [LaurenzV/hayro](https://github.com/LaurenzV/hayro).
 License: MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`). Copyright belongs
 to Laurenz Stampfl and the hayro contributors.
@@ -20,10 +20,10 @@ A new module, `limits`, holds two process-wide limits (atomics, so an
 application sets them once for every document):
 
 - `max_decoded_stream` (default 256 MiB, at least 1 MiB): the most one filter
-  of a stream may decode to. Flate (both flate2's path, through `take`, and
-  the pure-Rust fallback, checked before each write), LZW and RunLength fail
-  past it, as an undecodable stream does. Upstream, a few kilobytes of
-  deflated zeros inflated to whatever they stood for (`read_to_end`), and a
+  of a stream may decode to. Flate (miniz_oxide's and, with the `unsafe`
+  feature, zlib-rs's inflater, their output buffer grown no further), LZW
+  and RunLength fail past it, as an undecodable stream does. Upstream, a few
+  kilobytes of deflated zeros inflated to whatever they stood for, and a
   RunLength stream to 64 times its size. The limit is per filter: a chain
   of filters frees each output once the next has read it, so at most two
   are held at once. The default suits a computer; an application on a
@@ -35,21 +35,17 @@ application sets them once for every document):
   page's size, before its output is allocated) and CCITT (columns × rows,
   and with no rows given, the rows decoded) fail past it. Upstream sized
   their output from these, up to 65,535 × 65,535 pixels (12 GB for a JPEG).
-  `set_max_image_pixels` also sets what one JBIG2 decode may allocate in
-  all, four bytes a pixel (hayro-jbig2's `limits::set_max_decode_bytes`):
-  the page's size bounds only the page, not its symbol dictionaries and
-  regions. This needs [hayro-jbig2](../hayro-jbig2)'s patch 0001, so that
-  crate is patched wherever this one is.
+  It also sets what one JBIG2 decode may hold at once, four bytes a pixel
+  (hayro-jbig2's `DecodeSettings::memory_limit`, new in 0.5.0, 1 GiB unless
+  set): the page's size bounds only the page, not its symbol dictionaries
+  and regions.
 
 `image_allowed` and `image_samples_allowed` are for hayro-interpret's
 checks (its patch 0001).
 
-To run the crate's tests, add `hayro-jbig2 = { path = "../hayro-jbig2/crate" }`
-(adjusted to where `crate/` is copied) under `[patch.crates-io]`.
-
-The two upstream tests `pdf::tests::pdf_version_catalog` and
-`pdf_version_header` need test files the crates.io release doesn't include;
-they fail with or without this patch.
+The three upstream tests `pdf::tests::pdf_version_catalog`,
+`pdf_version_header` and `xref_stream_in_encrypted_pdf` need test files the
+crates.io release doesn't include; they fail with or without this patch.
 
 Remove this patch when upstream bounds decoding itself.
 

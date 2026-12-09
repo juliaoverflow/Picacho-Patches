@@ -7,9 +7,8 @@
 //!
 //! The limits are process-wide, so that an application can set them once
 //! for every document it opens. JBIG2 images are also held to a budget of
-//! memory for each decode (hayro-jbig2's patch 0001), which
-//! [`set_max_image_pixels`] sets too; until it is called, hayro-jbig2's own
-//! default (256 MiB) applies.
+//! memory for each decode (hayro-jbig2's `DecodeSettings::memory_limit`),
+//! four bytes a pixel of [`max_image_pixels`].
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -39,17 +38,19 @@ pub fn max_image_pixels() -> u64 {
 
 /// Sets [`max_image_pixels`] (at least one million).
 ///
-/// JBIG2 decoding (hayro-jbig2's patch 0001) is held to four bytes a pixel
-/// of it in all: what one JBIG2 image's decode may allocate, its symbol
-/// dictionaries, regions and page bitmap together (a page bitmap takes an
-/// eighth of a byte a pixel).
+/// JBIG2 decoding is held to four bytes a pixel of it: what one JBIG2
+/// image's decode may hold at once, its symbol dictionaries, regions and
+/// page bitmap together (a page bitmap takes an eighth of a byte a pixel).
 pub fn set_max_image_pixels(pixels: u64) {
-    let pixels = pixels.max(1_000_000);
-    MAX_IMAGE_PIXELS.store(pixels, Ordering::Relaxed);
-    #[cfg(feature = "images")]
-    hayro_jbig2::limits::set_max_decode_bytes(
-        usize::try_from(pixels.saturating_mul(4)).unwrap_or(usize::MAX),
-    );
+    MAX_IMAGE_PIXELS.store(pixels.max(1_000_000), Ordering::Relaxed);
+}
+
+/// The memory one JBIG2 decode may hold (hayro-jbig2's
+/// `DecodeSettings::memory_limit`): four bytes a pixel of
+/// [`max_image_pixels`].
+#[cfg(feature = "images")]
+pub(crate) fn jbig2_memory_limit() -> usize {
+    usize::try_from(max_image_pixels().saturating_mul(4)).unwrap_or(usize::MAX)
 }
 
 /// Whether an image of `width` × `height` pixels is within
@@ -96,9 +97,6 @@ mod tests {
     fn jbig2_follows_the_pixel_limit() {
         // The default again (other tests rely on it): four bytes a pixel.
         set_max_image_pixels(DEFAULT_MAX_IMAGE_PIXELS);
-        assert_eq!(
-            hayro_jbig2::limits::max_decode_bytes() as u64,
-            DEFAULT_MAX_IMAGE_PIXELS * 4
-        );
+        assert_eq!(jbig2_memory_limit() as u64, DEFAULT_MAX_IMAGE_PIXELS * 4);
     }
 }

@@ -1,6 +1,6 @@
 # hayro
 
-Upstream: [`hayro`](https://crates.io/crates/hayro) 0.9.0, from
+Upstream: [`hayro`](https://crates.io/crates/hayro) 0.10.0, from
 [LaurenzV/hayro](https://github.com/LaurenzV/hayro).
 License: MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`). Copyright belongs
 to Laurenz Stampfl and the hayro contributors.

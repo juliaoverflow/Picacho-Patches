@@ -16,10 +16,9 @@ which crates.io doesn't carry, as a Git dependency).
 | [gpui-pre-wgpu](gpui-pre-wgpu) 0.3.16 | Backdrop blur in the wgpu renderer |
 | [gpui-pre-windows](gpui-pre-windows) 0.3.16 | Right-to-left paragraphs laid out from the right |
 | [gpui-mobile](gpui-mobile) `5f6afdb` | Builds against gpui-pre 0.3.16; iOS refresh interval; password keyboard; iOS strings; iOS multiple windows (iPad scenes) |
-| [hayro](hayro) 0.9.0 | Soft mask, glyph and outline caches kept to a number of entries (soft masks also to 64 MiB) |
-| [hayro-interpret](hayro-interpret) 0.9.0 | Images over the pixel limit aren't decoded |
-| [hayro-jbig2](hayro-jbig2) 0.4.0 | A memory budget for each decode; symbol dictionaries that never ended are errors |
-| [hayro-syntax](hayro-syntax) 0.9.0 | Limits on decoded stream sizes and image pixels (and hayro-jbig2's budget) |
+| [hayro](hayro) 0.10.0 | Soft mask, glyph and outline caches kept to a number of entries (soft masks also to 64 MiB) |
+| [hayro-interpret](hayro-interpret) 0.10.0 | Images over the pixel limit aren't decoded |
+| [hayro-syntax](hayro-syntax) 0.10.0 | Limits on decoded stream sizes and image pixels (and hayro-jbig2's memory limit) |
 | [imap](imap) 2.4.1 | Responses read whole by their literals' sizes and parsed once (not again after every line) |
 | [imap-proto](imap-proto) 0.10.2 | Gmail FETCH attributes; unmodeled untagged data; builds as a patched dependency; extension data (thread/email ids, PREVIEW, SAVEDATE, BINARY, ESEARCH, SORT, THREAD, VANISHED); IMAP4rev2-only servers; UIDONLY's UIDFETCH; STATUS=SIZE and URLAUTH; literals in extension replies; STATUS APPENDLIMIT; any METADATA entry; FETCH ANNOTATION; STATUS MAILBOXID; unknown (-1) BODYSTRUCTURE counts |
 | [mail-auth](mail-auth) 0.15.1 | Authentication-Results entries for methods the crate doesn't build (Picacho Server's `bimi`), also in ARC seals |
