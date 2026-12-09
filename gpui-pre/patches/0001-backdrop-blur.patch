@@ -1,7 +1,7 @@
 BackdropBlur primitive and Window::paint_backdrop_blur
 
 diff --git a/src/scene.rs b/src/scene.rs
-index cccc924..5599944 100644
+index b9f2d82..1b5e4c7 100644
 --- a/src/scene.rs
 +++ b/src/scene.rs
 @@ -46,6 +46,10 @@ struct Layer {
@@ -333,19 +333,19 @@ index cccc924..5599944 100644
      fn a_native_view_painted_twice_is_kept_where_it_was_painted_first() {
          let native_view = |hitbox_id: HitboxId, x: f32| PaintNativeView {
 diff --git a/src/window.rs b/src/window.rs
-index 775021f..1adb621 100644
+index 929e5bf..e706c4a 100644
 --- a/src/window.rs
 +++ b/src/window.rs
-@@ -8,7 +8,7 @@ use crate::subscription::SingleSubscriberSet;
+@@ -9,7 +9,7 @@ use crate::subscription::SingleSubscriberSet;
  use crate::taffy::TaffyLayoutEngine;
  use crate::{
      Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
--    AsyncWindowContext, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds, BoxShadow,
-+    AsyncWindowContext, AtlasTile, AvailableSpace, BackdropBlur, Background, BorderStyle, Bounds, BoxShadow,
-     Capslock, Context, Corners, CursorHideMode, CursorStyle, Decorations, DevicePixels,
-     DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity,
-     EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId, GlyphId, GpuSpecs,
-@@ -5013,6 +5013,34 @@ impl Window {
+-    AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, Background,
++    AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, BackdropBlur, Background,
+     BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle,
+     Decorations, DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId,
+     Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId,
+@@ -5323,6 +5323,34 @@ impl Window {
          }
      }
  

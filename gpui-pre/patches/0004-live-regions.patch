@@ -1,10 +1,10 @@
 Live regions: aria_live, aria_atomic and aria_busy
 
 diff --git a/src/elements/div.rs b/src/elements/div.rs
-index 8950da8..b364905 100644
+index 56bf652..3816b87 100644
 --- a/src/elements/div.rs
 +++ b/src/elements/div.rs
-@@ -1542,6 +1542,37 @@ pub trait StatefulInteractiveElement: InteractiveElement {
+@@ -1541,6 +1541,37 @@ pub trait StatefulInteractiveElement: InteractiveElement {
          self
      }
  
@@ -42,7 +42,7 @@ index 8950da8..b364905 100644
      /// Register a handler for an accessibility action on this element.
      /// The handler is called when a screen reader requests the given action.
      ///
-@@ -2215,6 +2246,9 @@ pub(crate) struct AriaProperties {
+@@ -2214,6 +2245,9 @@ pub(crate) struct AriaProperties {
      pub(crate) column_index: Option<usize>,
      pub(crate) row_count: Option<usize>,
      pub(crate) column_count: Option<usize>,
@@ -52,7 +52,7 @@ index 8950da8..b364905 100644
  }
  
  /// The interactivity struct. Powers all of the general-purpose
-@@ -3732,6 +3766,19 @@ impl Interactivity {
+@@ -3747,6 +3781,19 @@ impl Interactivity {
          if let Some(count) = self.aria.column_count {
              node.set_column_count(count);
          }
@@ -72,7 +72,7 @@ index 8950da8..b364905 100644
          if !self.click_listeners.is_empty() {
              node.add_action(accesskit::Action::Click);
          }
-@@ -5526,6 +5573,45 @@ mod tests {
+@@ -5680,6 +5727,45 @@ mod tests {
          assert_eq!(node.numeric_value_step(), Some(1.0));
      }
  
@@ -119,7 +119,7 @@ index 8950da8..b364905 100644
      /// Enter/Space -> synthesized click press/release pairing.
      struct KeyboardActivationTest {
 diff --git a/src/gpui.rs b/src/gpui.rs
-index abd966d..f8d2d77 100644
+index 6fe0a39..d628c19 100644
 --- a/src/gpui.rs
 +++ b/src/gpui.rs
 @@ -112,7 +112,7 @@ pub mod private {
@@ -132,10 +132,10 @@ index abd966d..f8d2d77 100644
  pub use anyhow::Result;
  pub use app::*;
 diff --git a/src/window/a11y/debug.rs b/src/window/a11y/debug.rs
-index ae98aa5..e013d09 100644
+index e184c3f..f791417 100644
 --- a/src/window/a11y/debug.rs
 +++ b/src/window/a11y/debug.rs
-@@ -271,6 +271,15 @@ fn node_to_json(
+@@ -273,6 +273,15 @@ fn node_to_json(
      if let Some(v) = node.orientation() {
          aria.insert("orientation".into(), json!(format!("{v:?}")));
      }

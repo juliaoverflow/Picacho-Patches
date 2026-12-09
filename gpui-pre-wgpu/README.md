@@ -1,7 +1,7 @@
 # gpui-pre-wgpu
 
-Upstream: [`gpui-pre-wgpu`](https://crates.io/crates/gpui-pre-wgpu) 0.3.14, a
-snapshot of Zed's `gpui_wgpu` crate (zed@f126950) from
+Upstream: [`gpui-pre-wgpu`](https://crates.io/crates/gpui-pre-wgpu) 0.3.16, a
+snapshot of Zed's `gpui_wgpu` crate (zed@344bcda) from
 [zed-industries/zed](https://github.com/zed-industries/zed).
 License: Apache-2.0 (`LICENSE-APACHE`). Copyright belongs to Zed Industries
 and the gpui authors.
@@ -26,6 +26,9 @@ painted over a blur would then be in the frame before the blur and blurred
 with it, so the opaque pass draws only the rectangles before the first blur,
 and at each blur the resumed pass clears the depths and draws those up to
 the next.
+
+A benchmark's GPU queries (`bench-support`, since 0.3.16) measure each part
+of the main pass; the blur's own passes aren't measured.
 
 The window surface is configured with `COPY_SRC` where it supports it
 (`surface_configuration`); without it, blurs are left out. `render_frame`

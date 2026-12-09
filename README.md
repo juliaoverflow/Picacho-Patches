@@ -12,9 +12,9 @@ which crates.io doesn't carry, as a Git dependency).
 | [fcm_receiver_rs](fcm_receiver_rs) `fc43098` | Android messaging tokens use the Firebase installation ID and auth token; received messages are acknowledged, so they aren't delivered again |
 | [gpui-base](gpui-base) 0.11.0 | Arrow keys follow the text's direction |
 | [gpui-component](gpui-component) 0.11.0 | Window resize edges over the content; inputs in right-to-left windows |
-| [gpui-pre](gpui-pre) 0.3.14 | Backdrop blur primitive; right-to-left layouts and bidirectional text; nested synthetic accessibility nodes, and test windows that act as a screen reader; live regions (`aria_live`, `aria_atomic`, `aria_busy`) |
-| [gpui-pre-wgpu](gpui-pre-wgpu) 0.3.14 | Backdrop blur in the wgpu renderer |
-| [gpui-pre-windows](gpui-pre-windows) 0.3.14 | Right-to-left text laid out from the right |
+| [gpui-pre](gpui-pre) 0.3.16 | Backdrop blur primitive; right-to-left layouts and bidirectional text; nested synthetic accessibility nodes, and test windows that act as a screen reader; live regions (`aria_live`, `aria_atomic`, `aria_busy`) |
+| [gpui-pre-wgpu](gpui-pre-wgpu) 0.3.16 | Backdrop blur in the wgpu renderer |
+| [gpui-pre-windows](gpui-pre-windows) 0.3.16 | Right-to-left paragraphs laid out from the right |
 | [gpui-mobile](gpui-mobile) `5f6afdb` | Builds against gpui-pre 0.3.14; iOS refresh interval; password keyboard; iOS strings; iOS multiple windows (iPad scenes) |
 | [hayro](hayro) 0.9.0 | Soft mask, glyph and outline caches kept to a number of entries (soft masks also to 64 MiB) |
 | [hayro-interpret](hayro-interpret) 0.9.0 | Images over the pixel limit aren't decoded |

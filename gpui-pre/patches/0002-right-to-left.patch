@@ -1,10 +1,22 @@
 Right-to-left layouts (LayoutDirection, mirrored) and bidirectional text (wrapped in the text's order, rows reordered for display)
 
+diff --git a/Cargo.lock b/Cargo.lock
+index 695d169..e443604 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1524,6 +1524,7 @@ dependencies = [
+  "thiserror 2.0.21",
+  "tiny-skia-path",
+  "ttf-parser",
++ "unicode-bidi",
+  "unicode-segmentation",
+  "url",
+  "usvg",
 diff --git a/Cargo.toml b/Cargo.toml
-index b37d3f9..0ed9992 100644
+index 126598e..857592e 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -558,6 +558,9 @@ version = "0.11"
+@@ -550,6 +550,9 @@ version = "0.12"
  [dependencies.ttf-parser]
  version = "0.25"
  
@@ -15,10 +27,10 @@ index b37d3f9..0ed9992 100644
  version = "1.10"
  
 diff --git a/src/app.rs b/src/app.rs
-index 9e64eae..6ec4b51 100644
+index 838cc40..0f31cbc 100644
 --- a/src/app.rs
 +++ b/src/app.rs
-@@ -42,6 +42,7 @@ pub use visual_test_context::*;
+@@ -47,6 +47,7 @@ pub use visual_test_context::*;
  
  #[cfg(any(feature = "inspector", debug_assertions))]
  use crate::InspectorElementRegistry;
@@ -26,7 +38,7 @@ index 9e64eae..6ec4b51 100644
  use crate::asset_cache::CachedLoad;
  use crate::subscription::SingleSubscriberSet;
  use crate::{
-@@ -975,6 +976,7 @@ pub struct App {
+@@ -1058,6 +1059,7 @@ pub struct App {
      pub(crate) mode: GpuiMode,
      pub(crate) cursor_hide_mode: CursorHideMode,
      pub(crate) reduce_motion: bool,
@@ -34,7 +46,7 @@ index 9e64eae..6ec4b51 100644
      /// Origin of the shared clock that phase-locks synced repeating animations.
      pub(crate) synced_animation_epoch: Instant,
      power_mode: PowerMode,
-@@ -1093,6 +1095,7 @@ impl App {
+@@ -1177,6 +1179,7 @@ impl App {
                  quitting: false,
                  cursor_hide_mode: CursorHideMode::default(),
                  reduce_motion: false,
@@ -42,7 +54,7 @@ index 9e64eae..6ec4b51 100644
                  synced_animation_epoch,
                  power_mode,
                  accessibility_force_disabled: false,
-@@ -1421,6 +1424,22 @@ impl App {
+@@ -1528,6 +1531,22 @@ impl App {
          }
      }
  
@@ -89,7 +101,7 @@ index 3bd893f..574f894 100644
  ///
  /// The gradient line's angle of direction. A value of `0.` is equivalent to top; increasing values rotate clockwise from there.
 diff --git a/src/elements/anchored.rs b/src/elements/anchored.rs
-index 63a07b0..54a3169 100644
+index 2300c3e..d235de6 100644
 --- a/src/elements/anchored.rs
 +++ b/src/elements/anchored.rs
 @@ -165,17 +165,40 @@ impl Element for Anchored {
@@ -184,7 +196,7 @@ index 63a07b0..54a3169 100644
      fn get_position_and_bounds(
          &self,
          anchor_position: Option<Point<Pixels>>,
-@@ -352,22 +380,30 @@ impl AnchoredPositionMode {
+@@ -352,17 +380,29 @@ impl AnchoredPositionMode {
          size: Size<Pixels>,
          bounds: Bounds<Pixels>,
          offset: Option<Point<Pixels>>,
@@ -205,27 +217,22 @@ index 63a07b0..54a3169 100644
                  (anchor_position, bounds)
              }
              AnchoredPositionMode::Local => {
-                 let anchor_position = anchor_position.unwrap_or_default();
--                let bounds = Bounds::from_anchor_and_size(
--                    anchor,
--                    bounds.origin + anchor_position + offset,
--                    size,
--                );
+-                let anchor_position = bounds.origin + anchor_position.unwrap_or_default();
++                let relative = anchor_position.unwrap_or_default();
 +                let relative = if rtl {
-+                    point(-anchor_position.x, anchor_position.y)
++                    point(-relative.x, relative.y)
 +                } else {
-+                    anchor_position
++                    relative
 +                };
-+                let bounds =
-+                    Bounds::from_anchor_and_size(anchor, laid_out + relative + offset, size);
++                let anchor_position = laid_out + relative;
+                 let bounds = Bounds::from_anchor_and_size(anchor, anchor_position + offset, size);
                  (anchor_position, bounds)
              }
-         }
 diff --git a/src/elements/div.rs b/src/elements/div.rs
-index 754a975..8950da8 100644
+index 217e337..56bf652 100644
 --- a/src/elements/div.rs
 +++ b/src/elements/div.rs
-@@ -2447,7 +2447,8 @@ impl Interactivity {
+@@ -2446,7 +2446,8 @@ impl Interactivity {
              |element_state, window| {
                  let mut element_state =
                      element_state.map(|element_state| element_state.unwrap_or_default());
@@ -235,7 +242,7 @@ index 754a975..8950da8 100644
  
                  if let Some(element_state) = element_state.as_mut() {
                      if let Some(clicked_state) = element_state.clicked_state.as_ref() {
-@@ -2474,24 +2475,29 @@ impl Interactivity {
+@@ -2473,37 +2474,42 @@ impl Interactivity {
                      }
                  }
  
@@ -262,6 +269,31 @@ index 754a975..8950da8 100644
 +                                    None
 +                                };
  
+-                            // Window prepaint checks whether the active tooltip is still hovered
+-                            // after this, so it needs the bounds from this frame rather than the
+-                            // ones from when the tooltip was scheduled.
+-                            if self.tooltip_builder.is_some()
+-                                && let Some(hitbox) = hitbox.as_ref()
+-                                && let Some(element_state) = element_state.as_mut()
+-                            {
+-                                element_state
+-                                    .tooltip_source_bounds
+-                                    .get_or_insert_with(Default::default)
+-                                    .set(hitbox.bounds.intersect(&hitbox.content_mask.bounds));
+-                            }
++                                // Window prepaint checks whether the active tooltip is still hovered
++                                // after this, so it needs the bounds from this frame rather than the
++                                // ones from when the tooltip was scheduled.
++                                if self.tooltip_builder.is_some()
++                                    && let Some(hitbox) = hitbox.as_ref()
++                                    && let Some(element_state) = element_state.as_mut()
++                                {
++                                    element_state
++                                        .tooltip_source_bounds
++                                        .get_or_insert_with(Default::default)
++                                        .set(hitbox.bounds.intersect(&hitbox.content_mask.bounds));
++                                }
+ 
 -                            let scroll_offset =
 -                                self.clamp_scroll_position(bounds, &style, window, cx);
 -                            let result = window.with_element_opacity(style.opacity, |window| {
@@ -282,7 +314,7 @@ index 754a975..8950da8 100644
                  })
              },
          )
-@@ -2587,12 +2593,17 @@ impl Interactivity {
+@@ -2599,12 +2605,17 @@ impl Interactivity {
                  scroll_offset.y = scroll_offset.y.clamp(-scroll_max.y, px(0.));
              }
  
@@ -301,7 +333,7 @@ index 754a975..8950da8 100644
          } else {
              Point::default()
          }
-@@ -2623,7 +2634,8 @@ impl Interactivity {
+@@ -2635,7 +2646,8 @@ impl Interactivity {
                  let mut element_state =
                      element_state.map(|element_state| element_state.unwrap_or_default());
  
@@ -311,7 +343,7 @@ index 754a975..8950da8 100644
  
                  #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
                  if let Some(debug_selector) = &self.debug_selector {
-@@ -2643,94 +2655,106 @@ impl Interactivity {
+@@ -2655,94 +2667,106 @@ impl Interactivity {
                      tab_group = self.tab_index;
                  }
  
@@ -453,9 +485,9 @@ index 754a975..8950da8 100644
                                                  }
                                              }
 -                                        }
--
--                                        f(&style, window, cx);
  
+-                                        f(&style, window, cx);
+-
 -                                        if let Some(_hitbox) = hitbox {
 -                                            #[cfg(any(feature = "inspector", debug_assertions))]
 -                                            window.insert_inspector_hitbox(
@@ -493,7 +525,7 @@ index 754a975..8950da8 100644
                          });
                      });
                  });
-@@ -3445,6 +3469,7 @@ impl Interactivity {
+@@ -3460,6 +3484,7 @@ impl Interactivity {
              let line_height = window.line_height();
              let hitbox = hitbox.clone();
              let current_view = window.current_view();
@@ -501,7 +533,7 @@ index 754a975..8950da8 100644
              window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                  if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                      let mut scroll_offset = scroll_offset.borrow_mut();
-@@ -3486,7 +3511,14 @@ impl Interactivity {
+@@ -3501,7 +3526,14 @@ impl Interactivity {
                          }
                      }
                      scroll_offset.y += delta_y;
@@ -517,7 +549,7 @@ index 754a975..8950da8 100644
                      if *scroll_offset != old_scroll_offset {
                          cx.notify(current_view);
                      }
-@@ -4325,6 +4357,20 @@ struct ScrollHandleState {
+@@ -4355,6 +4387,20 @@ struct ScrollHandleState {
      scroll_to_bottom: bool,
      overflow: Point<Overflow>,
      active_item: Option<ScrollActiveItem>,
@@ -538,7 +570,7 @@ index 754a975..8950da8 100644
  }
  
  #[derive(Default, Debug, Clone, Copy)]
-@@ -4358,7 +4404,10 @@ impl ScrollHandle {
+@@ -4388,7 +4434,10 @@ impl ScrollHandle {
          Self(Rc::default())
      }
  
@@ -550,7 +582,7 @@ index 754a975..8950da8 100644
      pub fn offset(&self) -> Point<Pixels> {
          *self.0.borrow().offset.borrow()
      }
-@@ -4469,15 +4518,24 @@ impl ScrollHandle {
+@@ -4499,15 +4548,24 @@ impl ScrollHandle {
                  }
  
                  if state.overflow.x == Overflow::Scroll {
@@ -939,7 +971,7 @@ index 8183abe..9fe2479 100644
      /// nothing until [`Self::from`] and [`Self::to`] differ.
      pub fn new(period: Duration) -> Self {
 diff --git a/src/elements/text.rs b/src/elements/text.rs
-index 1c9f660..2dc0575 100644
+index 096e304..9dba6f0 100644
 --- a/src/elements/text.rs
 +++ b/src/elements/text.rs
 @@ -1,8 +1,8 @@
@@ -1000,25 +1032,25 @@ index 1c9f660..2dc0575 100644
 +    align: TextAlign,
  }
  
- impl TextLayout {
-@@ -732,6 +734,7 @@ impl TextLayout {
-                         truncate_width,
-                         size: Some(Size::default()),
-                         bounds: None,
-+                        align: TextAlign::Left,
-                     });
-                     return Size::default();
-                 };
-@@ -751,6 +754,7 @@ impl TextLayout {
-                     truncate_width,
-                     size: Some(size),
-                     bounds: None,
-+                    align: TextAlign::Left,
-                 });
- 
-                 size
-@@ -758,13 +762,16 @@ impl TextLayout {
-         })
+ /// What a text element's size depends on, and where its measurement is stored for
+@@ -780,6 +782,7 @@ impl TextMeasure {
+                 truncate_width,
+                 size: Some(size),
+                 bounds: None,
++                align: TextAlign::Left,
+             });
+         }
+         size
+@@ -804,6 +807,7 @@ impl TextLayoutInner {
+             truncate_width: self.truncate_width,
+             size: self.size,
+             bounds: None,
++            align: self.align,
+         }
+     }
+ }
+@@ -855,13 +859,16 @@ impl TextLayout {
+         }
      }
  
 -    fn prepaint(&self, bounds: Bounds<Pixels>, text: &str) {
@@ -1035,7 +1067,7 @@ index 1c9f660..2dc0575 100644
      }
  
      fn paint(&self, text: &str, window: &mut Window, cx: &mut App) {
-@@ -801,29 +808,15 @@ impl TextLayout {
+@@ -898,29 +905,15 @@ impl TextLayout {
  
          let line_height = element_state.line_height;
          let mut line_origin = bounds.origin;
@@ -1070,7 +1102,7 @@ index 1c9f660..2dc0575 100644
              }
              line_origin.y += line.size(line_height).height;
          }
-@@ -854,7 +847,12 @@ impl TextLayout {
+@@ -951,7 +944,12 @@ impl TextLayout {
                  line_start_ix += line.len() + 1;
              } else {
                  let position_within_line = position - line_origin;
@@ -1084,7 +1116,7 @@ index 1c9f660..2dc0575 100644
                      Ok(index_within_line) => return Ok(line_start_ix + index_within_line),
                      Err(index_within_line) => return Err(line_start_ix + index_within_line),
                  }
-@@ -888,7 +886,15 @@ impl TextLayout {
+@@ -985,7 +983,15 @@ impl TextLayout {
                  continue;
              } else {
                  let ix_within_line = index - line_start_ix;
@@ -1102,10 +1134,10 @@ index 1c9f660..2dc0575 100644
          }
  
 diff --git a/src/elements/uniform_list.rs b/src/elements/uniform_list.rs
-index ad31cda..5240541 100644
+index e1967b0..2737f55 100644
 --- a/src/elements/uniform_list.rs
 +++ b/src/elements/uniform_list.rs
-@@ -467,7 +467,10 @@ impl Element for UniformList {
+@@ -468,7 +468,10 @@ impl Element for UniformList {
                                  }
                              }
                          }
@@ -1117,7 +1149,7 @@ index ad31cda..5240541 100644
                      }
  
                      let scroll_top = -scroll_offset.y.to_f64();
-@@ -496,8 +499,16 @@ impl Element for UniformList {
+@@ -497,8 +500,16 @@ impl Element for UniformList {
                      window.with_content_mask(Some(content_mask), |window| {
                          for (mut item, ix) in items.into_iter().zip(visible_range.clone()) {
                              let item_top = item_height_f64 * ix as f64 - scroll_top;
@@ -1137,7 +1169,7 @@ index ad31cda..5240541 100644
                              let available_width = if can_scroll_horizontally {
                                  padded_bounds.size.width + scroll_offset.x.abs()
 diff --git a/src/style.rs b/src/style.rs
-index 323c79e..9315425 100644
+index 7ec12d3..64c6ac7 100644
 --- a/src/style.rs
 +++ b/src/style.rs
 @@ -312,6 +312,13 @@ pub struct Style {
@@ -1284,19 +1316,19 @@ index aa77a20..f2a6db3 100644
      /// [Docs](https://tailwindcss.com/docs/text-overflow#truncate)
      fn truncate(self) -> Self {
 diff --git a/src/taffy.rs b/src/taffy.rs
-index 7c12b5c..34cb6c5 100644
+index 35ee914..b667325 100644
 --- a/src/taffy.rs
 +++ b/src/taffy.rs
 @@ -1,6 +1,6 @@
  use crate::{
--    AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, Pixels, Point, Size,
--    Style, Window, size,
+-    AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, Length, PathHash, Pixels,
+-    Point, Size, Style, Window, size,
 +    AbsoluteLength, App, Bounds, DefiniteLength, Edges, GridTemplate, LayoutDirection, Length,
-+    Pixels, Point, Size, Style, Window, size,
++    PathHash, Pixels, Point, Size, Style, Window, size,
      util::{
          ceil_to_device_pixel, round_half_toward_zero, round_stroke_to_device_pixel,
          round_to_device_pixel,
-@@ -35,6 +35,11 @@ pub struct TaffyLayoutEngine {
+@@ -144,6 +144,11 @@ pub struct TaffyLayoutEngine {
      absolute_outer_origins: FxHashMap<LayoutId, Point<f32>>,
      computed_layouts: FxHashSet<LayoutId>,
      layout_bounds_scratch_space: Vec<LayoutId>,
@@ -1307,8 +1339,8 @@ index 7c12b5c..34cb6c5 100644
 +    absolute_directions: FxHashMap<LayoutId, LayoutDirection>,
  }
  
- const EXPECT_MESSAGE: &str = "we should avoid taffy layout errors by construction if possible";
-@@ -49,6 +54,8 @@ impl TaffyLayoutEngine {
+ /// Layout nodes requested by elements under one element ID path, in request order.
+@@ -198,6 +203,8 @@ impl TaffyLayoutEngine {
              absolute_outer_origins: FxHashMap::default(),
              computed_layouts: FxHashSet::default(),
              layout_bounds_scratch_space: Vec::new(),
@@ -1317,7 +1349,16 @@ index 7c12b5c..34cb6c5 100644
          }
      }
  
-@@ -57,6 +64,8 @@ impl TaffyLayoutEngine {
+@@ -210,6 +217,8 @@ impl TaffyLayoutEngine {
+         self.absolute_layout_bounds.clear();
+         self.absolute_outer_origins.clear();
+         self.computed_layouts.clear();
++        self.chosen_directions.clear();
++        self.absolute_directions.clear();
+     }
+ 
+     /// Clears the layout cache when the window's scale factor changes. Taffy stores styles
+@@ -238,6 +247,8 @@ impl TaffyLayoutEngine {
          self.absolute_layout_bounds.clear();
          self.absolute_outer_origins.clear();
          self.computed_layouts.clear();
@@ -1326,46 +1367,27 @@ index 7c12b5c..34cb6c5 100644
      }
  
      pub fn request_layout(
-@@ -68,7 +77,7 @@ impl TaffyLayoutEngine {
-     ) -> LayoutId {
-         let taffy_style = style.to_taffy(rem_size, scale_factor);
- 
--        if children.is_empty() {
-+        let id: LayoutId = if children.is_empty() {
-             self.taffy
-                 .new_leaf(taffy_style)
-                 .expect(EXPECT_MESSAGE)
-@@ -79,7 +88,11 @@ impl TaffyLayoutEngine {
-                 .new_with_children(taffy_style, LayoutId::to_taffy_slice(children))
-                 .expect(EXPECT_MESSAGE)
-                 .into()
-+        };
-+        if let Some(direction) = style.layout_direction {
-+            self.chosen_directions.insert(id, direction);
+@@ -252,6 +263,9 @@ impl TaffyLayoutEngine {
+         if self.contexts.remove(node_key(id)).is_some() {
+             self.taffy.mark_dirty(id).expect(EXPECT_MESSAGE);
          }
-+        id
-     }
- 
-     pub fn request_measured_layout(
-@@ -100,10 +113,15 @@ impl TaffyLayoutEngine {
-         #[cfg(feature = "stacker")]
-         let measure = StackSafe::new(measure);
- 
--        self.taffy
-+        let id: LayoutId = self
-+            .taffy
-             .new_leaf_with_context(taffy_style, NodeContext { measure })
-             .expect(EXPECT_MESSAGE)
--            .into()
-+            .into();
 +        if let Some(direction) = style.layout_direction {
-+            self.chosen_directions.insert(id, direction);
++            self.chosen_directions.insert(id.into(), direction);
 +        }
-+        id
+         id.into()
      }
  
-     /// Treats any `auto` dimension of the given node's style as filling `size`.
-@@ -208,6 +226,7 @@ impl TaffyLayoutEngine {
+@@ -298,6 +312,9 @@ impl TaffyLayoutEngine {
+         if !reused {
+             self.taffy.mark_dirty(id).expect(EXPECT_MESSAGE);
+         }
++        if let Some(direction) = style.layout_direction {
++            self.chosen_directions.insert(id.into(), direction);
++        }
+         id.into()
+     }
+ 
+@@ -487,6 +504,7 @@ impl TaffyLayoutEngine {
              while let Some(id) = stack.pop() {
                  self.absolute_layout_bounds.remove(&id);
                  self.absolute_outer_origins.remove(&id);
@@ -1373,7 +1395,7 @@ index 7c12b5c..34cb6c5 100644
                  stack.extend(
                      self.taffy
                          .children(id.into())
-@@ -353,7 +372,26 @@ impl TaffyLayoutEngine {
+@@ -636,7 +654,26 @@ impl TaffyLayoutEngine {
      // snapped independently, but the raw content-box origin can carry a
      // 1dp residual into descendants.
  
@@ -1401,7 +1423,7 @@ index 7c12b5c..34cb6c5 100644
          if let Some(layout) = self.absolute_layout_bounds.get(&id).cloned() {
              return layout;
          }
-@@ -363,20 +401,49 @@ impl TaffyLayoutEngine {
+@@ -646,20 +683,49 @@ impl TaffyLayoutEngine {
          let layout_size = layout.size;
          let parent = self.taffy.parent(id.0);
  
@@ -1456,7 +1478,7 @@ index 7c12b5c..34cb6c5 100644
          let absolute_far = absolute_outer_origin + Point::from(Size::from(layout_size));
          let snapped_bounds = Bounds::from_corners(
 diff --git a/src/text_system/line.rs b/src/text_system/line.rs
-index 1b0c8e6..7fe3ecd 100644
+index e4f9e57..ccb1798 100644
 --- a/src/text_system/line.rs
 +++ b/src/text_system/line.rs
 @@ -547,8 +547,10 @@ fn paint_line(
@@ -1470,7 +1492,7 @@ index 1b0c8e6..7fe3ecd 100644
          let mut run_end = 0;
          let mut color = black();
          let mut current_underline: Option<(Point<Pixels>, UnderlineStyle, Range<usize>)> = None;
-@@ -633,6 +635,14 @@ fn paint_line(
+@@ -637,6 +639,14 @@ fn paint_line(
                  let mut finished_underline: Option<(Point<Pixels>, UnderlineStyle, Range<usize>)> =
                      None;
                  let mut finished_strikethrough: Option<(Point<Pixels>, StrikethroughStyle)> = None;
@@ -1485,7 +1507,7 @@ index 1b0c8e6..7fe3ecd 100644
                  if glyph.index >= run_end {
                      let mut style_run = decoration_runs.next();
  
-@@ -647,6 +657,7 @@ fn paint_line(
+@@ -651,6 +661,7 @@ fn paint_line(
  
                      if let Some(style_run) = style_run {
                          let style_run_start = run_end;
@@ -1493,7 +1515,7 @@ index 1b0c8e6..7fe3ecd 100644
                          if let Some((_, underline_style, underline_range)) = &mut current_underline
                          {
                              if style_run.underline.as_ref() != Some(underline_style) {
-@@ -688,6 +699,7 @@ fn paint_line(
+@@ -692,6 +703,7 @@ fn paint_line(
                          run_end += style_run.len as usize;
                          color = style_run.color;
                      } else {
@@ -1501,7 +1523,7 @@ index 1b0c8e6..7fe3ecd 100644
                          run_end = layout.len;
                          finished_underline = current_underline.take();
                          finished_strikethrough = current_strikethrough.take();
-@@ -807,8 +819,10 @@ fn paint_line_background(
+@@ -811,8 +823,10 @@ fn paint_line_background(
      cx: &mut App,
  ) -> Result<()> {
      window.paint_layer(|window| {
@@ -1512,8 +1534,8 @@ index 1b0c8e6..7fe3ecd 100644
          let mut run_end = 0;
          let mut current_background: Option<(Point<Pixels>, Hsla)> = None;
          let text_system = cx.text_system().clone();
-@@ -866,6 +880,12 @@ fn paint_line_background(
-                 prev_glyph_position = glyph.position;
+@@ -874,6 +888,12 @@ fn paint_line_background(
+                 }
  
                  let mut finished_background: Option<(Point<Pixels>, Hsla)> = None;
 +                // As in `paint_line`, for right-to-left text.
@@ -1525,7 +1547,7 @@ index 1b0c8e6..7fe3ecd 100644
                  if glyph.index >= run_end {
                      let mut style_run = decoration_runs.next();
  
-@@ -879,6 +899,7 @@ fn paint_line_background(
+@@ -887,6 +907,7 @@ fn paint_line_background(
                      }
  
                      if let Some(style_run) = style_run {
@@ -1533,7 +1555,7 @@ index 1b0c8e6..7fe3ecd 100644
                          if let Some((_, background_color)) = &mut current_background
                              && style_run.background_color.as_ref() != Some(background_color)
                          {
-@@ -892,6 +913,7 @@ fn paint_line_background(
+@@ -900,6 +921,7 @@ fn paint_line_background(
                          }
                          run_end += style_run.len as usize;
                      } else {
@@ -1541,7 +1563,7 @@ index 1b0c8e6..7fe3ecd 100644
                          run_end = layout.len;
                          finished_background = current_background.take();
                      }
-@@ -1269,6 +1291,7 @@ mod tests {
+@@ -1277,6 +1299,7 @@ mod tests {
                              glyph_ix: 2,
                          }]),
                          wrap_width: Some(px(16.)),
@@ -1550,7 +1572,7 @@ index 1b0c8e6..7fe3ecd 100644
                      text: line.text,
                      decoration_runs: line.decoration_runs.into_vec(),
 diff --git a/src/text_system/line_layout.rs b/src/text_system/line_layout.rs
-index 21fadbe..b181a17 100644
+index 5f586d1..9726cda 100644
 --- a/src/text_system/line_layout.rs
 +++ b/src/text_system/line_layout.rs
 @@ -1,4 +1,6 @@
@@ -1558,10 +1580,10 @@ index 21fadbe..b181a17 100644
 +use crate::{
 +    FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, TextAlign, point, px,
 +};
- use collections::{FxHashMap, FxHashSet};
+ use gpui_util::collections::{FxHashMap, FxHashSet};
  use itertools::Itertools;
  use smallvec::SmallVec;
-@@ -77,6 +79,12 @@ impl LineLayout {
+@@ -265,6 +267,12 @@ impl LineLayout {
      /// closest_index_for_x returns the character boundary closest to the given x coordinate
      /// (e.g. to handle aligning up/down arrow keys)
      pub fn closest_index_for_x(&self, x: Pixels) -> usize {
@@ -1574,7 +1596,7 @@ index 21fadbe..b181a17 100644
          let mut prev_index = 0;
          let mut prev_x = px(0.);
  
-@@ -107,6 +115,12 @@ impl LineLayout {
+@@ -295,6 +303,12 @@ impl LineLayout {
  
      /// The x position of the character at the given index
      pub fn x_for_index(&self, index: usize) -> Pixels {
@@ -1587,7 +1609,7 @@ index 21fadbe..b181a17 100644
          for run in &self.runs {
              for glyph in &run.glyphs {
                  if glyph.index >= index {
-@@ -117,6 +131,23 @@ impl LineLayout {
+@@ -305,6 +319,23 @@ impl LineLayout {
          self.width
      }
  
@@ -1611,7 +1633,7 @@ index 21fadbe..b181a17 100644
      /// The corresponding Font at the given index
      pub fn font_id_for_index(&self, index: usize) -> Option<FontId> {
          for run in &self.runs {
-@@ -303,6 +334,36 @@ pub struct WrappedLineLayout {
+@@ -482,6 +513,36 @@ pub struct WrappedLineLayout {
  
      /// The width of the line, if it was wrapped
      pub wrap_width: Option<Pixels>,
@@ -1648,7 +1670,7 @@ index 21fadbe..b181a17 100644
  }
  
  /// A boundary at which a line was wrapped
-@@ -392,6 +453,9 @@ impl WrappedLineLayout {
+@@ -571,6 +632,9 @@ impl WrappedLineLayout {
          closest: bool,
      ) -> Result<usize, usize> {
          let wrapped_line_ix = (position.y / line_height) as usize;
@@ -1658,7 +1680,7 @@ index 21fadbe..b181a17 100644
  
          let wrapped_line_start_index;
          let wrapped_line_start_x;
-@@ -445,6 +509,17 @@ impl WrappedLineLayout {
+@@ -624,6 +688,17 @@ impl WrappedLineLayout {
  
      /// Returns the pixel position for the given byte index.
      pub fn position_for_index(&self, index: usize, line_height: Pixels) -> Option<Point<Pixels>> {
@@ -1676,7 +1698,7 @@ index 21fadbe..b181a17 100644
          let mut line_start_ix = 0;
          let line_end_indices = self
              .wrap_boundaries
-@@ -472,6 +547,471 @@ impl WrappedLineLayout {
+@@ -651,6 +726,473 @@ impl WrappedLineLayout {
  
          None
      }
@@ -2025,13 +2047,15 @@ index 21fadbe..b181a17 100644
 +fn remove_glyphs(layout: &mut LineLayout, mut remove: impl FnMut(usize) -> bool) {
 +    let mut removed: Vec<Pixels> = Vec::new();
 +    for run in &mut layout.runs {
-+        run.glyphs.retain(|glyph| {
++        let mut glyphs = std::mem::take(&mut run.glyphs).into_vec();
++        glyphs.retain(|glyph| {
 +            let keep = !remove(glyph.index);
 +            if !keep {
 +                removed.push(glyph.position.x);
 +            }
 +            keep
 +        });
++        run.glyphs = ShapedGlyphs::from_vec(glyphs);
 +    }
 +    if removed.is_empty() {
 +        return;
@@ -2068,11 +2092,11 @@ index 21fadbe..b181a17 100644
 +        return;
 +    }
 +    for run in &mut layout.runs {
-+        for glyph in &mut run.glyphs {
++        for position in run.glyphs.positions_mut() {
 +            // Everything removed left of it moves it back.
-+            let before = shifts.partition_point(|(x, _)| *x < glyph.position.x);
++            let before = shifts.partition_point(|(x, _)| *x < position.x);
 +            if before > 0 {
-+                glyph.position.x -= shifts[before - 1].1;
++                position.x -= shifts[before - 1].1;
 +            }
 +        }
 +    }
@@ -2119,7 +2143,7 @@ index 21fadbe..b181a17 100644
 +            Some(run) if run.font_id == font_id => run.glyphs.push(glyph),
 +            _ => layout.runs.push(ShapedRun {
 +                font_id,
-+                glyphs: vec![glyph],
++                glyphs: ShapedGlyphs::from_vec(vec![glyph]),
 +            }),
 +        }
 +    }
@@ -2147,8 +2171,8 @@ index 21fadbe..b181a17 100644
 +    clipped
  }
  
- pub(crate) struct LineLayoutCache {
-@@ -632,21 +1172,40 @@ impl LineLayoutCache {
+ /// Moves the layouts in `unused` that are held outside the cache into `cache`, and drops
+@@ -835,21 +1377,40 @@ impl LineLayoutCache {
          } else {
              drop(state);
              let text = SharedString::from(text);
@@ -2195,7 +2219,7 @@ index 21fadbe..b181a17 100644
              });
              let key = Arc::new(CacheKey {
                  text,
-@@ -707,6 +1266,10 @@ impl LineLayoutCache {
+@@ -912,6 +1473,10 @@ impl LineLayoutCache {
              let mut layout = self
                  .platform_text_system
                  .layout_line(&text, font_size, runs);
@@ -2206,7 +2230,7 @@ index 21fadbe..b181a17 100644
  
              if let Some(force_width) = force_width {
                  apply_force_width_to_layout(&mut layout, force_width);
-@@ -726,6 +1289,165 @@ impl LineLayoutCache {
+@@ -932,6 +1497,165 @@ impl LineLayoutCache {
          }
      }
  
@@ -2345,7 +2369,7 @@ index 21fadbe..b181a17 100644
 +                if layout.runs.last().is_none_or(|run| run.font_id != font_id) {
 +                    layout.runs.push(ShapedRun {
 +                        font_id,
-+                        glyphs: Vec::new(),
++                        glyphs: ShapedGlyphs::default(),
 +                    });
 +                }
 +                let run_ix = layout.runs.len() - 1;
@@ -2372,9 +2396,9 @@ index 21fadbe..b181a17 100644
      fn clear_if_font_generation_changed(&self) -> usize {
          let font_generation = self.font_generation.load(Ordering::Acquire);
          if self.cached_font_generation.load(Ordering::Acquire) == font_generation {
-@@ -1071,4 +1793,385 @@ mod tests {
-         let positions = glyph_x_positions(&layout);
-         assert_eq!(positions, vec![0.5, 0.5]);
+@@ -1385,4 +2109,385 @@ mod tests {
+         let clamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), Some(1));
+         assert!(clamped.wrap_boundaries.is_empty());
      }
 +
 +    /// A text system that lays every character out 10 pixels wide, in the
@@ -2759,10 +2783,10 @@ index 21fadbe..b181a17 100644
 +    }
  }
 diff --git a/src/window.rs b/src/window.rs
-index 1adb621..2f0dd87 100644
+index e706c4a..e388d31 100644
 --- a/src/window.rs
 +++ b/src/window.rs
-@@ -2,6 +2,7 @@
+@@ -3,6 +3,7 @@
  use crate::DebugFrameOverlayMode;
  #[cfg(any(feature = "inspector", debug_assertions))]
  use crate::Inspector;
@@ -2770,7 +2794,7 @@ index 1adb621..2f0dd87 100644
  #[cfg(feature = "profiler")]
  use crate::profiler;
  use crate::subscription::SingleSubscriberSet;
-@@ -1039,6 +1040,7 @@ pub(crate) struct DeferredDraw {
+@@ -1040,6 +1041,7 @@ pub(crate) struct DeferredDraw {
      parent_node: DispatchNodeId,
      element_id_stack: ElementIdStack,
      text_style_stack: Vec<TextStyleRefinement>,
@@ -2778,7 +2802,7 @@ index 1adb621..2f0dd87 100644
      content_mask: Option<ContentMask<Pixels>>,
      rem_size: Pixels,
      element: Option<AnyElement>,
-@@ -1253,6 +1255,11 @@ pub struct Window {
+@@ -1471,6 +1473,11 @@ pub struct Window {
      pub(crate) root: Option<AnyView>,
      pub(crate) element_id_stack: ElementIdStack,
      pub(crate) text_style_stack: Vec<TextStyleRefinement>,
@@ -2790,7 +2814,7 @@ index 1adb621..2f0dd87 100644
      pub(crate) rendered_entity_stack: Vec<EntityId>,
      pub(crate) element_offset_stack: Vec<Point<Pixels>>,
      pub(crate) element_opacity: f32,
-@@ -2448,6 +2455,8 @@ impl Window {
+@@ -2678,6 +2685,8 @@ impl Window {
              root: None,
              element_id_stack: ElementIdStack::default(),
              text_style_stack: Vec::new(),
@@ -2799,7 +2823,7 @@ index 1adb621..2f0dd87 100644
              rendered_entity_stack: Vec::new(),
              element_offset_stack: Vec::new(),
              content_mask_stack: Vec::new(),
-@@ -2825,11 +2834,17 @@ impl Window {
+@@ -3055,11 +3064,17 @@ impl Window {
      }
  
      /// The current text style. Which is composed of all the style refinements provided to `with_text_style`.
@@ -2817,7 +2841,7 @@ index 1adb621..2f0dd87 100644
          style
      }
  
-@@ -3852,6 +3867,12 @@ impl Window {
+@@ -4134,6 +4149,12 @@ impl Window {
          self.invalidate_entities();
          cx.entities.clear_accessed();
          debug_assert!(self.rendered_entity_stack.is_empty());
@@ -2830,7 +2854,7 @@ index 1adb621..2f0dd87 100644
          self.invalidator.set_dirty(false);
          self.requested_autoscroll = None;
  
-@@ -4315,6 +4336,8 @@ impl Window {
+@@ -4616,6 +4637,8 @@ impl Window {
                          .clone_from(&deferred_draw.element_id_stack);
                      self.text_style_stack
                          .clone_from(&deferred_draw.text_style_stack);
@@ -2839,7 +2863,7 @@ index 1adb621..2f0dd87 100644
                      (
                          deferred_draw.element.take(),
                          deferred_draw.parent_node,
-@@ -4356,6 +4379,7 @@ impl Window {
+@@ -4661,6 +4684,7 @@ impl Window {
  
              self.element_id_stack.clear();
              self.text_style_stack.clear();
@@ -2847,7 +2871,7 @@ index 1adb621..2f0dd87 100644
              round_start = round_end;
          }
      }
-@@ -4375,6 +4399,8 @@ impl Window {
+@@ -4680,6 +4704,8 @@ impl Window {
              let deferred_draw = &mut deferred_draws[deferred_draw_ix];
              self.element_id_stack
                  .clone_from(&deferred_draw.element_id_stack);
@@ -2856,7 +2880,7 @@ index 1adb621..2f0dd87 100644
              self.next_frame
                  .dispatch_tree
                  .set_active_node(deferred_draw.parent_node);
-@@ -4400,6 +4426,7 @@ impl Window {
+@@ -4705,6 +4731,7 @@ impl Window {
          }
          self.next_frame.deferred_draws = deferred_draws;
          self.element_id_stack.clear();
@@ -2864,7 +2888,7 @@ index 1adb621..2f0dd87 100644
      }
  
      fn deferred_draw_traversal_order(&mut self) -> SmallVec<[usize; 8]> {
-@@ -4460,6 +4487,7 @@ impl Window {
+@@ -4765,6 +4792,7 @@ impl Window {
                      parent_node: reused_subtree.refresh_node_id(deferred_draw.parent_node),
                      element_id_stack: deferred_draw.element_id_stack.clone(),
                      text_style_stack: deferred_draw.text_style_stack.clone(),
@@ -2872,7 +2896,7 @@ index 1adb621..2f0dd87 100644
                      content_mask: deferred_draw.content_mask,
                      rem_size: deferred_draw.rem_size,
                      priority: deferred_draw.priority,
-@@ -4550,6 +4578,34 @@ impl Window {
+@@ -4860,6 +4888,34 @@ impl Window {
          }
      }
  
@@ -2907,7 +2931,7 @@ index 1adb621..2f0dd87 100644
      /// Updates the cursor style at the platform level. This method should only be called
      /// during the paint phase of element drawing.
      pub fn set_cursor_style(&mut self, style: CursorStyle, hitbox: &Hitbox) {
-@@ -4943,6 +4999,7 @@ impl Window {
+@@ -5253,6 +5309,7 @@ impl Window {
              parent_node,
              element_id_stack: self.element_id_stack.clone(),
              text_style_stack: self.text_style_stack.clone(),
@@ -2915,7 +2939,7 @@ index 1adb621..2f0dd87 100644
              content_mask,
              rem_size: self.rem_size(),
              priority,
-@@ -5798,11 +5855,12 @@ impl Window {
+@@ -6233,11 +6290,12 @@ impl Window {
          self.invalidator.debug_assert_prepaint();
  
          let scale_factor = self.scale_factor();
