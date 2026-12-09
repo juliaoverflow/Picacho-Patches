@@ -1,0 +1,132 @@
+Builds against gpui-pre 0.3.16 and wgpu 30
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 4321190..adef726 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -62,7 +62,7 @@ futures      = "0.3"
+ raw-window-handle = "0.6"
+ 
+ # ── GPUI core crate (provides Platform trait, event types, geometry, etc.) ───
+-gpui = { package = "gpui-pre", version = "=0.3.12", default-features = false }
++gpui = { package = "gpui-pre", version = "=0.3.16", default-features = false }
+ 
+ # ── iOS ──────────────────────────────────────────────────────────────────────
+ 
+@@ -79,8 +79,9 @@ uuid                = { version = "1", features = ["v4", "v5"] }
+ block2              = "0.6"
+ 
+ # wgpu renderer (Metal backend on iOS/Android)
+-gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.12", features = ["font-kit"] }
+-wgpu = "29.0.4"
++gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.16", features = ["font-kit"] }
++# The same wgpu as gpui-pre-wgpu, whose context takes this crate's instance and surface.
++wgpu = "30.0.1"
+ 
+ # Text / font stack
+ pathfinder_geometry = "0.5"
+@@ -110,7 +111,7 @@ android_logger = "0.15"
+ 
+ # wgpu renderer (Vulkan backend on Android)
+ # Android uses Cosmic Text and system fonts; font-kit pulls in desktop Fontconfig.
+-gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.12" }
++gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.16" }
+ 
+ # rustc-hash is required by the PlatformKeyboardMapper trait signature
+ rustc-hash = "2"
+@@ -119,7 +120,7 @@ uuid       = { version = "1", features = ["v5"] }
+ # ── dev ──────────────────────────────────────────────────────────────────────
+ 
+ [dev-dependencies]
+-gpui = { package = "gpui-pre", version = "=0.3.12", default-features = false, features = ["test-support"] }
++gpui = { package = "gpui-pre", version = "=0.3.16", default-features = false, features = ["test-support"] }
+ 
+ # ── profiles ─────────────────────────────────────────────────────────────────
+ 
+diff --git a/src/android/window.rs b/src/android/window.rs
+index da9ca40..8621a57 100644
+--- a/src/android/window.rs
++++ b/src/android/window.rs
+@@ -1985,6 +1985,15 @@ impl PlatformAtlas for FallbackAtlas {
+     fn remove(&self, key: &AtlasKey) {
+         self.state.lock().tiles.remove(key);
+     }
++
++    fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
++        self.state.lock().tiles.retain(|key, _| !predicate(key));
++    }
++
++    // It keeps no pixels; GPUI then counts its tiles' sizes.
++    fn texture_bytes(&self, _texture_id: gpui::AtlasTextureId) -> usize {
++        0
++    }
+ }
+ 
+ // ── WindowList helper ─────────────────────────────────────────────────────────
+diff --git a/src/ios/ffi.rs b/src/ios/ffi.rs
+index 418c880..8f48e84 100644
+--- a/src/ios/ffi.rs
++++ b/src/ios/ffi.rs
+@@ -570,6 +570,7 @@ pub fn run_app() {
+             cb(cx);
+         } else {
+             log::warn!("GPUI iOS: No app callback registered — opening default empty window");
++            use gpui::TaskExt as _;
+             cx.open_window(
+                 WindowOptions {
+                     window_bounds: None,
+@@ -577,7 +578,7 @@ pub fn run_app() {
+                 },
+                 |_, cx| cx.new(|_| gpui::Empty),
+             )
+-            .expect("Failed to open default window");
++            .detach_and_log_err(cx);
+             cx.activate(true);
+         }
+     });
+diff --git a/src/ios/text_system.rs b/src/ios/text_system.rs
+index 8f1ab5f..936e0b1 100644
+--- a/src/ios/text_system.rs
++++ b/src/ios/text_system.rs
+@@ -36,8 +36,8 @@ use font_kit::{
+ use gpui::{
+     point, px, size, Bounds, DevicePixels, Font, FontFallbacks, FontFeatures, FontId, FontMetrics,
+     FontRun, FontStyle, FontWeight, GlyphId, LineLayout, Pixels, PlatformTextSystem,
+-    RenderGlyphParams, Result, ShapedGlyph, ShapedRun, SharedString, Size, TextRenderingMode,
+-    SUBPIXEL_VARIANTS_X,
++    RenderGlyphParams, Result, ShapedGlyph, ShapedGlyphs, ShapedRun, SharedString, Size,
++    TextRenderingMode, SUBPIXEL_VARIANTS_X,
+ };
+ use parking_lot::{RwLock, RwLockUpgradableReadGuard};
+ use pathfinder_geometry::{
+@@ -499,7 +499,9 @@ impl IosTextSystemState {
+                 _ => {
+                     runs.push(ShapedRun {
+                         font_id,
+-                        glyphs: Vec::with_capacity(run.glyph_count().try_into().unwrap_or(0)),
++                        glyphs: ShapedGlyphs::with_capacity(
++                            run.glyph_count().try_into().unwrap_or(0),
++                        ),
+                     });
+                     &mut runs.last_mut().unwrap().glyphs
+                 }
+diff --git a/src/ios/window.rs b/src/ios/window.rs
+index eda2236..2addc38 100644
+--- a/src/ios/window.rs
++++ b/src/ios/window.rs
+@@ -1722,6 +1722,15 @@ impl PlatformAtlas for FallbackAtlas {
+     fn remove(&self, key: &AtlasKey) {
+         self.state.lock().tiles.remove(key);
+     }
++
++    fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
++        self.state.lock().tiles.retain(|key, _| !predicate(key));
++    }
++
++    // It keeps no pixels; GPUI then counts its tiles' sizes.
++    fn texture_bytes(&self, _texture_id: gpui::AtlasTextureId) -> usize {
++        0
++    }
+ }
+ 
+ fn step_pinch_delta(last: &Cell<Option<f32>>, phase: gpui::TouchPhase, scale: f32) -> Option<f32> {

@@ -79,7 +79,7 @@ index 0a11540..e6896e6 100644
          return Err(anyhow!("No active iOS window to present a document picker"));
      }
 diff --git a/src/ios/ffi.rs b/src/ios/ffi.rs
-index 418c880..a3df28a 100644
+index 8f48e84..7063099 100644
 --- a/src/ios/ffi.rs
 +++ b/src/ios/ffi.rs
 @@ -12,12 +12,30 @@
@@ -809,7 +809,7 @@ index 418c880..a3df28a 100644
      }
  
      let platform = Rc::new(super::IosPlatform::new());
-@@ -613,31 +842,30 @@ pub extern "C" fn gpui_ios_set_embedded() {
+@@ -614,31 +843,30 @@ pub extern "C" fn gpui_ios_set_embedded() {
  
  /// Borrow the GPUI controller for UIKit child-controller containment.
  /// The application must remain alive while the host uses this controller.
@@ -1033,7 +1033,7 @@ index 9ffcaf6..ebb4fb6 100644
 +    }
 +}
 diff --git a/src/ios/window.rs b/src/ios/window.rs
-index 643a614..3633711 100644
+index 216f176..1ae8824 100644
 --- a/src/ios/window.rs
 +++ b/src/ios/window.rs
 @@ -17,10 +17,11 @@ use crate::frame_demand::FrameDemand;

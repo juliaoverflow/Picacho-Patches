@@ -12,12 +12,17 @@ gpui-mobile authors.
 
 ## Patches
 
-### 0001 gpui-pre 0.3.14
+### 0001 gpui-pre 0.3.16
 
-`Cargo.toml`. Upstream builds against gpui-pre 0.3.12 and wgpu 29; Picacho
-uses 0.3.14, the release gpui-component 0.11.0 pins, which builds without
-other changes. iOS takes wgpu 30, the version gpui-pre-wgpu builds its
-context from (its instance and surface are this crate's).
+`Cargo.toml`, `src/android/window.rs`, `src/ios/window.rs`, `src/ios/ffi.rs`
+and `src/ios/text_system.rs`. Upstream builds against gpui-pre 0.3.12 and
+wgpu 29; Picacho uses 0.3.16, the release gpui-component 0.13.0 pins. iOS
+takes wgpu 30, the version gpui-pre-wgpu builds its context from (its
+instance and surface are this crate's). For 0.3.16: the fallback atlases
+implement `remove_where` and `texture_bytes` (none: they keep no pixels);
+the default window iOS opens without an app callback is opened by the task
+`App::open_window` now returns, its error logged; iOS runs collect their
+glyphs in `ShapedGlyphs`.
 
 Remove when upstream builds against the gpui-pre release Picacho uses.
 

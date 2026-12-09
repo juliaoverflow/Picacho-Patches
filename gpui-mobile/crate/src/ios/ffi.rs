@@ -799,6 +799,7 @@ pub fn run_app() {
             cb(cx);
         } else {
             log::warn!("GPUI iOS: No app callback registered — opening default empty window");
+            use gpui::TaskExt as _;
             cx.open_window(
                 WindowOptions {
                     window_bounds: None,
@@ -806,7 +807,7 @@ pub fn run_app() {
                 },
                 |_, cx| cx.new(|_| gpui::Empty),
             )
-            .expect("Failed to open default window");
+            .detach_and_log_err(cx);
             cx.activate(true);
         }
     });

@@ -49,7 +49,7 @@ index 48804b0..ab45f64 100644
      }
  }
 diff --git a/src/ios/window.rs b/src/ios/window.rs
-index 5b391eb..643a614 100644
+index 064f0cb..216f176 100644
 --- a/src/ios/window.rs
 +++ b/src/ios/window.rs
 @@ -1461,10 +1461,9 @@ impl PlatformWindow for IosWindow {

@@ -15,7 +15,7 @@ which crates.io doesn't carry, as a Git dependency).
 | [gpui-pre](gpui-pre) 0.3.16 | Backdrop blur primitive; right-to-left layouts and bidirectional text; nested synthetic accessibility nodes, and test windows that act as a screen reader; live regions (`aria_live`, `aria_atomic`, `aria_busy`) |
 | [gpui-pre-wgpu](gpui-pre-wgpu) 0.3.16 | Backdrop blur in the wgpu renderer |
 | [gpui-pre-windows](gpui-pre-windows) 0.3.16 | Right-to-left paragraphs laid out from the right |
-| [gpui-mobile](gpui-mobile) `5f6afdb` | Builds against gpui-pre 0.3.14; iOS refresh interval; password keyboard; iOS strings; iOS multiple windows (iPad scenes) |
+| [gpui-mobile](gpui-mobile) `5f6afdb` | Builds against gpui-pre 0.3.16; iOS refresh interval; password keyboard; iOS strings; iOS multiple windows (iPad scenes) |
 | [hayro](hayro) 0.9.0 | Soft mask, glyph and outline caches kept to a number of entries (soft masks also to 64 MiB) |
 | [hayro-interpret](hayro-interpret) 0.9.0 | Images over the pixel limit aren't decoded |
 | [hayro-jbig2](hayro-jbig2) 0.4.0 | A memory budget for each decode; symbol dictionaries that never ended are errors |
