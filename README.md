@@ -25,7 +25,7 @@ which crates.io doesn't carry, as a Git dependency).
 | [mac-notification-sys](mac-notification-sys) 0.6.15 | Notifications answered by a callback (on the main queue) rather than a waiting thread each |
 | [native-tls](native-tls) 0.2.18 | The negotiated TLS version and cipher suite (`negotiated_protocol`, `negotiated_cipher`) |
 | [reqwest](reqwest) 0.13.5 | The negotiated TLS version and cipher suite in `TlsInfo` with native-tls |
-| [schannel](schannel) 0.1.30 | The negotiated protocol and cipher suite, for native-tls |
+| [schannel](schannel) 0.1.31 | The negotiated protocol and cipher suite, for native-tls |
 | [stylo](stylo) 0.24.0 | prefers-reduced-motion and prefers-contrast media features |
 | [stylo_atoms](stylo_atoms) 0.24.0 | Atoms for those media features |
 | [stylo_derive](stylo_derive) 0.24.0 | ToCss explicit error type |
