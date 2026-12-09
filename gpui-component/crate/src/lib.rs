@@ -5,6 +5,7 @@ use gpui::App;
 use std::ops::Deref;
 use std::sync::LazyLock;
 
+mod beyond_window;
 mod component_traits;
 mod element_ext;
 pub mod global_state;
@@ -58,6 +59,7 @@ pub mod kbd;
 pub mod label;
 pub mod link;
 pub mod list;
+pub mod live_region;
 pub mod marker;
 pub mod menu;
 pub mod message;

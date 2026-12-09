@@ -23,11 +23,11 @@ pub use state::{DiffEvent, DiffState};
 use std::{collections::HashMap, rc::Rc, sync::Arc};
 
 use gpui::{
-    AnyElement, App, Axis, ClickEvent, ClipboardItem, Context, ElementId, Entity, Focusable as _,
-    HighlightStyle, Hsla, InteractiveElement as _, IntoElement, KeyBinding, ListOffset,
-    MouseButton, ParentElement as _, Pixels, RenderOnce, SharedString,
-    StatefulInteractiveElement as _, StyleRefinement, Styled, TextRun, Window, div, list, point,
-    prelude::FluentBuilder as _, px,
+    AnyElement, App, Axis, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity,
+    Focusable as _, HighlightStyle, Hsla, InteractiveElement as _, IntoElement, KeyBinding,
+    ListOffset, ListState, MouseButton, ParentElement as _, Pixels, RenderOnce, SharedString,
+    Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled, TextRun, Window, div, list,
+    point, prelude::FluentBuilder as _, px,
 };
 use gpui_base::TestSupportExt as _;
 use rust_i18n::t;
@@ -37,7 +37,7 @@ use crate::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Copy, SelectAll},
-    scroll::{ScrollableMask, Scrollbar},
+    scroll::{ScrollableMask, Scrollbar, ScrollbarMode},
     v_flex,
 };
 use actions::*;
@@ -231,11 +231,13 @@ pub struct Diff {
     line_number: bool,
     syntax_highlight: bool,
     header_visible: bool,
+    sticky_header: bool,
     hover_highlight: DiffHoverHighlight,
     hunk_separator: DiffHunkSeparator,
     change_indicator: DiffChangeIndicator,
     change_background: bool,
     soft_wrap: bool,
+    horizontal_scrollbar_mode: Option<ScrollbarMode>,
     split_ratio: f32,
     header: HeaderSlots,
     annotations: Rc<Annotations>,
@@ -268,11 +270,13 @@ impl Diff {
             line_number: true,
             syntax_highlight: true,
             header_visible: true,
+            sticky_header: true,
             hover_highlight: DiffHoverHighlight::default(),
             hunk_separator: DiffHunkSeparator::default(),
             change_indicator: DiffChangeIndicator::default(),
             change_background: true,
             soft_wrap: false,
+            horizontal_scrollbar_mode: None,
             split_ratio: 0.5,
             header: HeaderSlots::default(),
             annotations: Rc::default(),
@@ -304,6 +308,12 @@ impl Diff {
         self.header_visible = visible;
         self
     }
+    /// Keeps the top file's header pinned over the list while its content
+    /// scrolls; the next file's header pushes it out. Default is true.
+    pub fn sticky_header(mut self, sticky: bool) -> Self {
+        self.sticky_header = sticky;
+        self
+    }
     /// Emphasizes the line, its number, or both under the pointer. Default is none.
     pub fn hover_highlight(mut self, highlight: DiffHoverHighlight) -> Self {
         self.hover_highlight = highlight;
@@ -328,6 +338,11 @@ impl Diff {
     /// Default is false.
     pub fn soft_wrap(mut self, value: bool) -> Self {
         self.soft_wrap = value;
+        self
+    }
+    /// When the horizontal scrollbar shows. Default follows the theme.
+    pub fn horizontal_scrollbar_mode(mut self, mode: ScrollbarMode) -> Self {
+        self.horizontal_scrollbar_mode = Some(mode);
         self
     }
     /// Gives the original column this share of the width in split mode,
@@ -593,6 +608,7 @@ fn render_diff(
     };
     let mode = state.mode();
     let soft_wrap = props.soft_wrap;
+    let horizontal_scrollbar_mode = props.horizontal_scrollbar_mode;
     let marker_lane = !props.gutter_markers.is_empty() && props.gutter_marker_content.is_some();
     let lane_width = if marker_lane { row_height } else { px(0.) };
     let layout = LayoutKey::new(
@@ -683,6 +699,42 @@ fn render_diff(
     let scrollbar = state.list().clone();
     let horizontal = state.horizontal_scroll().clone();
     let has_rows = !rows.is_empty();
+    // The header of the file whose content meets the viewport top stays
+    // pinned over the list, so a long file keeps its name and controls in
+    // view; the next file's header pushes it out.
+    let pinned = (props.sticky_header && props.header_visible && has_rows)
+        .then(|| {
+            pinned_file(
+                rows.as_slice(),
+                state.header_rows(),
+                scrollbar.logical_scroll_top(),
+            )
+        })
+        .flatten()
+        .map(|file| {
+            let next_header = state.header_rows().get(file + 1).copied();
+            let slide = pinned_slide(next_header, state.pinned_bar_height(), &scrollbar);
+            let placement = HeaderPlacement::resolve(state, code.files[file].path());
+            // The bar must be opaque over the rows it covers, with whatever
+            // background the application gave the Diff itself.
+            let background = props
+                .style
+                .background
+                .clone()
+                .unwrap_or_else(|| cx.theme().background.into());
+            let entity = cx.entity();
+            render_pinned_header(
+                file,
+                content_width,
+                slide,
+                placement,
+                background,
+                entity,
+                &code,
+                window,
+                cx,
+            )
+        });
     let label = match state.files() {
         [file] => t!("Diff.Viewer", name = file.path().as_str()).to_string(),
         files => t!("Diff.ViewerFiles", count = files.len()).to_string(),
@@ -701,20 +753,32 @@ fn render_diff(
                 // single-axis wheel remapping. The sibling mask owns X input.
                 .when(!soft_wrap, |this| this.overflow_x_hidden())
                 .track_scroll(&horizontal)
-                .child(gpui_base::ScrollBounce::new(
-                    "diff-bounce",
-                    &scrollbar,
-                    list(scrollbar.clone(), move |ix, window, cx| {
-                        let row = &rows[ix];
-                        div()
-                            .id(("diff-file", row.file()))
-                            .w_full()
-                            .child(render_row(row, code.clone(), window, cx))
-                            .into_any_element()
+                .child({
+                    // The bounce wrapper owns the wheel input for the list
+                    // (it claims the gesture in the capture phase and moves
+                    // the offset itself), so a wheel scroll reaches the owner
+                    // only as the render the wrapper asks for. Observers of
+                    // the state are told here, with [`DiffEvent::Scrolled`].
+                    let entity = cx.entity();
+                    gpui_base::ScrollBounce::new(
+                        "diff-bounce",
+                        &scrollbar,
+                        list(scrollbar.clone(), move |ix, window, cx| {
+                            let row = &rows[ix];
+                            div()
+                                .id(("diff-file", row.file()))
+                                .w_full()
+                                .child(render_row(row, code.clone(), window, cx))
+                                .into_any_element()
+                        })
+                        .w(content_width)
+                        .h_full(),
+                    )
+                    .on_scroll(move |_, cx| {
+                        entity.update(cx, |_, cx| cx.emit(DiffEvent::Scrolled));
                     })
-                    .w(content_width)
-                    .h_full(),
-                ))
+                })
+                .children(pinned)
                 .into_any_element(),
             scrollbar.clone(),
             horizontal.clone(),
@@ -735,7 +799,10 @@ fn render_diff(
                     .child(Scrollbar::vertical(&scrollbar).viewport_from_layout()),
             )
             .when(!soft_wrap, |this| {
-                this.child(Scrollbar::horizontal(&horizontal))
+                this.child(
+                    Scrollbar::horizontal(&horizontal)
+                        .when_some(horizontal_scrollbar_mode, Scrollbar::mode),
+                )
             })
         })
         // A line-number drag may finish anywhere, including outside the body.
@@ -839,6 +906,7 @@ fn render_diff(
             gpui::canvas(
                 {
                     let state = cx.entity();
+                    let sticky = props.sticky_header && props.header_visible;
                     move |bounds, _, cx| {
                         state.update(cx, |state, cx| {
                             // Runs after the list's prepaint, which drops
@@ -852,7 +920,7 @@ fn render_diff(
                                 let painted = state.geometry().borrow().painted_width();
                                 code_width(painted, gutter_width, lane_width, rem, mode)
                             };
-                            if state.record_paint(bounds.size, painted) || rehinted {
+                            if state.record_paint(bounds.size, painted, sticky) || rehinted {
                                 cx.notify();
                             }
                         });
@@ -1308,10 +1376,116 @@ fn render_file_header(
             .children(file_annotations(file, code, window, cx))
             .into_any_element();
     }
+    let placement = HeaderPlacement::resolve(code.state.read(cx), code.files[file].path());
+    // Only the row is observed; the pinned copy shares its id and would
+    // make the header ambiguous to test queries.
+    file_header_bar(file, code, placement, window, cx)
+        .children(file_annotations(file, code, window, cx))
+        .test_support()
+        .into_any_element()
+}
+
+/// What the header bar reads from the diff state, resolved by the caller: the
+/// bar renders both inside the list, where the state entity is readable, and
+/// inside the state's own render pass, where reading the entity would panic.
+#[derive(Clone, Copy)]
+struct HeaderPlacement {
+    /// Cancels the horizontal strip's offset so the bar stays in the viewport.
+    pin: Pixels,
+    viewport: Pixels,
+    collapsed: bool,
+}
+
+impl HeaderPlacement {
+    fn resolve(state: &DiffState, path: &str) -> Self {
+        Self {
+            pin: -state.horizontal_scroll().offset().x,
+            viewport: state.viewport().width,
+            collapsed: state.is_file_collapsed(path),
+        }
+    }
+}
+
+/// The file whose header is pinned over the viewport: the owner of the row at
+/// the viewport top, once its own header row has scrolled out above it.
+fn pinned_file(rows: &[DisplayRow], header_rows: &[usize], top: ListOffset) -> Option<usize> {
+    let file = rows.get(top.item_ix)?.file();
+    let header_ix = *header_rows.get(file)?;
+    (top.item_ix > header_ix || top.offset_in_item > px(0.)).then_some(file)
+}
+
+/// How far the next file's header has pushed the pinned bar up and out. The
+/// push spans the bar's own painted height, not the header row's, which the
+/// file's annotation cards can stretch far below the bar; until a bar has
+/// been painted the pinned bar swaps without the slide.
+fn pinned_slide(next_header: Option<usize>, bar: Option<Pixels>, list: &ListState) -> Pixels {
+    let (Some(bounds), Some(bar)) = (next_header.and_then(|ix| list.bounds_for_item(ix)), bar)
+    else {
+        return px(0.);
+    };
+    let gap = bounds.top() - list.viewport_bounds().top();
+    if gap < bar { gap - bar } else { px(0.) }
+}
+
+/// The pinned copy of `file`'s header bar, without the file's annotation
+/// cards.
+#[allow(clippy::too_many_arguments)]
+fn render_pinned_header(
+    file: usize,
+    strip_width: Pixels,
+    slide: Pixels,
+    placement: HeaderPlacement,
+    background: gpui::Fill,
+    state: Entity<DiffState>,
+    code: &Rc<CodePresentation>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    // The clip box spans the strip and hides the part the slide pushes above
+    // the viewport; without it the bar would paint over whatever sits there.
+    div()
+        .id(("diff-pinned-header", file))
+        .absolute()
+        .top_0()
+        .left_0()
+        .w(strip_width)
+        .overflow_hidden()
+        .child(
+            file_header_bar(file, code, placement, window, cx)
+                .mt(slide)
+                .bg(background)
+                .child(
+                    // The slide and the scroll clearance span the bar's
+                    // painted height, which only the frame knows.
+                    gpui::canvas(
+                        move |bounds, _, cx| {
+                            state.update(cx, |state, _| {
+                                state.record_pinned_bar(bounds.size.height);
+                            });
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
+                ),
+        )
+        .into_any_element()
+}
+
+/// The header strip shared between a file's header row and its pinned copy;
+/// the row appends the file's annotation cards, the pinned copy must not
+/// repeat them.
+fn file_header_bar(
+    file: usize,
+    code: &CodePresentation,
+    placement: HeaderPlacement,
+    window: &mut Window,
+    cx: &mut App,
+) -> Stateful<Div> {
     let document = &code.files[file];
     let foreground = cx.theme().muted_foreground;
     let border = cx.theme().border;
-    let collapsed = code.state.read(cx).is_file_collapsed(document.path());
+    let collapsed = placement.collapsed;
     let content = if let Some(render) = &code.header.content {
         render(document, window, cx)
     } else {
@@ -1373,12 +1547,10 @@ fn render_file_header(
     // and the file's annotations must never leave the viewport: they take
     // the viewport's width and cancel the strip's offset. Before the first
     // paint the viewport is unknown; the row's own width stands in.
-    let scrolled = code.state.read(cx);
-    let pin = -scrolled.horizontal_scroll().offset().x;
-    let viewport = scrolled.viewport().width;
+    let pin = placement.pin;
+    let viewport = placement.viewport;
     v_flex()
         .id("file-header")
-        .test_support()
         .map(|this| {
             if viewport > px(0.) {
                 this.w(viewport).ml(pin)
@@ -1420,8 +1592,6 @@ fn render_file_header(
                 )
                 .child(div().flex_1().min_w_0().child(content)),
         )
-        .children(file_annotations(file, code, window, cx))
-        .into_any_element()
 }
 
 fn file_annotations(
@@ -1959,8 +2129,9 @@ fn code_line(
             }
         })
         .when_some(split_offset, |this, offset| this.relative().left(-offset))
+        // A `Label` node is named by its value, not its label.
         .role(gpui::accesskit::Role::Label)
-        .aria_label(source_line.text().clone())
+        .aria_value(source_line.text().clone())
         .aria_description(
             t!(
                 if changed {

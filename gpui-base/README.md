@@ -1,6 +1,6 @@
 # gpui-base
 
-Upstream: [`gpui-base`](https://crates.io/crates/gpui-base) 0.11.0, from
+Upstream: [`gpui-base`](https://crates.io/crates/gpui-base) 0.13.0, from
 [longbridge/gpui-kit](https://github.com/longbridge/gpui-kit).
 License: Apache-2.0 (`LICENSE-APACHE`). Copyright belongs to Longbridge and the
 gpui-kit authors.

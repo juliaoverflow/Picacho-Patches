@@ -10,8 +10,9 @@ use gpui::{
     GlobalElementId, HighlightStyle, Hsla, Image, ImageFormat, ImageSource, InspectorElementId,
     InteractiveElement as _, IntoElement, IsZero as _, LayoutId, ObjectFit, Overflow,
     ParentElement, Pixels, Point, Refineable as _, Rems, ScrollHandle, SharedString, SharedUri,
-    StatefulInteractiveElement, StyleRefinement, Styled, StyledImage as _, TextStyleRefinement,
-    WhiteSpace, Window, div, img, prelude::FluentBuilder as _, px, relative, rems,
+    StatefulInteractiveElement, StyleRefinement, Styled, StyledImage as _, TextAlign,
+    TextStyleRefinement, WhiteSpace, Window, div, img, prelude::FluentBuilder as _, px, relative,
+    rems,
 };
 use markdown::mdast;
 
@@ -22,11 +23,12 @@ use crate::{
         CodeBlockActionsFn, CodeBlockHighlighterFn, Link, LinkClickHandlerFn, LinkFn,
         MarkdownExtensions, MarkdownNode, TableActionsFn, TaskToggleEvent, TaskToggleHandlerFn,
         document::{NodeRenderOptions, PrevBlock, flow_position},
+        hit_test::PaintedImage,
         inline::{
             Inline, InlineHighlight, InlineState, code_insets, combine_highlights, fade_highlights,
             foreground_highlights, point_in_text_selection, text_runs, text_size_ranges,
         },
-        inline_flow::{InlineFlow, InlineFlowItem, slice_ranges},
+        inline_flow::{BrokenImage, InlineFlow, InlineFlowItem, slice_ranges},
         range_highlight::{RangeHighlightFrame, RevealAt, RevealRequest},
         stream_fade::{StreamFadeFrame, TextLeafKey},
         text_view::linked_image,
@@ -54,6 +56,11 @@ pub enum BlockNode {
     /// Something like a Div container in HTML.
     Root {
         children: Vec<BlockNode>,
+        /// The `align` of an HTML block (`<p align="center">`), which lines
+        /// up the text inside it. `None` keeps the surrounding alignment.
+        align: Option<TextAlign>,
+        /// Whether its children are indented, as an HTML `<dd>` is.
+        indent: bool,
         span: Option<Span>,
     },
     Paragraph(Paragraph),
@@ -158,6 +165,12 @@ impl BlockState {
     fn clear_selection(&self) {
         self.set_selection(None);
     }
+
+    /// The address of the selection this state shares with its clones, which
+    /// tells the block that painted a projection.
+    pub(super) fn key(&self) -> usize {
+        Arc::as_ptr(&self.selection) as *const () as usize
+    }
 }
 
 impl PartialEq for BlockState {
@@ -173,6 +186,15 @@ pub(super) struct CustomBlockSelectionProjection {
 }
 
 impl CustomBlockSelectionProjection {
+    /// The block's [`BlockState::key`].
+    pub(super) fn key(&self) -> usize {
+        self.state.key()
+    }
+
+    pub(super) fn bounds(&self) -> Bounds<Pixels> {
+        self.bounds
+    }
+
     pub(super) fn project(&self, start: Point<Pixels>, end: Point<Pixels>) {
         self.state
             .set_selection(custom_block_selection(self.bounds, start, end));
@@ -352,7 +374,9 @@ impl Element for CustomBlockElement {
         });
         self.state.set_selection(selection);
         if let Some(view) = &view {
-            if view.read(cx).is_selectable() {
+            // A view that is not selectable records its blocks only for hit
+            // testing.
+            if view.read(cx).is_selectable() || view.read(cx).selection_adapter.records_hit_test() {
                 view.read(cx).selection_adapter.register_copy_projection(
                     super::selection_adapter::CopyProjection::CustomBlock(
                         CustomBlockSelectionProjection {
@@ -457,7 +481,12 @@ impl BlockNode {
     /// Combine all children, omitting the empt parent nodes.
     pub(super) fn compact(self) -> BlockNode {
         match self {
-            Self::Root { mut children, .. } if children.len() == 1 => children.remove(0).compact(),
+            Self::Root {
+                mut children,
+                align: None,
+                indent: false,
+                ..
+            } if children.len() == 1 => children.remove(0).compact(),
             _ => self,
         }
     }
@@ -816,6 +845,13 @@ pub struct LinkMark {
     pub title: Option<SharedString>,
 }
 
+/// Baseline adjustment for spans marked `<sup>` or `<sub>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextScript {
+    Super,
+    Sub,
+}
+
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct TextMark {
     pub bold: bool,
@@ -828,6 +864,7 @@ pub struct TextMark {
     /// `None` means the text is not highlighted.
     pub highlight: Option<Hsla>,
     pub link: Option<LinkMark>,
+    pub script: Option<TextScript>,
 }
 
 impl TextMark {
@@ -867,6 +904,16 @@ impl TextMark {
         self
     }
 
+    pub fn superscript(mut self) -> Self {
+        self.script = Some(TextScript::Super);
+        self
+    }
+
+    pub fn subscript(mut self) -> Self {
+        self.script = Some(TextScript::Sub);
+        self
+    }
+
     pub fn merge(&mut self, other: TextMark) {
         self.bold |= other.bold;
         self.italic |= other.italic;
@@ -878,6 +925,9 @@ impl TextMark {
         }
         if let Some(link) = other.link {
             self.link = Some(link);
+        }
+        if self.script.is_none() {
+            self.script = other.script;
         }
     }
 }
@@ -1078,6 +1128,7 @@ fn set_leaf_key(state: &mut Arc<Mutex<InlineState>>, key: u64) {
         editor_key: Some(key),
         selection_rows: None,
         cleanup_senders: Vec::new(),
+        hovered_link: None,
         ..Default::default()
     }));
 }
@@ -1110,6 +1161,12 @@ pub(crate) fn wrap_with_mark(text: &str, mark: &TextMark) -> String {
         // Markdown has no underline syntax, and `__` reads as bold to most
         // parsers, so fall back to the inline HTML `<u>` parses from.
         out = format!("<u>{}</u>", out);
+    }
+    if let Some(script) = mark.script {
+        out = match script {
+            TextScript::Super => format!("<sup>{}</sup>", out),
+            TextScript::Sub => format!("<sub>{}</sub>", out),
+        };
     }
     if mark.highlight.is_some() {
         out = format!("=={}==", out);
@@ -1160,6 +1217,12 @@ impl MarkdownSource {
         }
         if mark.underline {
             layers.push(TextMark::default().underline());
+        }
+        if let Some(script) = mark.script {
+            layers.push(TextMark {
+                script: Some(script),
+                ..Default::default()
+            });
         }
         if mark.strikethrough {
             layers.push(TextMark::default().strikethrough());
@@ -1591,6 +1654,12 @@ impl InlineNode {
     fn selected_source_range(&self, selection: Range<usize>) -> Option<Range<usize>> {
         source_range_for_segments(&self.source_segments, selection)
     }
+
+    /// The address of the selection a custom inline node's object shares
+    /// with this node, which tells the node that painted a projection.
+    pub(super) fn custom_selection_key(&self) -> usize {
+        Arc::as_ptr(&self.custom_selection) as *const () as usize
+    }
 }
 
 /// The paragraph element, contains multiple text nodes.
@@ -1703,6 +1772,10 @@ impl FlowRender {
 }
 
 /// The text before an object or image, or after the last one.
+///
+/// Its highlights and links are shared with the flow items of every frame
+/// that draws them as they are, and through those with the flow's layout
+/// key, which then finds them unchanged by pointer.
 #[derive(Default)]
 struct FlowText {
     /// The child this text ends at, an object or image; `None` for the text
@@ -1710,9 +1783,9 @@ struct FlowText {
     /// paragraph's state holds the last.
     end: Option<usize>,
     text: SharedString,
-    highlights: Vec<(Range<usize>, InlineHighlight)>,
+    highlights: Arc<[(Range<usize>, InlineHighlight)]>,
     /// The links drawn as links, resolved and replaced.
-    links: Vec<(Range<usize>, LinkMark)>,
+    links: Arc<[(Range<usize>, LinkMark)]>,
 }
 
 /// What a paragraph's render depends on besides its children and links: the
@@ -2600,6 +2673,11 @@ impl CodeBlock {
         self
     }
 
+    /// The address of the state the code's text is painted from.
+    pub(super) fn state_key(&self) -> usize {
+        super::inline::state_key(&self.state)
+    }
+
     #[cfg(test)]
     pub(crate) fn set_selection(&self, selection: Range<usize>) {
         if let Ok(mut state) = self.state.lock() {
@@ -2833,6 +2911,8 @@ pub(crate) struct NodeContext {
     /// Used for incremental updates.
     pub(crate) offset: usize,
     pub(crate) link_refs: HashMap<SharedString, LinkMark>,
+    /// The footnotes of the Markdown document being parsed; empty otherwise.
+    pub(crate) footnotes: super::format::markdown::Footnotes,
     pub(crate) style: Arc<TextViewStyle>,
     pub(crate) code_block_actions: Option<Arc<CodeBlockActionsFn>>,
     pub(crate) code_block_highlighter: Option<Arc<CodeBlockHighlighterFn>>,
@@ -2855,6 +2935,9 @@ pub(crate) struct NodeContext {
     /// The font size the text view inherits this frame, or zero when not
     /// resolved; read it through `body_font_size`.
     pub(crate) body_font_size: Pixels,
+    /// Whether the view records what it paints for hit testing, which an
+    /// image outside an inline flow needs an element of its own for.
+    pub(crate) hit_testable: bool,
 }
 
 impl NodeContext {
@@ -2955,7 +3038,7 @@ fn mark_text_color(highlight: Hsla, background: Hsla) -> Hsla {
 
 /// The highlight a text mark renders with. The link decoration is applied by
 /// the caller, which also has to record the link range.
-fn mark_highlight(mark: &TextMark, node_cx: &NodeContext, cx: &App) -> InlineHighlight {
+pub(crate) fn mark_highlight(mark: &TextMark, node_cx: &NodeContext, cx: &App) -> InlineHighlight {
     let mut highlight = HighlightStyle::default();
     if mark.bold {
         highlight.font_weight = Some(FontWeight::BOLD);
@@ -3006,11 +3089,23 @@ fn mark_highlight(mark: &TextMark, node_cx: &NodeContext, cx: &App) -> InlineHig
             highlight.color = Some(mark_text_color(color, cx.theme().tokens.colors.background));
         }
     }
+    let font_size_scale = match (mark.code, mark.script) {
+        (true, Some(_)) => Some(0.875 * 0.75),
+        (true, None) => Some(0.875),
+        (false, Some(_)) => Some(0.75),
+        (false, None) => None,
+    };
+    let baseline_shift_em = match mark.script {
+        Some(TextScript::Super) => Some(0.5),
+        Some(TextScript::Sub) => Some(-0.25),
+        None => None,
+    };
     InlineHighlight {
         style: highlight,
         font_family,
-        font_size_scale: mark.code.then_some(0.875),
+        font_size_scale,
         code_style: mark.code.then(|| node_cx.style.inline_code_style().clone()),
+        baseline_shift_em,
     }
 }
 
@@ -3150,17 +3245,23 @@ impl Paragraph {
                 }
                 let link_click_handler = node_cx.link_click_handler.clone();
                 let image_link = image.link.as_ref().and_then(|link| node_cx.link(link, cx));
-                child_nodes.push(
-                    img(node_cx.image_source(image))
-                        .id(ix)
-                        .object_fit(ObjectFit::Contain)
-                        .max_w(relative(1.))
-                        .when_some(image.width, |this, width| this.w(width))
-                        .when_some(image_link, |this, link| {
-                            linked_image(this, link.url, link_click_handler.clone())
-                        })
-                        .into_any_element(),
-                );
+                let alt = image.alt.clone().unwrap_or_default();
+                let element = img(node_cx.image_source(image))
+                    .id(ix)
+                    .object_fit(ObjectFit::Contain)
+                    .max_w(relative(1.))
+                    .when_some(image.width, |this, width| this.w(width))
+                    .with_fallback(move || BrokenImage::new(alt.clone()).into_any_element())
+                    .when_some(image_link, |this, link| {
+                        linked_image(this, link.url, link_click_handler.clone())
+                    })
+                    .into_any_element();
+                child_nodes.push(match image.span {
+                    Some(span) if node_cx.hit_testable => {
+                        PaintedImage::new(element, span.start..span.end).into_any_element()
+                    }
+                    _ => element,
+                });
 
                 consumed += text.len();
                 text.clear();
@@ -3261,18 +3362,23 @@ impl Paragraph {
         }
         // Images are inline content: several of them share a line, as words
         // do, even with nothing between them. The plain path stacks them.
+        // A script mark needs the flow too: a plain `Inline` is one
+        // `StyledText`, and its runs cannot change font size or baseline.
         self.children.iter().any(|child| child.custom.is_some())
             || images > 1
             || (images > 0 && has_text)
-            || self
-                .children
-                .iter()
-                .any(|child| child.marks.iter().any(|(_, mark)| mark.code))
+            || self.children.iter().any(|child| {
+                child
+                    .marks
+                    .iter()
+                    .any(|(_, mark)| mark.code || mark.script.is_some())
+            })
     }
 
     /// The items an inline flow lays out for this paragraph. The text comes
     /// from [`FlowRender`]; objects, images and what changes every frame are
-    /// added to it here.
+    /// added to it here. A text with nothing layered on it takes the cached
+    /// highlights and links themselves, not copies.
     fn inline_flow_items(
         &self,
         leaf_key: Option<TextLeafKey>,
@@ -3346,8 +3452,10 @@ impl Paragraph {
                     source: node_cx.image_source(image),
                     link: image.link.as_ref().and_then(|link| node_cx.link(link, cx)),
                     title: image.title(),
+                    alt: image.alt.clone().unwrap_or_default(),
                     width: image.width,
                     height: image.height,
+                    span: image.span.map(|span| span.start..span.end),
                 });
             }
         }
@@ -3360,12 +3468,8 @@ impl Paragraph {
                     InlineFlowItem::Text {
                         text, highlights, ..
                     } => {
-                        *highlights = foreground_highlights(
-                            std::mem::take(highlights),
-                            text,
-                            offset,
-                            foregrounds,
-                        );
+                        *highlights =
+                            foreground_highlights(highlights.clone(), text, offset, foregrounds);
                         offset += text.len();
                     }
                     InlineFlowItem::Object { style, .. } => {
@@ -3420,8 +3524,8 @@ impl Paragraph {
                     FlowText {
                         end: Some(ix),
                         text: std::mem::take(&mut text).into(),
-                        highlights: std::mem::take(&mut highlights),
-                        links: std::mem::take(&mut links),
+                        highlights: std::mem::take(&mut highlights).into(),
+                        links: std::mem::take(&mut links).into(),
                     }
                 });
                 offset = 0;
@@ -3432,8 +3536,8 @@ impl Paragraph {
                 texts.push(FlowText {
                     end: Some(ix),
                     text: std::mem::take(&mut text).into(),
-                    highlights: std::mem::take(&mut highlights),
-                    links: std::mem::take(&mut links),
+                    highlights: std::mem::take(&mut highlights).into(),
+                    links: std::mem::take(&mut links).into(),
                 });
                 offset = 0;
                 continue;
@@ -3460,8 +3564,8 @@ impl Paragraph {
         texts.push(FlowText {
             end: None,
             text: text.into(),
-            highlights,
-            links,
+            highlights: highlights.into(),
+            links: links.into(),
         });
 
         let render = Arc::new(FlowRender {
@@ -3793,6 +3897,10 @@ impl Paragraph {
                     }
                     if style.highlight.is_some() {
                         text = format!("=={}==", &text_node.text[range.clone()]);
+                    }
+                    if style.script.is_some() {
+                        text = wrap_with_mark(&text_node.text[range.clone()], style);
+                        continue;
                     }
                     if let Some(link) = &style.link {
                         text = format!("[{}]({})", &text_node.text[range.clone()], link.url);
@@ -4489,17 +4597,18 @@ impl BlockNode {
                             .min_w(px(column.min))
                             .max_w(px(column.max))
                             .overflow_hidden()
+                            // A cell grows to its row's height; its content
+                            // is in the middle, as browsers draw `td`.
+                            .flex()
+                            .flex_col()
+                            .justify_center()
                             // Align the content box, not its text: GPUI
                             // paints `text_align` with an offset that
                             // `TextLayout` hit-testing leaves out, so
                             // aligned text could not be selected where it
                             // shows.
-                            .when(align == ColumnumnAlign::Center, |this| {
-                                this.flex().flex_col().items_center()
-                            })
-                            .when(align == ColumnumnAlign::Right, |this| {
-                                this.flex().flex_col().items_end()
-                            })
+                            .when(align == ColumnumnAlign::Center, |this| this.items_center())
+                            .when(align == ColumnumnAlign::Right, |this| this.items_end())
                             .px_3()
                             .py(px(7.))
                             .refine_style(&style.table_cell())
@@ -4562,7 +4671,16 @@ impl BlockNode {
         let mb = block_gap(&options, &node_cx.style);
 
         match self {
-            BlockNode::Root { children, .. } => div()
+            BlockNode::Root {
+                children,
+                align,
+                indent,
+                ..
+            } => div()
+                .when_some(*align, |this, align| this.text_align(align))
+                .when(*indent, |this| {
+                    this.pl(body_font_size(node_cx, window) * 1.4)
+                })
                 .children(children.into_iter().enumerate().map(move |(ix, node)| {
                     // A nested root (an HTML block container) continues the
                     // flow around it: until it shows a block of its own, it
@@ -4903,8 +5021,8 @@ mod tests {
                 panic!("one text item");
             };
             assert_eq!(flow_text, &text);
-            assert_eq!(flow_highlights, &highlights);
-            assert_eq!(flow_links, &links);
+            assert_eq!(**flow_highlights, *highlights);
+            assert_eq!(**flow_links, *links);
 
             // Public callers can supply marks extending into the next node.
             let paragraph = Paragraph {
@@ -5088,7 +5206,7 @@ mod tests {
                 panic!("text");
             };
             assert_eq!(text.as_ref(), "a中😀link");
-            assert_eq!(links, &vec![(1..12, link.clone())]);
+            assert_eq!(**links, [(1..12, link.clone())]);
             assert!(
                 highlights
                     .iter()
@@ -5143,6 +5261,7 @@ mod tests {
         };
         let document = crate::text::document::ParsedDocument {
             source: source.into(),
+            footnotes: None,
             blocks: Arc::new(vec![block.clone()]),
         };
         assert!(!block.has_selection());
@@ -5493,8 +5612,8 @@ mod tests {
         items: &[InlineFlowItem],
     ) -> Vec<(
         SharedString,
-        Vec<(Range<usize>, InlineHighlight)>,
-        Vec<(Range<usize>, LinkMark)>,
+        Arc<[(Range<usize>, InlineHighlight)]>,
+        Arc<[(Range<usize>, LinkMark)]>,
     )> {
         items
             .iter()
@@ -5562,6 +5681,50 @@ mod tests {
             let items = clone.inline_flow_items(None, &[], &[], &context, cx);
             assert_eq!(flow_texts(&items)[1].0.as_ref(), "after more");
             assert!(Arc::ptr_eq(&built, &cached(&paragraph).unwrap()));
+        });
+    }
+
+    /// A frame that layers nothing on a text hands the flow the highlights
+    /// and links its paragraph cached, not copies, so the flow's layout key
+    /// finds them unchanged by pointer.
+    #[test]
+    fn inline_flow_items_share_the_cached_highlights_and_links() {
+        let mut app = gpui::TestApp::new();
+        let mut window = app.open_window(|_, _| gpui::Empty);
+        window.update(|_, _, cx| {
+            cx.set_global(crate::Theme::default());
+            let link = TextMark::default().link(LinkMark {
+                url: "https://example.com".into(),
+                ..Default::default()
+            });
+            let mut paragraph = Paragraph::default().with_leaf_key(7);
+            paragraph.push(InlineNode::new("see ").marks(vec![(0..3, link)]));
+            paragraph
+                .push(InlineNode::new("run()").marks(vec![(0..5, TextMark::default().code())]));
+            let shares_cache = |context: &NodeContext, cx: &mut gpui::App| {
+                let items = paragraph.inline_flow_items(None, &[], &[], context, cx);
+                let [
+                    InlineFlowItem::Text {
+                        highlights, links, ..
+                    },
+                ] = &items[..]
+                else {
+                    panic!("one text item");
+                };
+                let flow = paragraph.render_cache.flow.lock().unwrap().clone().unwrap();
+                Arc::ptr_eq(highlights, &flow.texts[0].highlights)
+                    && Arc::ptr_eq(links, &flow.texts[0].links)
+            };
+
+            // Frame after frame, and with a host foreground on another part
+            // of the leaf, which does not reach this text.
+            let foreground_elsewhere = NodeContext {
+                foregrounds: Some(Arc::new(HashMap::from([(7, vec![(20..30, gpui::red())])]))),
+                ..Default::default()
+            };
+            assert!(shares_cache(&NodeContext::default(), cx));
+            assert!(shares_cache(&NodeContext::default(), cx));
+            assert!(shares_cache(&foreground_elsewhere, cx));
         });
     }
 
@@ -6967,6 +7130,26 @@ mod tests {
         }
     }
 
+    /// Superscript and subscript change size and baseline, which a plain
+    /// `Inline` cannot paint, so a script mark takes the inline flow.
+    #[test]
+    fn a_paragraph_with_a_superscript_is_an_inline_flow() {
+        use crate::text::format::markdown;
+
+        let mut node_cx = NodeContext::default();
+        for (source, expected) in [
+            ("plain body", false),
+            ("mc<sup>2</sup>", true),
+            ("H<sub>2</sub>O", true),
+        ] {
+            let document = markdown::parse(source, &mut node_cx).unwrap();
+            let BlockNode::Paragraph(paragraph) = &document.blocks[0] else {
+                panic!("expected a paragraph for {source}");
+            };
+            assert_eq!(paragraph.should_render_inline_flow(), expected, "{source}");
+        }
+    }
+
     fn image_paragraph(alt: &str, url: &str) -> Paragraph {
         let image = ImageNode {
             url: url.into(),
@@ -6980,6 +7163,131 @@ mod tests {
             state: Arc::new(Mutex::new(InlineState::default())),
             render_cache: ParagraphRenderCache::default(),
         }
+    }
+
+    /// A paragraph that is only an image takes the plain image path, not the
+    /// flow; when the image fails to load it still shows the broken image
+    /// icon and alt text in the paragraph's typography, instead of nothing.
+    #[test]
+    fn image_only_paragraph_that_fails_to_load_shows_its_alt_text() {
+        use super::super::inline::test_fonts::{BODY, WideMonoTextSystem};
+        use super::super::inline_flow::broken_image_size;
+        use gpui::{
+            AbsoluteLength, AvailableSpace, Context, Render, Size, TestApp, TextStyle, canvas, size,
+        };
+        use std::{cell::Cell, rc::Rc};
+
+        struct Probe {
+            measured: Rc<Cell<Option<(Size<Pixels>, Size<Pixels>)>>>,
+        }
+
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let measured = self.measured.clone();
+                canvas(
+                    move |_, window, cx| {
+                        let style = TextStyle {
+                            font_family: BODY.into(),
+                            font_size: AbsoluteLength::Pixels(px(10.)),
+                            line_height: px(20.).into(),
+                            ..Default::default()
+                        };
+                        let mut node_cx = NodeContext::default();
+                        node_cx.image_source = Some(Arc::new(|_: &gpui::SharedUri| {
+                            ImageSource::from(|_: &mut Window, _: &mut App| {
+                                Some(Err(gpui::ImageCacheError::Asset("not found".into())))
+                            })
+                        }));
+                        let paragraph = image_paragraph("The build graph", "missing.png");
+                        assert!(!paragraph.should_render_inline_flow());
+                        window.with_text_style(
+                            Some(style.subtract(&Default::default())),
+                            |window| {
+                                let mut element = paragraph.render(None, &node_cx, window, cx);
+                                let laid_out = element.layout_as_root(
+                                    size(
+                                        AvailableSpace::Definite(px(300.)),
+                                        AvailableSpace::MinContent,
+                                    ),
+                                    window,
+                                    cx,
+                                );
+                                let expected = broken_image_size(
+                                    "The build graph",
+                                    &window.text_style(),
+                                    window.line_height(),
+                                    window.rem_size(),
+                                    window,
+                                );
+                                measured.set(Some((laid_out, expected)));
+                            },
+                        );
+                    },
+                    |_, _, _, _| {},
+                )
+                .size_full()
+            }
+        }
+
+        let measured = Rc::new(Cell::new(None));
+        let mut app = TestApp::with_text_system(Arc::new(WideMonoTextSystem));
+        let mut window = app.open_window(|_, _| Probe {
+            measured: measured.clone(),
+        });
+        window.draw();
+
+        let (laid_out, expected) = measured.get().expect("measured in prepaint");
+        let alt_width = WideMonoTextSystem::width_of("The build graph", BODY, px(10.));
+        assert!(
+            expected.width > alt_width,
+            "{expected:?} has room for the icon and the alt text"
+        );
+        assert_eq!(laid_out.height, expected.height);
+        assert!(
+            laid_out.width >= expected.width,
+            "{laid_out:?} holds the broken image {expected:?}"
+        );
+    }
+
+    #[test]
+    fn reconstruct_markdown_emits_sup_and_sub_tags() {
+        assert_eq!(
+            reconstruct_markdown("2", &[(0..1, TextMark::default().superscript())], 0..1),
+            "<sup>2</sup>"
+        );
+        assert_eq!(
+            reconstruct_markdown("2", &[(0..1, TextMark::default().subscript())], 0..1),
+            "<sub>2</sub>"
+        );
+    }
+
+    #[test]
+    fn paragraph_to_markdown_emits_superscript_link() {
+        let link = LinkMark {
+            url: "https://x.test/2".into(),
+            ..Default::default()
+        };
+        let children = vec![
+            InlineNode::new("2").marks(vec![(0..1, TextMark::default().superscript().link(link))]),
+        ];
+        let paragraph = paragraph_with_children(children);
+        assert_eq!(
+            paragraph.to_markdown().trim_end(),
+            "[<sup>2</sup>](https://x.test/2)"
+        );
+    }
+
+    #[test]
+    fn paragraph_to_markdown_emits_sup_and_sub_tags() {
+        let children = vec![
+            InlineNode::new("mc").marks(vec![(0..2, TextMark::default())]),
+            InlineNode::new("2").marks(vec![(0..1, TextMark::default().superscript())]),
+            InlineNode::new(" H").marks(vec![(0..2, TextMark::default())]),
+            InlineNode::new("2").marks(vec![(0..1, TextMark::default().subscript())]),
+            InlineNode::new("O").marks(vec![(0..1, TextMark::default())]),
+        ];
+        let paragraph = paragraph_with_children(children);
+        assert_eq!(paragraph.to_markdown(), "mc<sup>2</sup> H<sub>2</sub>O\n\n");
     }
 
     /// Every mark round-trips, including the two Markdown has no plain syntax
@@ -6998,6 +7306,8 @@ mod tests {
         );
         // No Markdown syntax for underline, so it keeps the tag it came from.
         assert_eq!(wrap(TextMark::default().underline()), "<u>x</u>");
+        assert_eq!(wrap(TextMark::default().superscript()), "<sup>x</sup>");
+        assert_eq!(wrap(TextMark::default().subscript()), "<sub>x</sub>");
 
         // A link keeps its title, which Markdown carries after the URL.
         assert_eq!(
@@ -7025,6 +7335,7 @@ mod tests {
 
         let document = ParsedDocument {
             source: source.into(),
+            footnotes: None,
             blocks: vec![
                 BlockNode::Paragraph(selected_paragraph("start")),
                 BlockNode::List {
@@ -7071,6 +7382,7 @@ mod tests {
 
         let document = ParsedDocument {
             source: source.into(),
+            footnotes: None,
             blocks: vec![
                 BlockNode::Paragraph(selected_paragraph("before")),
                 BlockNode::Paragraph(image),
@@ -7092,6 +7404,7 @@ mod tests {
         // it, is not enclosed and is dropped.
         let document = ParsedDocument {
             source: String::new().into(),
+            footnotes: None,
             blocks: vec![
                 BlockNode::Paragraph(selected_paragraph("before")),
                 BlockNode::Paragraph(image_paragraph("alt", "u")),
@@ -7162,6 +7475,7 @@ mod tests {
         // copied Markdown re-renders with the same structure.
         let document = ParsedDocument {
             source: String::new().into(),
+            footnotes: None,
             blocks: vec![
                 BlockNode::Heading {
                     level: 1,
