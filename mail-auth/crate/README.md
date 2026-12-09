@@ -11,14 +11,14 @@ protocols. The library aims to be fast, safe and correct while supporting all ma
 Features:
 
 - **DomainKeys Identified Mail v2 (DKIMv2)**:
-  - Implements [draft-ietf-dkim-dkim2-spec-08](https://datatracker.ietf.org/doc/draft-ietf-dkim-dkim2-spec/).
+  - Implements [draft-ietf-dkim-dkim2-spec-09](https://datatracker.ietf.org/doc/draft-ietf-dkim-dkim2-spec/) and [draft-ietf-dkim-dkim2-dns-03](https://datatracker.ietf.org/doc/draft-ietf-dkim-dkim2-dns/).
   - ED25519-SHA256, RSA-SHA256 and post-quantum ML-DSA-44 signing and chain verification, with SHA-256 and SHA-512 message hashes.
   - Algorithmic agility: a single `DKIM2-Signature` can carry several signatures under different selectors and algorithms, combined as alternatives (`|`) or as hybrids that must all verify (`,`).
   - SMTP envelope (MAIL FROM / RCPT TO) and next-domain chain binding, with per-hop `Message-Instance` hashes and modification recipes.
-  - Authentic `From` checks, full and provisional (§13.2) verification, and a signer that only extends Fully Verified DKIM2 Messages.
+  - Authentic `From` checks, including subdomain signing governed by the Domain Policy Record, full and provisional (§13.2) verification, and a signer that only extends Fully Verified DKIM2 Messages.
   - Verifiable delivery status notification (DSN) authentication.
 - **DomainKeys Identified Mail v1 (DKIMv1)**:
-  - ED25519-SHA256 (Edwards-Curve Digital Signature Algorithm), RSA-SHA256 and RSA-SHA1 signing and verification.
+  - ED25519-SHA256 (Edwards-Curve Digital Signature Algorithm) and RSA-SHA256 signing and verification; RSA-SHA1 signatures are rejected as RFC 8301 requires.
   - DKIM Authorized Third-Party Signatures.
   - DKIM failure reporting records (RFC 6651).
   - Key-pair generation for RSA, Ed25519 and the DKIM2 ML-DSA-44 algorithm (enabled by the `generate` feature).
@@ -28,7 +28,7 @@ Features:
 - **Domain-based Message Authentication, Reporting, and Conformance (DMARC)**:
   - Policy evaluation.
 - **Authenticated Received Chain (ARC)** (now [historic](https://datatracker.ietf.org/doc/draft-ietf-dmarc-arc-to-historic/)):
-  - ED25519-SHA256 (Edwards-Curve Digital Signature Algorithm), RSA-SHA256 and RSA-SHA1 chain verification.
+  - ED25519-SHA256 (Edwards-Curve Digital Signature Algorithm) and RSA-SHA256 chain verification.
   - ARC sealing.
 - **SMTP TLS Reporting**:
   - TLS-RPT policy record parsing.
@@ -50,6 +50,13 @@ DNS lookups (used by SPF, DMARC, and DKIM/DKIM2 key retrieval) are backed by a s
 - `dns-doh`: DNS-over-HTTPS (JSON API) via [reqwest](https://crates.io/crates/reqwest), usable on both native targets and WebAssembly.
 
 Enable exactly one; building with both, or with neither, is a compile error.
+
+With `dns-hickory`, TLS resolvers (`new_cloudflare_tls()`, `new_quad9_tls()`, or a `ResolverConfig` with TLS name servers) verify server certificates against a root store chosen with Cargo features:
+
+- `rustls-platform-verifier` (default): the operating system's certificate store, via [rustls-platform-verifier](https://crates.io/crates/rustls-platform-verifier).
+- `webpki-roots`: Mozilla's root certificates compiled into the binary, via [webpki-roots](https://crates.io/crates/webpki-roots), without using the operating system's store.
+
+To use `webpki-roots`, disable default features and enable it alongside your other features. A build with neither has no root certificates, so TLS resolvers cannot connect; UDP/TCP resolvers are unaffected.
 
 ### WebAssembly (WASM)
 
@@ -125,6 +132,26 @@ On WASM, DoH requests are issued through the browser Fetch API, randomness comes
     // Make sure all signatures passed verification
     assert!(result.iter().all(|s| s.result() == &DkimResult::Pass));
 ```
+
+### Streaming Verification
+
+```rust
+    // Feed the message in chunks: only the header section is buffered,
+    // the body is hashed as it arrives
+    let mut stream = MessageStream::new();
+    for chunk in RFC5322_MESSAGE.as_bytes().chunks(8192) {
+        stream.write(chunk);
+    }
+    let streamed = stream.finish().unwrap();
+    let authenticated_message = streamed.message();
+
+    // Verify as usual
+    let authenticator = MessageAuthenticator::new_cloudflare_tls().unwrap();
+    let result = authenticator.verify_dkim(&authenticated_message).await;
+    assert!(result.iter().all(|s| s.result() == &DkimResult::Pass));
+```
+
+A hash needed for a signature added later (an ARC seal, a new DKIM2 `Message-Instance`) is declared before the body arrives with `also_hash` or `also_hash_dkim2`. A DKIM2 chain in which an earlier hop changed the body cannot be fully verified from a stream; `StreamedMessage::needs_body` reports it, so the message can be buffered and parsed instead.
 
 ### DKIM1 Signing
 
@@ -346,8 +373,8 @@ To fuzz the library with `cargo-fuzz`:
 ## Conformed RFCs
 
 ### DKIM2
-- [draft-ietf-dkim-dkim2-spec-08 - DKIM2 Signatures](https://datatracker.ietf.org/doc/draft-ietf-dkim-dkim2-spec/)
-- [draft-ietf-dkim-dkim2-dns - DKIM2 DNS Records](https://datatracker.ietf.org/doc/draft-ietf-dkim-dkim2-dns/)
+- [draft-ietf-dkim-dkim2-spec-09 - DKIM2 Signatures](https://datatracker.ietf.org/doc/draft-ietf-dkim-dkim2-spec/)
+- [draft-ietf-dkim-dkim2-dns-03 - Domain Name Specification for DKIM1 and DKIM2](https://datatracker.ietf.org/doc/draft-ietf-dkim-dkim2-dns/)
 - [FIPS 204 - Module-Lattice-Based Digital Signature Standard](https://csrc.nist.gov/pubs/fips/204/final) (ML-DSA-44)
 - [RFC 9881 - ML-DSA in X.509](https://datatracker.ietf.org/doc/rfc9881/) (ML-DSA-44 private key encoding)
 

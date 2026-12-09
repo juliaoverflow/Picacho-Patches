@@ -60,9 +60,15 @@ impl Signature {
     /// - [`DkimError::UnsupportedAlgorithm`] for an unknown `a=` value.
     /// - [`DkimError::UnsupportedCanonicalization`] for an unknown `c=` value.
     /// - [`Error::Base64`] when `b=` or `bh=` is not valid base64.
-    /// - [`Error::Parse`] when `i=` is not valid quoted printable.
-    /// - [`Error::MissingParameters`] when any of `d=`, `s=`, `b=`, `bh=` or
-    ///   `h=` is missing or empty.
+    /// - [`DkimError::UnsupportedAlgorithm`] also for `a=rsa-sha1`, which
+    ///   RFC 8301 forbids for verifying.
+    /// - [`DkimError::FromNotSigned`] when `h=` does not list `From` (RFC
+    ///   6376, Section 6.1.1).
+    /// - [`Error::Parse`] when `i=` is not valid quoted printable, when a
+    ///   tag name occurs more than once (RFC 6376, Section 3.2), or when `h=`
+    ///   lists more than 256 header fields.
+    /// - [`Error::MissingParameters`] when `v=` is missing, or any of `d=`,
+    ///   `s=`, `b=`, `bh=` or `h=` is missing or empty.
     #[allow(clippy::while_let_on_iterator)]
     pub fn parse(header: &'_ [u8]) -> crate::Result<Self> {
         let mut signature = Signature {
@@ -85,8 +91,12 @@ impl Signature {
             atpsh: None,
         };
         let mut header = header.iter();
+        let mut seen = TagSet::default();
 
         while let Some(key) = header.key() {
+            if !seen.insert(key) {
+                return Err(Error::Parse);
+            }
             match key {
                 V => {
                     signature.v = header.number().unwrap_or(0) as u32;
@@ -105,7 +115,7 @@ impl Signature {
                     signature.cb = cb;
                 }
                 D => signature.d = header.text(true),
-                H => signature.h = header.items(),
+                H => signature.h = header.items().ok_or(Error::Parse)?,
                 I => signature.i = header.text_qp(true).ok_or(Error::Parse)?,
                 L => signature.l = header.number().unwrap_or(0),
                 S => signature.s = header.text(true),
@@ -133,15 +143,18 @@ impl Signature {
             }
         }
 
-        if !signature.d.is_empty()
-            && !signature.s.is_empty()
-            && !signature.b.is_empty()
-            && !signature.bh.is_empty()
-            && !signature.h.is_empty()
+        if signature.v != 1
+            || signature.d.is_empty()
+            || signature.s.is_empty()
+            || signature.b.is_empty()
+            || signature.bh.is_empty()
+            || signature.h.is_empty()
         {
-            Ok(signature)
-        } else {
             Err(Error::MissingParameters)
+        } else if !signature.h.iter().any(|h| h.eq_ignore_ascii_case("from")) {
+            Err(Error::Dkim(DkimError::FromNotSigned))
+        } else {
+            Ok(signature)
         }
     }
 }
@@ -216,7 +229,6 @@ impl SignatureParser for Iter<'_, u8> {
 
                     for ch in self {
                         match ch {
-                            b'1' if algo == 0 => algo = 1,
                             b'2' if algo == 0 => algo = 2,
                             b'5' if algo == 2 => algo = 25,
                             b'6' if algo == 25 => algo = 256,
@@ -233,7 +245,6 @@ impl SignatureParser for Iter<'_, u8> {
 
                     match algo {
                         256 => Ok(Algorithm::RsaSha256),
-                        1 => Ok(Algorithm::RsaSha1),
                         _ => Err(Error::Dkim(DkimError::UnsupportedAlgorithm)),
                     }
                 } else {
@@ -260,7 +271,12 @@ impl TxtRecordParser for DomainKey {
         let mut key_type = VerifyingKeyType::Rsa;
         let mut public_key = None;
 
+        let mut seen = TagSet::default();
+
         while let Some(key) = header.key() {
+            if !seen.insert(key) {
+                return Err(Error::Parse);
+            }
             match key {
                 V => {
                     if !header.match_bytes(b"DKIM1") || !header.seek_tag_end() {
@@ -318,14 +334,17 @@ impl TxtRecordParser for DomainKey {
 
     fn parse_records(records: &[Vec<u8>]) -> crate::Result<Self> {
         let mut result = Err(Error::Dns(DnsError::InvalidRecordType));
-        for record in records {
-            result = Self::parse(record);
-            if let Ok(key) = &mut result {
-                if records.len() > 1 {
-                    key.f |= R_MULTIPLE_RECORDS;
-                }
-                break;
+        let mut remaining = 0usize;
+        for record in records.iter().filter(|record| is_dkim1_record(record)) {
+            remaining += 1;
+            if result.is_err() {
+                result = Self::parse(record);
             }
+        }
+        if remaining > 1
+            && let Ok(key) = &mut result
+        {
+            key.f |= R_MULTIPLE_RECORDS;
         }
         result
     }
@@ -342,7 +361,12 @@ impl TxtRecordParser for DkimReportRecord {
             rs: None,
         };
 
+        let mut seen = TagSet::default();
+
         while let Some(key) = header.key() {
+            if !seen.insert(key) {
+                return Err(Error::Parse);
+            }
             match key {
                 RA => {
                     record.ra = header.text_qp(true).unwrap_or_default();
@@ -412,7 +436,12 @@ impl TxtRecordParser for AtpsRecord {
         let mut record = AtpsRecord { d: None };
         let mut has_version = false;
 
+        let mut seen = TagSet::default();
+
         while let Some(key) = header.key() {
+            if !seen.insert(key) {
+                return Err(Error::Parse);
+            }
             match key {
                 V => {
                     if !header.match_bytes(b"ATPS1") || !header.seek_tag_end() {
@@ -482,8 +511,8 @@ mod test {
         crypto::{Algorithm, R_HASH_SHA1, R_HASH_SHA256},
         dkim::DomainKey,
         dkim::{
-            Canonicalization, DkimReportRecord, RR_DNS, RR_EXPIRATION, RR_OTHER, RR_POLICY,
-            RR_SIGNATURE, RR_UNKNOWN_TAG, RR_VERIFICATION, Signature,
+            AtpsRecord, Canonicalization, DkimError, DkimReportRecord, RR_DNS, RR_EXPIRATION,
+            RR_OTHER, RR_POLICY, RR_SIGNATURE, RR_UNKNOWN_TAG, RR_VERIFICATION, Signature,
             record::{R_FLAG_MATCH_DOMAIN, R_FLAG_TESTING, R_SVC_ALL, R_SVC_EMAIL},
         },
         headers::HeaderWriter,
@@ -535,7 +564,7 @@ mod test {
             ),
             (
                 concat!(
-                    "v=1; a=rsa-sha1; d=example.net; s=brisbane;\r\n",
+                    "v=1; a=rsa-sha256; d=example.net; s=brisbane;\r\n",
                     " c=simple; q=dns/txt; i=@eng.example.net;\r\n",
                     " t=1117574938; x=1118006938;\r\n",
                     " h=from:to:subject:date;\r\n",
@@ -546,7 +575,7 @@ mod test {
                 ),
                 Signature {
                     v: 1,
-                    a: Algorithm::RsaSha1,
+                    a: Algorithm::RsaSha256,
                     d: "example.net".into(),
                     s: "brisbane".into(),
                     i: "@eng.example.net".into(),
@@ -680,6 +709,92 @@ mod test {
     }
 
     #[test]
+    fn dkim_signature_rejects_rfc_violations() {
+        // RFC 8301 rsa-sha1, RFC 6376 6.1.1 unsigned From and missing v=, 3.2 duplicate tags
+        for (header, expected) in [
+            (
+                "v=1; a=rsa-sha1; d=example.org; s=sel; h=from; bh=MTIz; b=dzdV",
+                Err(Error::Dkim(DkimError::UnsupportedAlgorithm)),
+            ),
+            (
+                "v=1; a=rsa-sha256; d=example.org; s=sel; h=subject:to; bh=MTIz; b=dzdV",
+                Err(Error::Dkim(DkimError::FromNotSigned)),
+            ),
+            (
+                "a=rsa-sha256; d=example.org; s=sel; h=from; bh=MTIz; b=dzdV",
+                Err(Error::MissingParameters),
+            ),
+            (
+                "v=1; a=rsa-sha256; d=example.org; s=sel; h=from; h=subject; bh=MTIz; b=dzdV",
+                Err(Error::Parse),
+            ),
+            (
+                "v=1; a=rsa-sha256; d=example.org; s=sel; H=from; h=from; bh=MTIz; b=dzdV",
+                Err(Error::Parse),
+            ),
+            (
+                "v=1; a=rsa-sha256; d=example.org; s=sel; h=from; bh=MTIz; b=dzdV; b=dzdV",
+                Err(Error::Parse),
+            ),
+            (
+                "v=1; a=rsa-sha256; d=example.org; s=sel; h=from; q=dns; q=dns; bh=MTIz; b=dzdV",
+                Err(Error::Parse),
+            ),
+            (
+                "v=1; v=1; a=rsa-sha256; d=example.org; s=sel; h=from; bh=MTIz; b=dzdV",
+                Err(Error::Parse),
+            ),
+            (
+                "v=1; a=rsa-sha256; d=example.org; s=sel; h=To:FROM; bh=MTIz; b=dzdV",
+                Ok(()),
+            ),
+            (
+                "v=1; a=rsa-sha256; d=example.org; s=sel; h=from; bh=MTIz; b=dzdV; longtagname=a; longtagnamf=b",
+                Ok(()),
+            ),
+        ] {
+            assert_eq!(
+                Signature::parse(header.as_bytes()).map(|_| ()),
+                expected,
+                "{header:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dkim_signature_duplicate_after_many_tags() {
+        // duplicates are still found once the inline tag set spills to a hash set
+        let mut header =
+            String::from("v=1; a=rsa-sha256; d=example.org; s=sel; h=from; bh=MTIz; b=dzdV");
+        for name in b'a'..=b'z' {
+            header.push_str(&format!("; q{}=1", name as char));
+        }
+        assert!(Signature::parse(header.as_bytes()).is_ok());
+        header.push_str("; qm=2");
+        assert_eq!(
+            Signature::parse(header.as_bytes()).map(|_| ()),
+            Err(Error::Parse)
+        );
+    }
+
+    #[test]
+    fn dkim_records_reject_duplicate_tags() {
+        // RFC 6376 3.2: a repeated tag invalidates key, report and ATPS records
+        assert_eq!(
+            DomainKey::parse(b"v=DKIM1; k=rsa; k=ed25519; p=").map(|_| ()),
+            Err(Error::Parse)
+        );
+        assert_eq!(
+            DkimReportRecord::parse(b"ra=dkim-errors; rp=100; rp=0").map(|_| ()),
+            Err(Error::Parse)
+        );
+        assert_eq!(
+            AtpsRecord::parse(b"v=ATPS1; d=example.org; d=example.net").map(|_| ()),
+            Err(Error::Parse)
+        );
+    }
+
+    #[test]
     fn dkim_record_parse() {
         for (record, expected_result) in [
             (
@@ -727,6 +842,30 @@ mod test {
                 expected_result
             );
         }
+    }
+
+    // Records with a v= other than DKIM1 are discarded before counting duplicates.
+    #[test]
+    fn domain_key_record_selection() {
+        let key = "v=DKIM1; k=ed25519; p=11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=";
+        let records = |list: &[&str]| -> Vec<Vec<u8>> {
+            list.iter().map(|r| r.as_bytes().to_vec()).collect()
+        };
+        for (list, multiple) in [
+            (vec![key], false),
+            (vec!["v=spf1 -all", key, "v=DKIM2; p=abc"], false),
+            (vec![key, "V = dkim1; p="], true),
+            (vec!["k=rsa; p=", key], true),
+        ] {
+            assert_eq!(
+                DomainKey::parse_records(&records(&list))
+                    .unwrap()
+                    .has_multiple_records(),
+                multiple,
+                "{list:?}"
+            );
+        }
+        assert!(DomainKey::parse_records(&records(&["v=spf1 -all", "v=DKIM2; p=abc"])).is_err());
     }
 
     #[test]
@@ -785,5 +924,25 @@ mod test {
                 expected_result
             );
         }
+    }
+
+    // h= with more than 256 entries is rejected to bound header selection work.
+    #[test]
+    fn dkim_signature_h_limit() {
+        let signature = |count: usize| {
+            let mut h = String::from("from");
+            for i in 1..count {
+                h.push_str(&format!(":x{i}"));
+            }
+            format!("v=1; a=ed25519-sha256; d=example.org; s=sel; h={h}; bh=MTIz; b=dzdV")
+        };
+        assert_eq!(
+            Signature::parse(signature(256).as_bytes()).unwrap().h.len(),
+            256
+        );
+        assert_eq!(
+            Signature::parse(signature(257).as_bytes()),
+            Err(Error::Parse)
+        );
     }
 }

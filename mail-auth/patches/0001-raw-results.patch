@@ -1,10 +1,10 @@
 Authentication-Results entries for methods the crate doesn't build (bimi), also in ARC seals
 
 diff --git a/src/arc/seal.rs b/src/arc/seal.rs
-index 4d80641..b6c09d0 100644
+index 8bcac85..1f23a1f 100644
 --- a/src/arc/seal.rs
 +++ b/src/arc/seal.rs
-@@ -330,13 +330,23 @@ mod test {
+@@ -344,13 +344,23 @@ mod test {
              "ARC validation failed: {:?}",
              arc_result.result()
          );
@@ -30,12 +30,12 @@ index 4d80641..b6c09d0 100644
              "{}{}{}",
              arc.to_header(),
 diff --git a/src/auth_results/tests.rs b/src/auth_results/tests.rs
-index 9e118ef..18a9b23 100644
+index 6a708c6..cd0e477 100644
 --- a/src/auth_results/tests.rs
 +++ b/src/auth_results/tests.rs
-@@ -506,3 +506,55 @@ fn dkim2_comment_is_escaped() {
-         "permerror (DKIM2-Signature i=2 MAIL FROM <alice\\(work\\)\\\\x@example.com> did not match)"
-     );
+@@ -538,3 +538,55 @@ fn dkim2_comment_omits_envelope_addresses() {
+         );
+     }
  }
 +
 +// Entries this crate doesn't build are added as given, unless they could
@@ -90,10 +90,10 @@ index 9e118ef..18a9b23 100644
 +    }
 +}
 diff --git a/src/auth_results.rs b/src/auth_results.rs
-index 1fa225e..20b0aa4 100644
+index 4da7c25..6444ff2 100644
 --- a/src/auth_results.rs
 +++ b/src/auth_results.rs
-@@ -293,6 +293,41 @@ impl<'x> AuthenticationResults<'x> {
+@@ -294,6 +294,41 @@ impl<'x> AuthenticationResults<'x> {
          });
      }
  
@@ -135,7 +135,7 @@ index 1fa225e..20b0aa4 100644
      /// Adds an `iprev` entry. See [`set_iprev_result`](Self::set_iprev_result).
      pub fn with_iprev_result(mut self, iprev: &IprevOutput, remote_ip: IpAddr) -> Self {
          self.set_iprev_result(iprev, remote_ip);
-@@ -773,3 +808,46 @@ fn push_qcontent(header: &mut String, value: &str) {
+@@ -787,3 +822,46 @@ fn push_qcontent(header: &mut String, value: &str) {
  
  #[cfg(test)]
  mod tests;

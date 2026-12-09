@@ -12,7 +12,7 @@ use crate::{
     AuthenticatedMessage, Dkim2Result, DnsError, Error, MessageAuthenticator,
     crypto::{DkimKey, Ed25519Key, MlDsa44Key, RsaKey, Sha256, SigningKey},
     dkim::{DkimError, DomainKey},
-    dkim2::{Dkim2Error, Dkim2Hash, Dkim2Signer, Flag, Hop},
+    dkim2::{Dkim2Error, Dkim2Hash, Dkim2Signer, DomainPolicy, Flag, Hop},
     dns::{TxtRecord, cache::test::DummyCaches},
     headers::Writer,
     parse::TxtRecordParser,
@@ -421,6 +421,68 @@ async fn signer_detects_unrecorded_changes() {
     assert_eq!(revised.message_instance.as_ref().map(|mi| mi.m), Some(2));
 }
 
+// A proof does not cover header fields prepended when the signed message was parsed.
+#[tokio::test]
+async fn signer_detects_prepended_headers() {
+    let original = original();
+    let message1 = prepend(
+        &signer("test1.dkim2.com")
+            .sign_at(
+                &original,
+                Hop::real("sender@test1.dkim2.com", ["list@test2.dkim2.com"]),
+                None,
+                NOW,
+            )
+            .unwrap(),
+        &original,
+    );
+    let parsed1 = AuthenticatedMessage::parse(&message1).unwrap();
+    let proof = verify(
+        &parsed1,
+        "sender@test1.dkim2.com",
+        &["list@test2.dkim2.com"],
+        Verification::Full,
+    )
+    .await;
+    assert_eq!(proof.result(), &Dkim2Result::Pass);
+    let hop2 = || Hop::real("relay@test2.dkim2.com", ["recipient@example.com"]);
+    let mismatch = Error::Dkim2(Dkim2Error::HeaderHashMismatch {
+        m: 1,
+        hash: Dkim2Hash::Sha256,
+    });
+
+    let reparsed = AuthenticatedMessage::parse_with_opts(&message1, None, true).unwrap();
+    signer("test2.dkim2.com")
+        .sign_with_message_instance(&reparsed, None, hop2(), Some(&proof))
+        .unwrap();
+
+    let extra = b"Reply-To: list@test2.dkim2.com\r\n";
+    let forwarded = AuthenticatedMessage::parse_with_opts(&message1, Some(extra), true).unwrap();
+    assert_eq!(
+        signer("test2.dkim2.com")
+            .sign_with_message_instance(&forwarded, None, hop2(), Some(&proof))
+            .unwrap_err(),
+        mismatch
+    );
+
+    let forwarded = AuthenticatedMessage::parse_with_opts(&message1, Some(extra), true).unwrap();
+    let other = AuthenticatedMessage::parse_with_opts(
+        &message1,
+        Some(b"Reply-To: other@test2.dkim2.com\r\n"),
+        true,
+    )
+    .unwrap();
+    let forwarded_proof = verify(
+        &forwarded,
+        "sender@test1.dkim2.com",
+        &["list@test2.dkim2.com"],
+        Verification::Full,
+    )
+    .await;
+    assert!(!forwarded_proof.covers(&other));
+    assert!(forwarded_proof.covers(&forwarded));
+}
+
 // Local checks of the signer: chain of custody, mf=/d=, exploded flag, selectors and nonce.
 #[tokio::test]
 async fn signer_local_checks() {
@@ -476,7 +538,7 @@ async fn signer_local_checks() {
             None,
             NOW
         )),
-        Dkim2Error::SignatureTagUnexpected { i: 1, tag: "f" }
+        Dkim2Error::ExplodedFirstSignature
     );
     assert_eq!(
         err(signer("test1.dkim2.com")
@@ -849,9 +911,9 @@ async fn verify_from_is_authentic() {
         ("sender@mail.test1.dkim2.com", Dkim2Result::Pass),
         (
             "a@test1.dkim2.com, b@test1.dkim2.com",
-            fail(Dkim2Error::FromNotAuthentic(1)),
+            fail(Dkim2Error::FromMultipleAddresses(1)),
         ),
-        ("a@[192.0.2.1]", fail(Dkim2Error::FromNotAuthentic(1))),
+        ("a@[192.0.2.1]", fail(Dkim2Error::FromDomainLiteral(1))),
     ] {
         let raw = format!("From: {from}\r\nSubject: x\r\n\r\nbody\r\n");
         let message = prepend(
@@ -1151,7 +1213,11 @@ async fn verify_public_key_errors() {
             }),
         ),
         (
-            DomainKey::parse_records(&[ed25519.as_bytes().to_vec(), b"v=spf1".to_vec()])
+            DomainKey::parse_records(&[
+                ed25519.as_bytes().to_vec(),
+                b"v=spf1 -all".to_vec(),
+                b"k=rsa; p=".to_vec(),
+            ])
                 .unwrap()
                 .into(),
             perm(Dkim2Error::PublicKeyMultiple {
@@ -1236,6 +1302,25 @@ async fn verify_header_field_presence() {
             ),
             perm(Dkim2Error::InstanceSyntax(0)),
         ),
+        (
+            format!("{}{}{instance}{body}", signature(1), signature(1)),
+            perm(Dkim2Error::SignatureDuplicated(1)),
+        ),
+        (
+            format!("{}{instance}{body}", signature(0)),
+            perm(Dkim2Error::SequenceGap(1)),
+        ),
+        (
+            format!("{}{instance}{instance}{body}", signature(1)),
+            perm(Dkim2Error::InstanceDuplicated(1)),
+        ),
+        (
+            format!(
+                "{}{instance}{body}",
+                signature(1).replace("s=ed25519", "f=exploded; s=ed25519")
+            ),
+            perm(Dkim2Error::ExplodedFirstSignature),
+        ),
     ] {
         assert_eq!(
             verify_raw(
@@ -1292,7 +1377,7 @@ async fn verify_null_body_recipe() {
     let message2 = prepend(&signed, modified.as_bytes());
     assert_eq!(
         verify_raw(&message2, "gw@test2.dkim2.com", &["recipient@example.com"]).await,
-        fail(Dkim2Error::NullBodyRecipe(2))
+        perm(Dkim2Error::NullBodyRecipe(2))
     );
 }
 
@@ -2197,22 +2282,42 @@ async fn from_authenticity_requires_one_clean_mailbox() {
         );
         (raw, result)
     };
-    for from_lines in [
-        "From: ceo@victim.example sender@test1.dkim2.com\r\n",
-        "From: <ceo@victim.example> <sender@test1.dkim2.com>\r\n",
-        "From: ceo@victim.example <>, sender@test1.dkim2.com\r\n",
-        "From: sender@test1.dkim2.com, Bank Support\r\n",
-        "From: ceo@victim.example\r\n From: sender@test1.dkim2.com\r\n",
-        "From: sender@test1.dkim2.com\r\nFrom : ceo@victim.example\r\n",
-        "From: group: sender@test1.dkim2.com;\r\n",
-        "From: sender@[192.0.2.1]\r\n",
-        "From: <sender@test1.dkim2.com.>\r\n",
-        "To: r@example.com\r\n",
+    let not_authentic = Dkim2Error::FromNotAuthentic(1);
+    let multiple = Dkim2Error::FromMultipleAddresses(1);
+    for (from_lines, expected) in [
+        (
+            "From: ceo@victim.example sender@test1.dkim2.com\r\n",
+            &not_authentic,
+        ),
+        (
+            "From: <ceo@victim.example> <sender@test1.dkim2.com>\r\n",
+            &not_authentic,
+        ),
+        (
+            "From: ceo@victim.example <>, sender@test1.dkim2.com\r\n",
+            &multiple,
+        ),
+        ("From: sender@test1.dkim2.com, Bank Support\r\n", &multiple),
+        (
+            "From: ceo@victim.example\r\n From: sender@test1.dkim2.com\r\n",
+            &not_authentic,
+        ),
+        (
+            "From: sender@test1.dkim2.com\r\nFrom : ceo@victim.example\r\n",
+            &not_authentic,
+        ),
+        ("From: group: sender@test1.dkim2.com;\r\n", &not_authentic),
+        (
+            "From: sender@[192.0.2.1]\r\n",
+            &Dkim2Error::FromDomainLiteral(1),
+        ),
+        ("From: <sender@test1.dkim2.com.>\r\n", &not_authentic),
+        ("To: r@example.com\r\n", &not_authentic),
     ] {
         let (raw, result) = sign(from_lines);
         assert_eq!(
             result.unwrap_err(),
-            Error::Dkim2(Dkim2Error::FromNotAuthentic(1)),
+            Error::Dkim2(expected.clone()),
             "signer: {from_lines:?}"
         );
         let _lenient = crate::dkim2::sign::test_authentic_from::LenientFrom::new();
@@ -2224,7 +2329,7 @@ async fn from_authenticity_requires_one_clean_mailbox() {
                 &["recipient@example.com"]
             )
             .await,
-            fail(Dkim2Error::FromNotAuthentic(1)),
+            fail(expected.clone()),
             "verifier: {from_lines:?}"
         );
     }
@@ -2270,7 +2375,7 @@ async fn signer_validates_flags_recipients_and_nonce() {
         err(signer("test1.dkim2.com")
             .flags([Flag::Unknown("exploded".into())])
             .sign_at(&original, hop(), None, NOW)),
-        Dkim2Error::SignatureTagUnexpected { i: 1, tag: "f" }
+        Dkim2Error::ExplodedFirstSignature
     );
     let signed = signer("test1.dkim2.com")
         .flags([
@@ -2358,7 +2463,7 @@ async fn recipe_generator_handles_bare_line_breaks() {
                 &["recipient@example.com"]
             )
             .await,
-            fail(Dkim2Error::NullBodyRecipe(2))
+            perm(Dkim2Error::NullBodyRecipe(2))
         );
     }
 
@@ -2496,4 +2601,739 @@ async fn temp_error_does_not_hide_fail() {
     ));
     message.extend_from_slice(b"tampered\r\n");
     assert!(matches!(verify(message).await, Dkim2Result::Fail(_)));
+}
+
+mod streamed {
+    use super::*;
+    use crate::{
+        dkim2::MessageInstance,
+        stream::{MessageStream, StreamedMessage},
+    };
+
+    const CHUNKS: &[usize] = &[1, 2, 3, 5, 7, 13, 64, 8192, usize::MAX];
+
+    fn stream(raw: &[u8], chunk: usize) -> StreamedMessage {
+        stream_with(MessageStream::new(), raw, chunk)
+    }
+
+    fn stream_with(mut stream: MessageStream, raw: &[u8], chunk: usize) -> StreamedMessage {
+        for chunk in raw.chunks(chunk.min(raw.len().max(1))) {
+            stream.write(chunk);
+        }
+        stream.finish().unwrap()
+    }
+
+    fn crlf_original() -> Vec<u8> {
+        crate::dkim2::sign::test::normalize_crlf(&original()).into_owned()
+    }
+
+    fn first_hop(original: &[u8]) -> Vec<u8> {
+        prepend(
+            &signer("test1.dkim2.com")
+                .sign_at(original, hop1(), None, NOW)
+                .unwrap(),
+            original,
+        )
+    }
+
+    fn hop1() -> Hop<&'static str, [&'static str; 1], String> {
+        Hop::real("sender@test1.dkim2.com", ["list@test2.dkim2.com"])
+    }
+
+    fn hop2() -> Hop<&'static str, [&'static str; 1], String> {
+        Hop::real("relay@test2.dkim2.com", ["recipient@example.com"])
+    }
+
+    async fn verify_hop1<'x>(message: &'x AuthenticatedMessage<'x>) -> Dkim2Output<'x> {
+        verify(
+            message,
+            "sender@test1.dkim2.com",
+            &["list@test2.dkim2.com"],
+            Verification::Full,
+        )
+        .await
+    }
+
+    async fn assert_final_passes(raw: &[u8]) {
+        let parsed = AuthenticatedMessage::parse(raw).unwrap();
+        let output = verify(
+            &parsed,
+            "relay@test2.dkim2.com",
+            &["recipient@example.com"],
+            Verification::Full,
+        )
+        .await;
+        assert_eq!(output.result(), &Dkim2Result::Pass, "{:?}", output.error());
+        assert_eq!(output.chain().len(), 2);
+    }
+
+    // A Forwarder verifies and signs an unchanged message from the stream.
+    #[tokio::test]
+    async fn forward_unchanged() {
+        forward_unchanged_of(first_hop(&crlf_original())).await;
+        forward_unchanged_of(first_hop(&original())).await;
+    }
+
+    async fn forward_unchanged_of(message1: Vec<u8>) {
+        let parsed1 = AuthenticatedMessage::parse(&message1).unwrap();
+        let proof1 = verify_hop1(&parsed1).await;
+        let expected = signer("test2.dkim2.com")
+            .sign_at(&message1, hop2(), Some(&proof1), NOW)
+            .unwrap();
+        assert_eq!(
+            signer("test2.dkim2.com")
+                .sign_message_at(&parsed1, None, hop2(), Some(&proof1), NOW)
+                .unwrap(),
+            expected
+        );
+
+        for &chunk in CHUNKS {
+            let streamed = stream(&message1, chunk);
+            assert!(!streamed.needs_body());
+            let message = streamed.message();
+            assert!(message.is_streamed());
+            assert!(message.raw_body().is_empty());
+            let digests = &message.streamed_body.as_ref().unwrap().dkim2;
+            assert!(digests[Dkim2Hash::Sha256.index()].is_some());
+            assert!(digests[Dkim2Hash::Sha512.index()].is_none());
+
+            let proof = verify_hop1(&message).await;
+            assert_eq!(proof.result(), &Dkim2Result::Pass, "{:?}", proof.error());
+
+            let signed = signer("test2.dkim2.com")
+                .sign_message_at(&message, None, hop2(), Some(&proof), NOW)
+                .unwrap();
+            assert_eq!(signed, expected, "chunk {chunk}");
+            assert!(signed.message_instance.is_none());
+            assert_final_passes(&prepend(&signed, &message1)).await;
+
+            signer("test2.dkim2.com")
+                .sign_with_message_instance(&message, None, hop2(), Some(&proof))
+                .unwrap();
+        }
+    }
+
+    // A changed body is caught from the streamed digests.
+    #[tokio::test]
+    async fn body_change_fails() {
+        let mut tampered = first_hop(&crlf_original());
+        tampered.extend_from_slice(b"Footer\r\n");
+        let expected = verify_raw(
+            &tampered,
+            "sender@test1.dkim2.com",
+            &["list@test2.dkim2.com"],
+        )
+        .await;
+        assert_eq!(
+            expected,
+            fail(Dkim2Error::BodyHashMismatch {
+                m: 1,
+                hash: Dkim2Hash::Sha256
+            })
+        );
+        for &chunk in CHUNKS {
+            let streamed = stream(&tampered, chunk);
+            let message = streamed.message();
+            assert_eq!(
+                verify_hop1(&message).await.result(),
+                &expected,
+                "chunk {chunk}"
+            );
+        }
+    }
+
+    // A Reviser adding a signed header field gets its recipe from two streamed messages.
+    #[tokio::test]
+    async fn forward_adding_header_fields() {
+        let message1 = first_hop(&crlf_original());
+        let parsed1 = AuthenticatedMessage::parse(&message1).unwrap();
+        let proof1 = verify_hop1(&parsed1).await;
+        let extra = b"X-Forwarded-To: recipient@example.com\r\nReply-To: list@test2.dkim2.com\r\n";
+        let modified = [extra.as_slice(), &message1].concat();
+        let expected = signer("test2.dkim2.com")
+            .sign_revised_at(&message1, &modified, hop2(), Some(&proof1), NOW)
+            .unwrap();
+        assert_eq!(expected.message_instance.as_ref().map(|mi| mi.m), Some(2));
+        assert_final_passes(&prepend(&expected, &modified)).await;
+
+        for &chunk in CHUNKS {
+            let streamed = stream(&message1, chunk);
+            let original = streamed.message();
+            let proof = verify_hop1(&original).await;
+            assert_eq!(proof.result(), &Dkim2Result::Pass, "{:?}", proof.error());
+
+            let forwarded = streamed.message_with_headers(extra).unwrap();
+            let signed = signer("test2.dkim2.com")
+                .sign_message_at(&forwarded, Some(&original), hop2(), Some(&proof), NOW)
+                .unwrap();
+            assert_eq!(signed, expected, "chunk {chunk}");
+
+            assert_eq!(
+                signer("test2.dkim2.com")
+                    .sign_message_at(&forwarded, None, hop2(), Some(&proof), NOW)
+                    .unwrap_err(),
+                Error::Dkim2(Dkim2Error::HeaderHashMismatch {
+                    m: 1,
+                    hash: Dkim2Hash::Sha256
+                }),
+                "chunk {chunk}"
+            );
+        }
+    }
+
+    // A new Message-Instance needs the signer's hash, declared before the body.
+    #[tokio::test]
+    async fn new_instance_needs_declared_hash() {
+        let original = crlf_original();
+        let expected = signer("test1.dkim2.com")
+            .sign_at(&original, hop1(), None, NOW)
+            .unwrap();
+        for &chunk in CHUNKS {
+            let undeclared = stream(&original, chunk);
+            let message = undeclared.message();
+            assert_eq!(
+                signer("test1.dkim2.com")
+                    .sign_message_at(&message, None, hop1(), None, NOW)
+                    .unwrap_err(),
+                Error::BodyNotAvailable,
+                "chunk {chunk}"
+            );
+            assert_eq!(
+                MessageInstance::from_message(&message, None, &[Dkim2Hash::Sha256]).unwrap_err(),
+                Error::BodyNotAvailable,
+                "chunk {chunk}"
+            );
+            assert_eq!(
+                MessageInstance::from_recipe(&message, None, &[Dkim2Hash::Sha256]).unwrap_err(),
+                Error::BodyNotAvailable,
+                "chunk {chunk}"
+            );
+
+            let declared = stream_with(
+                MessageStream::new().also_hash_dkim2(Dkim2Hash::Sha256),
+                &original,
+                chunk,
+            );
+            let message = declared.message();
+            assert_eq!(
+                signer("test1.dkim2.com")
+                    .sign_message_at(&message, None, hop1(), None, NOW)
+                    .unwrap(),
+                expected,
+                "chunk {chunk}"
+            );
+            assert_eq!(
+                signer("test1.dkim2.com")
+                    .hashes([Dkim2Hash::Sha512])
+                    .sign_message_at(&message, None, hop1(), None, NOW)
+                    .unwrap_err(),
+                Error::BodyNotAvailable
+            );
+        }
+    }
+
+    // A prepended Message-Instance naming an uncomputed hash is refused.
+    #[tokio::test]
+    async fn instance_hash_not_computed() {
+        let original = crlf_original();
+        let signed = signer("test1.dkim2.com")
+            .hashes([Dkim2Hash::Sha512])
+            .sign_at(&original, hop1(), None, NOW)
+            .unwrap()
+            .to_header();
+        let streamed = stream_with(
+            MessageStream::new().also_hash_dkim2(Dkim2Hash::Sha256),
+            &original,
+            64,
+        );
+        assert_eq!(
+            streamed
+                .message_with_headers(signed.as_bytes())
+                .unwrap_err(),
+            Error::BodyNotAvailable
+        );
+
+        let declared = stream_with(
+            MessageStream::new().also_hash_dkim2(Dkim2Hash::Sha512),
+            &original,
+            64,
+        );
+        let message = declared.message_with_headers(signed.as_bytes()).unwrap();
+        assert_eq!(verify_hop1(&message).await.result(), &Dkim2Result::Pass);
+    }
+
+    // An earlier hop changed the body: full verification needs the body.
+    #[tokio::test]
+    async fn upstream_body_recipe_needs_body() {
+        let message1 = first_hop(&crlf_original());
+        let parsed1 = AuthenticatedMessage::parse(&message1).unwrap();
+        let proof1 = verify_hop1(&parsed1).await;
+        let mut modified = message1.clone();
+        modified.extend_from_slice(b"Footer\r\n");
+        let message2 = prepend(
+            &signer("test2.dkim2.com")
+                .sign_revised_at(&message1, &modified, hop2(), Some(&proof1), NOW)
+                .unwrap(),
+            &modified,
+        );
+        assert_final_passes(&message2).await;
+
+        for &chunk in CHUNKS {
+            let streamed = stream(&message2, chunk);
+            assert!(streamed.needs_body());
+            let message = streamed.message();
+            let full = verify(
+                &message,
+                "relay@test2.dkim2.com",
+                &["recipient@example.com"],
+                Verification::Full,
+            )
+            .await;
+            assert_eq!(
+                full.result(),
+                &Dkim2Result::TempError(Error::Dkim2(Dkim2Error::BodyNotAvailable(2))),
+                "chunk {chunk}"
+            );
+            let provisional = verify(
+                &message,
+                "relay@test2.dkim2.com",
+                &["recipient@example.com"],
+                Verification::Provisional,
+            )
+            .await;
+            assert_eq!(provisional.result(), &Dkim2Result::Pass, "chunk {chunk}");
+        }
+    }
+
+    // A body recipe cannot be made from streamed messages.
+    #[tokio::test]
+    async fn revised_body_is_refused() {
+        let message1 = first_hop(&crlf_original());
+        let mut modified = message1.clone();
+        modified.extend_from_slice(b"Footer\r\n");
+        let streamed1 = stream(&message1, 64);
+        let streamed2 = stream(&modified, 64);
+        let original = streamed1.message();
+        let proof = verify_hop1(&original).await;
+        let changed = streamed2.message();
+        let buffered = AuthenticatedMessage::parse(&modified).unwrap();
+        let mut replaced = message1.clone();
+        let last = replaced.len() - 3;
+        replaced[last] ^= 1;
+        let streamed3 = stream(&replaced, 64);
+        let replaced = streamed3.message();
+        assert_eq!(streamed3.body.len, streamed1.body.len);
+
+        for modified in [&changed, &buffered, &replaced] {
+            assert_eq!(
+                signer("test2.dkim2.com")
+                    .sign_message_at(modified, Some(&original), hop2(), Some(&proof), NOW)
+                    .unwrap_err(),
+                Error::BodyNotAvailable
+            );
+        }
+    }
+}
+
+// §14.6: an RSA key shorter than 1024 bits is a permerror of its own.
+#[tokio::test]
+async fn verify_rejects_short_rsa_key() {
+    for (name, mail_from) in [
+        ("too_short_rsa512.eml", "<sender@test.dkim2.eu>"),
+        ("too_short_rsa768.eml", "<sender@test.dkim2.eu>"),
+    ] {
+        let resolver = MessageAuthenticator::new_system_conf().unwrap();
+        let caches = load_caches();
+        let raw = std::fs::read(resource(&["expected", name])).unwrap();
+        let message = AuthenticatedMessage::parse(&raw).unwrap();
+        let params = caches.parameters(&message);
+        let result = resolver
+            .verify_dkim2_(
+                &message,
+                Envelope::new(mail_from, ["<recipient@example.com>"]),
+                params.txt_cache(),
+                1782394396,
+                true,
+                Verification::Full,
+            )
+            .await
+            .result()
+            .clone();
+        assert!(
+            matches!(
+                &result,
+                Dkim2Result::PermError(Error::Dkim2(Dkim2Error::PublicKeyTooShort { i: 1, .. }))
+            ),
+            "{name}: {result:?}"
+        );
+    }
+}
+
+// §7.1 item 3 and §3.8: a d= below the From domain is Authentic unless its policy has f=strict.
+#[tokio::test]
+async fn verify_subdomain_signing_policy() {
+    let raw = b"From: sender@dkim2.com\r\nTo: r@example.com\r\nSubject: s\r\n\r\nbody\r\n";
+    let message = prepend(
+        &signer("test1.dkim2.com")
+            .allow_from_subdomain()
+            .sign_at(
+                raw.as_slice(),
+                Hop::real("sender@test1.dkim2.com", ["recipient@example.com"]),
+                None,
+                NOW,
+            )
+            .unwrap(),
+        raw,
+    );
+    let parsed = AuthenticatedMessage::parse(&message).unwrap();
+    let resolver = MessageAuthenticator::new_system_conf().unwrap();
+    let domain = || -> Box<str> { "dkim2.com".into() };
+    for (record, expected) in [
+        (
+            crate::spf::SpfRecord::parse(b"v=DKIM1; f=strict").into(),
+            Dkim2Result::Pass,
+        ),
+        (
+            crate::spf::SpfRecord::parse(b"v=spf1 -all").into(),
+            Dkim2Result::Pass,
+        ),
+        (DomainPolicy::default().into(), Dkim2Result::Pass),
+        (
+            DomainPolicy::parse_records(&[b"v=DKIM1; f=strict".to_vec(), b"v=spf1".to_vec()])
+                .into(),
+            fail(Dkim2Error::FromSubdomainForbidden {
+                i: 1,
+                domain: domain(),
+            }),
+        ),
+        (
+            TxtRecord::Error(Error::Dns(DnsError::MultipleRecords)),
+            perm(Dkim2Error::PolicyMultiple {
+                i: 1,
+                domain: domain(),
+            }),
+        ),
+        (
+            TxtRecord::Error(Error::Dns(DnsError::Resolver("timeout".into()))),
+            Dkim2Result::TempError(Error::Dkim2(Dkim2Error::PolicyFetch {
+                i: 1,
+                domain: domain(),
+            })),
+        ),
+    ] {
+        let caches = load_caches();
+        caches.txt_add(
+            "_domainkey.dkim2.com.",
+            record,
+            Instant::now() + Duration::new(3600, 0),
+        );
+        let params = caches.parameters(&parsed);
+        let output = resolver
+            .verify_dkim2_(
+                &parsed,
+                Envelope::new("sender@test1.dkim2.com", ["recipient@example.com"]),
+                params.txt_cache(),
+                NOW,
+                true,
+                Verification::Full,
+            )
+            .await;
+        assert_eq!(output.result(), &expected);
+    }
+}
+
+// The upward match never reaches a sibling domain, and the signer refuses one.
+#[tokio::test]
+async fn verify_sibling_from_is_not_authentic() {
+    let raw = b"From: sender@test2.dkim2.com\r\nTo: r@example.com\r\n\r\nbody\r\n";
+    let hop = || Hop::real("sender@test1.dkim2.com", ["recipient@example.com"]);
+    assert_eq!(
+        signer("test1.dkim2.com")
+            .sign_at(raw.as_slice(), hop(), None, NOW)
+            .unwrap_err(),
+        Error::Dkim2(Dkim2Error::FromNotAuthentic(1))
+    );
+    let _lenient = crate::dkim2::sign::test_authentic_from::LenientFrom::new();
+    let message = prepend(
+        &signer("test1.dkim2.com")
+            .sign_at(raw.as_slice(), hop(), None, NOW)
+            .unwrap(),
+        raw,
+    );
+    assert_eq!(
+        verify_raw(
+            &message,
+            "sender@test1.dkim2.com",
+            &["recipient@example.com"]
+        )
+        .await,
+        fail(Dkim2Error::FromNotAuthentic(1))
+    );
+}
+
+// A key temperror does not hide a strict FAIL, and another type's cached entry is re-queried.
+#[tokio::test]
+async fn verify_subdomain_policy_precedence_and_cache() {
+    let raw = b"From: sender@dkim2.com\r\nTo: r@example.com\r\n\r\nbody\r\n";
+    let message = prepend(
+        &signer("test1.dkim2.com")
+            .allow_from_subdomain()
+            .sign_at(
+                raw.as_slice(),
+                Hop::real("sender@test1.dkim2.com", ["recipient@example.com"]),
+                None,
+                NOW,
+            )
+            .unwrap(),
+        raw,
+    );
+    let parsed = AuthenticatedMessage::parse(&message).unwrap();
+    let resolver = MessageAuthenticator::new_system_conf().unwrap();
+    let valid_until = Instant::now() + Duration::new(3600, 0);
+
+    let caches = DummyCaches::new();
+    caches.txt_add(
+        "ed25519._domainkey.test1.dkim2.com.",
+        TxtRecord::Error(Error::Dns(DnsError::Resolver("timeout".into()))),
+        valid_until,
+    );
+    caches.txt_add("_domainkey.dkim2.com.", DomainPolicy::strict(), valid_until);
+    let params = caches.parameters(&parsed);
+    let output = resolver
+        .verify_dkim2_(
+            &parsed,
+            Envelope::new("sender@test1.dkim2.com", ["recipient@example.com"]),
+            params.txt_cache(),
+            NOW,
+            true,
+            Verification::Full,
+        )
+        .await;
+    assert_eq!(
+        output.result(),
+        &fail(Dkim2Error::FromSubdomainForbidden {
+            i: 1,
+            domain: "dkim2.com".into(),
+        })
+    );
+
+    let caches = load_caches();
+    caches.txt_add(
+        "_domainkey.dkim2.com.",
+        crate::spf::SpfRecord::parse(b"v=DKIM1; f=strict"),
+        valid_until,
+    );
+    let params = caches.parameters(&parsed);
+    let output = resolver
+        .verify_dkim2_(
+            &parsed,
+            Envelope::new("sender@test1.dkim2.com", ["recipient@example.com"]),
+            params.txt_cache(),
+            NOW,
+            true,
+            Verification::Full,
+        )
+        .await;
+    assert_eq!(output.result(), &Dkim2Result::Pass);
+}
+
+// A subdomain signing for its parent From is refused unless the signer opts in, which reports the policy domain.
+#[test]
+fn signer_reports_policy_domain() {
+    let hop = || Hop::real("sender@test1.dkim2.com", ["recipient@example.com"]);
+    let sign = |from: &str, opt_in: bool| {
+        let raw = format!("From: {from}\r\nTo: r@example.com\r\n\r\nbody\r\n");
+        let signer = signer("test1.dkim2.com");
+        let signer = if opt_in {
+            signer.allow_from_subdomain()
+        } else {
+            signer
+        };
+        signer
+            .sign_at(raw.as_bytes(), hop(), None, NOW)
+            .map(|signed| signed.policy_domain().map(str::to_string))
+    };
+    assert_eq!(
+        sign("sender@dkim2.com", false),
+        Err(Error::Dkim2(Dkim2Error::FromNotAuthentic(1)))
+    );
+    for (from, expected) in [
+        ("sender@dkim2.com", Some("dkim2.com")),
+        ("sender@DKIM2.com", Some("dkim2.com")),
+        ("sender@test1.dkim2.com", None),
+        ("sender@mail.test1.dkim2.com", None),
+    ] {
+        assert_eq!(sign(from, true), Ok(expected.map(str::to_string)), "{from}");
+    }
+}
+
+// The streaming signer reports the same policy domain as the buffered one.
+#[test]
+fn streaming_signer_reports_policy_domain() {
+    let raw = b"From: sender@dkim2.com\r\nTo: r@example.com\r\n\r\nbody\r\n";
+    let signer = signer("test1.dkim2.com").allow_from_subdomain();
+    let mut stream = signer.sign_streaming();
+    stream.write(raw);
+    let signed = stream
+        .finish(
+            Hop::real("sender@test1.dkim2.com", ["recipient@example.com"]),
+            None,
+        )
+        .unwrap();
+    assert_eq!(signed.policy_domain(), Some("dkim2.com"));
+}
+
+// A hop that rewrites From to a parent of d= needs the policy; one that keeps From does not.
+#[tokio::test]
+async fn revised_signer_reports_policy_domain() {
+    let original = b"From: sender@test1.dkim2.com\r\nTo: r@example.com\r\n\r\nbody\r\n";
+    let first = prepend(
+        &signer("test1.dkim2.com")
+            .sign_at(
+                original.as_slice(),
+                Hop::real("sender@test1.dkim2.com", ["list@test2.dkim2.com"]),
+                None,
+                NOW,
+            )
+            .unwrap(),
+        original,
+    );
+    let parsed = AuthenticatedMessage::parse(&first).unwrap();
+    let proof = verify(
+        &parsed,
+        "sender@test1.dkim2.com",
+        &["list@test2.dkim2.com"],
+        Verification::Full,
+    )
+    .await;
+    let relay = || signer("test2.dkim2.com").allow_from_subdomain();
+    let hop = || Hop::real("list@test2.dkim2.com", ["recipient@example.com"]);
+
+    let unchanged = relay()
+        .sign_at(first.as_slice(), hop(), Some(&proof), NOW)
+        .unwrap();
+    assert_eq!(unchanged.policy_domain(), None);
+
+    let text = String::from_utf8(first.clone()).unwrap();
+    let rewritten = text.replace("From: sender@test1.dkim2.com", "From: list@dkim2.com");
+    let revised = relay()
+        .sign_revised_at(
+            first.as_slice(),
+            rewritten.as_bytes(),
+            hop(),
+            Some(&proof),
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(revised.policy_domain(), Some("dkim2.com"));
+}
+
+// The policy check maps each record state to the verifier's result for the same record.
+#[tokio::test]
+async fn dkim2_check_policy_matches_verifier() {
+    let resolver = MessageAuthenticator::new_system_conf().unwrap();
+    let valid_until = Instant::now() + Duration::new(3600, 0);
+    let raw = b"From: sender@dkim2.com\r\nTo: r@example.com\r\n\r\nbody\r\n";
+    let signed = signer("test1.dkim2.com")
+        .allow_from_subdomain()
+        .sign_at(
+            raw.as_slice(),
+            Hop::real("sender@test1.dkim2.com", ["recipient@example.com"]),
+            None,
+            NOW,
+        )
+        .unwrap();
+    let message = prepend(&signed, raw);
+    let parsed = AuthenticatedMessage::parse(&message).unwrap();
+    let domain = || -> Box<str> { "dkim2.com".into() };
+    for (record, expected) in [
+        (None, Ok(())),
+        (Some(DomainPolicy::default().into()), Ok(())),
+        (
+            Some(DomainPolicy::strict().into()),
+            Err(Dkim2Error::FromSubdomainForbidden {
+                i: 1,
+                domain: domain(),
+            }),
+        ),
+        (
+            Some(TxtRecord::Error(Error::Dns(DnsError::MultipleRecords))),
+            Err(Dkim2Error::PolicyMultiple {
+                i: 1,
+                domain: domain(),
+            }),
+        ),
+        (
+            Some(TxtRecord::Error(Error::Dns(DnsError::Resolver(
+                "timeout".into(),
+            )))),
+            Err(Dkim2Error::PolicyFetch {
+                i: 1,
+                domain: domain(),
+            }),
+        ),
+    ] {
+        let caches = load_caches();
+        if let Some(record) = record {
+            caches.txt_add("_domainkey.dkim2.com.", record, valid_until);
+        }
+        let checked = resolver
+            .dkim2_check_policy(&signed, Some(&caches.txt))
+            .await;
+        let params = caches.parameters(&parsed);
+        let verified = resolver
+            .verify_dkim2_(
+                &parsed,
+                Envelope::new("sender@test1.dkim2.com", ["recipient@example.com"]),
+                params.txt_cache(),
+                NOW,
+                true,
+                Verification::Full,
+            )
+            .await;
+        assert_eq!(checked, expected);
+        assert_eq!(verified.error().cloned(), expected.err().map(Error::Dkim2));
+    }
+}
+
+// The policy helper treats a missing record as authorized and reports lookup problems as errors.
+#[tokio::test]
+async fn dkim2_domain_policy_lookup() {
+    let resolver = MessageAuthenticator::new_system_conf().unwrap();
+    let valid_until = Instant::now() + Duration::new(3600, 0);
+    for (record, expected) in [
+        (None, Ok(DomainPolicy::default())),
+        (
+            Some(DomainPolicy::strict().into()),
+            Ok(DomainPolicy::strict()),
+        ),
+        (
+            Some(crate::spf::SpfRecord::parse(b"v=DKIM1; f=strict").into()),
+            Ok(DomainPolicy::default()),
+        ),
+        (
+            Some(TxtRecord::from(DomainPolicy::parse_records(&[
+                b"v=DKIM1".to_vec(),
+                b"v=DKIM1; f=strict".to_vec(),
+            ]))),
+            Err(Error::Dns(DnsError::MultipleRecords)),
+        ),
+        (
+            Some(TxtRecord::Error(Error::Dns(DnsError::Resolver(
+                "timeout".into(),
+            )))),
+            Err(Error::Dns(DnsError::Resolver("timeout".into()))),
+        ),
+    ] {
+        let caches = DummyCaches::new();
+        if let Some(record) = record {
+            caches.txt_add("_domainkey.dkim2.com.", record, valid_until);
+        }
+        assert_eq!(
+            resolver
+                .dkim2_domain_policy("DKIM2.com.", Some(&caches.txt))
+                .await,
+            expected
+        );
+    }
 }

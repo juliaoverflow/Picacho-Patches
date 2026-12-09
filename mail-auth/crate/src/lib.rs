@@ -32,6 +32,7 @@ pub(crate) mod sampling;
 pub(crate) mod scan;
 pub mod signer;
 pub mod spf;
+pub mod stream;
 #[cfg(any(feature = "test", fuzzing))]
 #[doc(hidden)]
 pub mod testing;
@@ -56,7 +57,7 @@ pub use dkim2::{Dkim2Output, Dkim2Result};
 pub use dmarc::{DmarcOutput, DmarcResult};
 pub use dns::{
     DnsCache, DnssecStatus, IpLookupStrategy, Mx, Negative, NoCache, Parameters, RecordSet,
-    ResolverCache, TxtRecord,
+    ResolverCache, TxtRecord, TxtRecordKind,
 };
 pub use error::{DnsError, Error, Result};
 pub use iprev::{IprevOutput, IprevResult};

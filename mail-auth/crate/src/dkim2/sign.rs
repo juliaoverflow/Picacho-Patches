@@ -12,7 +12,7 @@ use super::{
     MessageInstance, Signature, SignatureValue,
     parse::{MAX_SIGNATURE_VALUES, is_domain, is_textstring},
     recipe::Recipe,
-    verify::{StateHashes, check_custody, check_mail_from_domain, from_domain, is_from_authentic},
+    verify::{FromDomain, FromMatch, StateHashes, check_custody, check_mail_from_domain},
 };
 use crate::SystemTime;
 use crate::dkim2::BodyRecipe;
@@ -149,9 +149,23 @@ pub struct Dkim2Signed {
     pub message_instance: Option<MessageInstance>,
     /// New `DKIM2-Signature` header field.
     pub signature: Signature,
+    pub(crate) policy_domain: Option<Box<str>>,
 }
 
 impl Dkim2Signed {
+    /// The `From` domain (an A-label) whose Domain Policy Record decides
+    /// whether this signature makes the `From` header field Authentic, or
+    /// `None` when no lookup is needed. It is set only by a signer with
+    /// [`allow_from_subdomain`](Dkim2Signer::allow_from_subdomain), when the
+    /// signing domain is a subdomain of the `From` domain (§11.1, §12.4).
+    /// Check it with
+    /// [`MessageAuthenticator::dkim2_check_policy`](crate::MessageAuthenticator::dkim2_check_policy)
+    /// and discard the signature when the record is strict or cannot be
+    /// fetched.
+    pub fn policy_domain(&self) -> Option<&str> {
+        self.policy_domain.as_deref()
+    }
+
     /// Writes the `DKIM2-Signature` header field and then, when present, the
     /// `Message-Instance` header field, each unfolded and terminated by
     /// CRLF.
@@ -189,9 +203,13 @@ impl Dkim2Signer<Ready> {
     ///
     /// Returns [`Error::Parse`] if the message cannot be parsed,
     /// [`Dkim2Error::NotFullyVerified`] if the validity proof is missing or
-    /// does not match the message, [`Dkim2Error::FromNotAuthentic`] if the
-    /// message is new (or its `From` changed) and its `From` domain is not
-    /// the signing domain or a subdomain of it (§12.4), [`Dkim2Error::HeaderHashMismatch`] or
+    /// does not match the message, [`Dkim2Error::FromNotAuthentic`],
+    /// [`Dkim2Error::FromMultipleAddresses`] or
+    /// [`Dkim2Error::FromDomainLiteral`] if the message is new (or its `From`
+    /// changed) and its `From` domain is not the signing domain or a
+    /// subdomain of it, nor (with
+    /// [`allow_from_subdomain`](Self::allow_from_subdomain)) one of its
+    /// parents (§12.4), [`Dkim2Error::HeaderHashMismatch`] or
     /// [`Dkim2Error::BodyHashMismatch`] if the message changed since its most
     /// recent `Message-Instance` (use [`sign_revised`](Self::sign_revised)),
     /// [`Dkim2Error::SignatureSyntax`] if the signing domain, the `nd=`
@@ -304,10 +322,11 @@ impl Dkim2Signer<Ready> {
         let new_instance =
             MessageInstance::from_message(&modified, Some(&original.try_into()?), &self.hashes)?;
 
-        self.sign_internal(&modified, hop, new_instance.as_ref(), verified, now)
-            .map(|signature| Dkim2Signed {
+        self.sign_internal(&modified, hop, new_instance.as_ref(), verified, now, None)
+            .map(|(signature, policy_domain)| Dkim2Signed {
                 message_instance: new_instance,
                 signature,
+                policy_domain,
             })
     }
 
@@ -377,14 +396,96 @@ impl Dkim2Signer<Ready> {
             if instance.m != expected {
                 return Err(Error::Dkim2(Dkim2Error::InstanceSyntax(instance.m)));
             }
-            StateHashes::default()
+            let named = instance.hashes.iter().filter_map(|hash| hash.name.known());
+            modified
+                .streamed_dkim2_digests(named)?
+                .map(StateHashes::with_body)
+                .unwrap_or_default()
                 .check(instance, &modified.headers, Some(modified.raw_body()))
                 .map_err(|failure| Error::Dkim2(failure.into_error()))?;
         }
-        self.sign_internal(modified, hop, instance, verified, now())
-            .map(|signature| Dkim2Signed {
+        let body = modified.streamed_dkim2_digests([])?;
+        self.sign_internal(modified, hop, instance, verified, now(), body)
+            .map(|(signature, policy_domain)| Dkim2Signed {
                 message_instance: None,
                 signature,
+                policy_domain,
+            })
+    }
+
+    /// Signs an already parsed message whose content has not changed.
+    ///
+    /// Same as [`sign`](Self::sign), for a message that is already parsed,
+    /// such as the one a [`MessageStream`](crate::stream::MessageStream)
+    /// yields.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`sign`](Self::sign), except that parsing cannot fail, and
+    /// [`Error::BodyNotAvailable`] if the message was streamed without a
+    /// DKIM2 hash this signature needs (see
+    /// [`MessageStream::also_hash_dkim2`](crate::stream::MessageStream::also_hash_dkim2)).
+    pub fn sign_message<'x, A, R, I>(
+        &self,
+        message: &AuthenticatedMessage<'x>,
+        hop: Hop<A, R, I>,
+        verified: Option<&Dkim2Output<'_>>,
+    ) -> crate::Result<Dkim2Signed>
+    where
+        A: AsRef<str>,
+        R: IntoIterator<Item: AsRef<str>>,
+        I: Into<String>,
+    {
+        self.sign_message_at(message, None, hop, verified, now())
+    }
+
+    /// Signs an already parsed message whose content changed.
+    ///
+    /// Same as [`sign_revised`](Self::sign_revised), for messages that are
+    /// already parsed. Streamed messages can only differ in their header
+    /// fields: a body recipe needs both bodies.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`sign_message`](Self::sign_message), and
+    /// [`Error::BodyNotAvailable`] if a message was streamed and the bodies
+    /// differ or cannot be compared.
+    pub fn sign_revised_message<'x, A, R, I>(
+        &self,
+        original: &AuthenticatedMessage<'x>,
+        modified: &AuthenticatedMessage<'x>,
+        hop: Hop<A, R, I>,
+        verified: Option<&Dkim2Output<'_>>,
+    ) -> crate::Result<Dkim2Signed>
+    where
+        A: AsRef<str>,
+        R: IntoIterator<Item: AsRef<str>>,
+        I: Into<String>,
+    {
+        self.sign_message_at(modified, Some(original), hop, verified, now())
+    }
+
+    pub(crate) fn sign_message_at<'x, A, R, I>(
+        &self,
+        message: &AuthenticatedMessage<'x>,
+        original: Option<&AuthenticatedMessage<'x>>,
+        hop: Hop<A, R, I>,
+        verified: Option<&Dkim2Output<'_>>,
+        now: u64,
+    ) -> crate::Result<Dkim2Signed>
+    where
+        A: AsRef<str>,
+        R: IntoIterator<Item: AsRef<str>>,
+        I: Into<String>,
+    {
+        let new_instance = MessageInstance::from_message(message, original, &self.hashes)?;
+        let body = message.streamed_dkim2_digests([])?;
+
+        self.sign_internal(message, hop, new_instance.as_ref(), verified, now, body)
+            .map(|(signature, policy_domain)| Dkim2Signed {
+                message_instance: new_instance,
+                signature,
+                policy_domain,
             })
     }
 
@@ -404,10 +505,11 @@ impl Dkim2Signer<Ready> {
         let message = message.try_into()?;
         let new_instance = MessageInstance::from_message(&message, None, &self.hashes)?;
 
-        self.sign_internal(&message, hop, new_instance.as_ref(), verified, now)
-            .map(|signature| Dkim2Signed {
+        self.sign_internal(&message, hop, new_instance.as_ref(), verified, now, None)
+            .map(|(signature, policy_domain)| Dkim2Signed {
                 message_instance: new_instance,
                 signature,
+                policy_domain,
             })
     }
 
@@ -427,23 +529,25 @@ impl Dkim2Signer<Ready> {
     {
         recipe.validate()?;
         let message = modified.try_into()?;
-        let new_instance = MessageInstance::from_recipe(&message, Some(recipe), &self.hashes);
+        let new_instance = MessageInstance::from_recipe(&message, Some(recipe), &self.hashes)?;
 
-        self.sign_internal(&message, hop, new_instance.as_ref(), verified, now)
-            .map(|signature| Dkim2Signed {
+        self.sign_internal(&message, hop, new_instance.as_ref(), verified, now, None)
+            .map(|(signature, policy_domain)| Dkim2Signed {
                 message_instance: new_instance,
                 signature,
+                policy_domain,
             })
     }
 
-    fn sign_internal<'x, A, R, I>(
+    pub(crate) fn sign_internal<'x, A, R, I>(
         &self,
         parsed: &AuthenticatedMessage<'x>,
         hop: Hop<A, R, I>,
         new_instance: Option<&MessageInstance>,
         verified: Option<&Dkim2Output<'_>>,
         now: u64,
-    ) -> crate::Result<Signature>
+        body: Option<Digests>,
+    ) -> crate::Result<(Signature, Option<Box<str>>)>
     where
         A: AsRef<str>,
         R: IntoIterator<Item: AsRef<str>>,
@@ -486,18 +590,29 @@ impl Dkim2Signer<Ready> {
                     .iter()
                     .any(|header| header.name.eq_ignore_ascii_case("from"))
             });
-        if (signatures.is_empty() || from_changed)
-            && require_authentic_from()
-            && !is_from_authentic(from_domain(&parsed.headers).as_deref(), &domain)
-        {
-            return Err(Error::Dkim2(Dkim2Error::FromNotAuthentic(next_i)));
-        }
+        let policy_domain = if (signatures.is_empty() || from_changed) && require_authentic_from() {
+            match FromDomain::parse(&parsed.headers)
+                .authenticate(next_i, &domain)
+                .map_err(Error::Dkim2)?
+            {
+                FromMatch::Authentic => None,
+                FromMatch::Subdomain(from_domain) if self.from_subdomain => {
+                    Some(from_domain.into())
+                }
+                FromMatch::Subdomain(_) => {
+                    return Err(Error::Dkim2(Dkim2Error::FromNotAuthentic(next_i)));
+                }
+            }
+        } else {
+            None
+        };
 
         if new_instance.is_none()
             && let Some(highest) = instances.last()
-            && !verified.is_some_and(|output| output.covers(parsed.raw_message))
+            && !verified.is_some_and(|output| output.covers(parsed))
         {
-            StateHashes::default()
+            body.map(StateHashes::with_body)
+                .unwrap_or_default()
                 .check(&highest.header, &parsed.headers, Some(parsed.raw_body()))
                 .map_err(|failure| Error::Dkim2(failure.into_error()))?;
         }
@@ -583,7 +698,7 @@ impl Dkim2Signer<Ready> {
             value.b = entry.key.sign(input.as_slice())?;
         }
 
-        Ok(signature)
+        Ok((signature, policy_domain))
     }
 
     fn check_signature(
@@ -592,10 +707,7 @@ impl Dkim2Signer<Ready> {
         previous: Option<&Signature>,
     ) -> Result<(), Dkim2Error> {
         if signature.i == 1 && signature.flags.contains(&Flag::Exploded) {
-            return Err(Dkim2Error::SignatureTagUnexpected {
-                i: signature.i,
-                tag: "f",
-            });
+            return Err(Dkim2Error::ExplodedFirstSignature);
         } else if signature.n.as_ref().is_some_and(|nonce| {
             nonce.len() > MAX_NONCE_LEN
                 || !nonce.bytes().all(|ch| ch.is_ascii_graphic() && ch != b';')
@@ -697,7 +809,9 @@ impl MessageInstance {
     /// # Errors
     ///
     /// Returns [`Dkim2Error::HeaderNotRepresentable`] when [`Recipe::diff`]
-    /// cannot record a changed header field.
+    /// cannot record a changed header field, and [`Error::BodyNotAvailable`]
+    /// as [`from_recipe`](Self::from_recipe) does, or when a streamed body
+    /// changed.
     pub fn from_message(
         message: &AuthenticatedMessage<'_>,
         original: Option<&AuthenticatedMessage<'_>>,
@@ -707,7 +821,7 @@ impl MessageInstance {
             .map(|original| Recipe::diff(original, message))
             .transpose()?
             .filter(|r| !r.headers.is_empty() || r.body != BodyRecipe::None);
-        Ok(Self::from_recipe(message, recipe, hashes))
+        Self::from_recipe(message, recipe, hashes)
     }
 
     /// Builds a `Message-Instance` for `message` carrying `recipe`.
@@ -715,10 +829,29 @@ impl MessageInstance {
     /// Returns `None` only when `recipe` is `None` and `message` already has
     /// a `Message-Instance`. The instance number is one more than the highest
     /// existing `m=` and the hashes of `message` use `hashes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BodyNotAvailable`] when `message` was streamed
+    /// without the body digest of one of `hashes` (see
+    /// [`MessageStream::also_hash_dkim2`](crate::stream::MessageStream::also_hash_dkim2)).
     pub fn from_recipe(
         message: &AuthenticatedMessage<'_>,
         recipe: Option<Recipe>,
         hashes: &[Dkim2Hash],
+    ) -> crate::Result<Option<Self>> {
+        if recipe.is_none() && !message.dkim2_instances.is_empty() {
+            return Ok(None);
+        }
+        let body = message.streamed_dkim2_digests(hashes.iter().copied())?;
+        Ok(Self::from_recipe_with_body(message, recipe, hashes, body))
+    }
+
+    pub(crate) fn from_recipe_with_body(
+        message: &AuthenticatedMessage<'_>,
+        recipe: Option<Recipe>,
+        hashes: &[Dkim2Hash],
+        body: Option<Digests>,
     ) -> Option<Self> {
         let instances = message.dkim2_instances.as_slice();
 
@@ -732,7 +865,7 @@ impl MessageInstance {
             }
         }
         let header_hashes = header_digests(message.headers.iter().copied(), wanted);
-        let body_hashes = body_digests(message.raw_body(), wanted);
+        let body_hashes = body.unwrap_or_else(|| body_digests(message.raw_body(), wanted));
         let digest = |digests: &Digests, hash: Dkim2Hash| {
             digests
                 .get(hash.index())
@@ -818,7 +951,7 @@ pub(super) fn to_reverse_path(addr: &str) -> String {
 }
 
 #[cfg(test)]
-mod test {
+pub(super) mod test {
     use super::{Dkim2Signer, Hop};
     use crate::{
         crypto::{Algorithm, DkimKey, Ed25519Key, MlDsa44Key, RsaKey, Sha256},
@@ -827,9 +960,9 @@ mod test {
     use rustls_pki_types::{PrivateKeyDer, pem::PemObject};
     use std::{borrow::Cow, path::PathBuf};
 
-    const TIMESTAMP: u64 = 1740000000;
+    pub(in crate::dkim2) const TIMESTAMP: u64 = 1740000000;
 
-    fn normalize_crlf(message: &[u8]) -> Cow<'_, [u8]> {
+    pub(in crate::dkim2) fn normalize_crlf(message: &[u8]) -> Cow<'_, [u8]> {
         let mut needs_fix = false;
         let mut iter = message.iter().peekable();
         while let Some(&ch) = iter.next() {
@@ -864,7 +997,7 @@ mod test {
         Cow::Owned(out)
     }
 
-    fn resource(parts: &[&str]) -> PathBuf {
+    pub(in crate::dkim2) fn resource(parts: &[&str]) -> PathBuf {
         let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         path.push("resources/dkim2");
         for part in parts {
@@ -950,7 +1083,7 @@ mod test {
             .unwrap();
     }
 
-    fn load_ed25519(domain: &str, selector: &str) -> Ed25519Key {
+    pub(in crate::dkim2) fn load_ed25519(domain: &str, selector: &str) -> Ed25519Key {
         let pem = std::fs::read(resource(&[
             "keys",
             &format!("{selector}._domainkey.{domain}.pem"),
@@ -962,7 +1095,7 @@ mod test {
         Ed25519Key::from_pkcs8_maybe_unchecked_der(der.secret_pkcs8_der()).unwrap()
     }
 
-    fn load_rsa(domain: &str, selector: &str) -> RsaKey<Sha256> {
+    pub(in crate::dkim2) fn load_rsa(domain: &str, selector: &str) -> RsaKey<Sha256> {
         let pem = std::fs::read(resource(&[
             "keys",
             &format!("{selector}._domainkey.{domain}.pem"),
@@ -1013,10 +1146,12 @@ mod test {
                 instance.as_ref(),
                 None,
                 TIMESTAMP,
+                None,
             )
-            .map(|signature| Dkim2Signed {
+            .map(|(signature, policy_domain)| Dkim2Signed {
                 message_instance: instance,
                 signature,
+                policy_domain,
             })
             .unwrap();
         let normalized = normalize_crlf(&input_raw);

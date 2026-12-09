@@ -728,6 +728,61 @@ fn parse_spf() {
 }
 
 #[test]
+fn parse_spf_unknown_terms() {
+    // Unknown modifiers are ignored whatever their value, unknown mechanisms are errors
+    let include_softfail = SpfRecord {
+        ra: None,
+        rp: 100,
+        rr: u8::MAX,
+        exp: None,
+        redirect: None,
+        directives: Box::new([
+            Directive::new(
+                Qualifier::Pass,
+                Mechanism::Include {
+                    macro_string: Macro::Literal(b"spf.example.org".as_slice().into()),
+                },
+            ),
+            Directive::new(Qualifier::SoftFail, Mechanism::All),
+        ]),
+    };
+
+    for record in [
+        "v=spf1 include:spf.example.org xss=<script>alert('SPF-XSS')</script> ~all",
+        "v=spf1 include:spf.example.org foo=a/b/c ~all",
+        "v=spf1 include:spf.example.org x-foo_1.2= ~all",
+        "v=spf1 include:spf.example.org foo=%{d}/%{l1r-}.%% ~all",
+        "v=spf1 foo=bar include:spf.example.org ~all foo=baz",
+        "v=spf1 include:spf.example.org ~all foo=a/b",
+        "v=spf1 moo.cow-far_out=man:dog/cat include:spf.example.org ~all",
+    ] {
+        assert_eq!(
+            SpfRecord::parse(record.as_bytes())
+                .unwrap_or_else(|err| panic!("{record:?} : {err:?}")),
+            include_softfail,
+            "{record}"
+        );
+    }
+
+    for record in [
+        "v=spf1 foo -all",
+        "v=spf1 foo:example.org -all",
+        "v=spf1 foo/24 -all",
+        "v=spf1 -all foo",
+        "v=spf1 ip4:1.2.3.4 -all moo",
+        "v=spf1 moo.cow/far_out=man:dog/cat ip4:1.2.3.4 -all",
+        "v=spf1 moo.cow:far_out=man:dog/cat ip4:1.2.3.4 -all",
+        "v=spf1 -all foo=%abc",
+        "v=spf1 foo=%{z} -all",
+        "v=spf1 foo=bar% -all",
+        "v=spf1 exists:%{d}% -all",
+        "v=spf1 a:%{d}%/24 -all",
+    ] {
+        assert!(SpfRecord::parse(record.as_bytes()).is_err(), "{record}");
+    }
+}
+
+#[test]
 fn parse_ip6() {
     for test in [
         "ABCD:EF01:2345:6789:ABCD:EF01:2345:6789",
@@ -797,5 +852,90 @@ fn parse_ip4() {
             assert_eq!(stop_char, b' ', "{test}");
             assert_eq!(ip, test.trim_end().parse::<Ipv4Addr>().unwrap());
         }
+    }
+}
+
+// A slash in an a or mx domain-spec is a literal unless it starts a trailing dual-cidr-length.
+#[test]
+fn parse_spf_slash_in_domain_spec() {
+    for (record, mechanism) in [
+        (
+            "v=spf1 a:foo:bar/baz.example.com",
+            Mechanism::A {
+                macro_string: Macro::Literal(b"foo:bar/baz.example.com".as_slice().into()),
+                ip4_mask: u32::MAX,
+                ip6_mask: u128::MAX,
+            },
+        ),
+        (
+            "v=spf1 mx:foo:bar/baz.example.com/24//64",
+            Mechanism::Mx {
+                macro_string: Macro::Literal(b"foo:bar/baz.example.com".as_slice().into()),
+                ip4_mask: u32::MAX << (32 - 24),
+                ip6_mask: u128::MAX << (128 - 64),
+            },
+        ),
+        (
+            "v=spf1 a:a/b.example.com//64",
+            Mechanism::A {
+                macro_string: Macro::Literal(b"a/b.example.com".as_slice().into()),
+                ip4_mask: u32::MAX,
+                ip6_mask: u128::MAX << (128 - 64),
+            },
+        ),
+        (
+            "v=spf1 a:%{l}/x.example.com/28",
+            Mechanism::A {
+                macro_string: Macro::List(Box::new([
+                    Macro::Variable {
+                        letter: Variable::SenderLocalPart,
+                        num_parts: 0,
+                        reverse: false,
+                        escape: false,
+                        delimiters: 1u64 << (b'.' - b'+'),
+                    },
+                    Macro::Literal(b"/x.example.com".as_slice().into()),
+                ])),
+                ip4_mask: u32::MAX << (32 - 28),
+                ip6_mask: u128::MAX,
+            },
+        ),
+        (
+            "v=spf1 a:x/%{d}",
+            Mechanism::A {
+                macro_string: Macro::List(Box::new([
+                    Macro::Literal(b"x/".as_slice().into()),
+                    Macro::Variable {
+                        letter: Variable::Domain,
+                        num_parts: 0,
+                        reverse: false,
+                        escape: false,
+                        delimiters: 1u64 << (b'.' - b'+'),
+                    },
+                ])),
+                ip4_mask: u32::MAX,
+                ip6_mask: u128::MAX,
+            },
+        ),
+    ] {
+        assert_eq!(
+            SpfRecord::parse(record.as_bytes())
+                .unwrap_or_else(|err| panic!("{record:?} : {err:?}"))
+                .directives
+                .as_ref(),
+            [Directive::new(Qualifier::Pass, mechanism)],
+            "{record}"
+        );
+    }
+
+    for record in [
+        "v=spf1 a:foo.example.com/24x -all",
+        "v=spf1 exists:foo.example.com/24 -all",
+        "v=spf1 include:foo/bar.example.com -all",
+        "v=spf1 ptr:foo.example.com/24 -all",
+        "v=spf1 -all redirect=foo/bar.example.com",
+        "v=spf1 -all exp=foo/bar.example.com",
+    ] {
+        assert!(SpfRecord::parse(record.as_bytes()).is_err(), "{record}");
     }
 }

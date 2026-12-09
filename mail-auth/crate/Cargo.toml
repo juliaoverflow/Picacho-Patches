@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "mail-auth"
-version = "0.15.1"
+version = "0.17.1"
 authors = ["Stalwart Labs LLC <hello@stalw.art>"]
 build = false
 autolib = false
@@ -46,11 +46,11 @@ aws-lc-rs = [
     "dns-hickory",
     "hickory-resolver/tls-aws-lc-rs",
     "hickory-resolver/dnssec-aws-lc-rs",
-    "hickory-resolver/rustls-platform-verifier",
 ]
 default = [
     "aws-lc-rs",
     "dns-hickory",
+    "rustls-platform-verifier",
 ]
 dns-doh = [
     "dep:reqwest",
@@ -70,7 +70,15 @@ rust-crypto = [
     "sha2",
     "ml-dsa",
 ]
+rustls-platform-verifier = [
+    "dns-hickory",
+    "hickory-resolver/rustls-platform-verifier",
+]
 test = []
+webpki-roots = [
+    "dns-hickory",
+    "hickory-resolver/webpki-roots",
+]
 
 [lib]
 name = "mail_auth"
@@ -122,12 +130,27 @@ path = "benches/canonicalize.rs"
 harness = false
 required-features = ["test"]
 
+[[bench]]
+name = "parse"
+path = "benches/parse.rs"
+harness = false
+
+[[bench]]
+name = "recipe"
+path = "benches/recipe.rs"
+harness = false
+
+[[bench]]
+name = "sign"
+path = "benches/sign.rs"
+harness = false
+
 [dependencies.aws-lc-rs]
 version = "1.18.2"
 optional = true
 
 [dependencies.aws-lc-sys]
-version = "0.46"
+version = "0.47"
 optional = true
 default-features = false
 
@@ -164,7 +187,7 @@ features = ["full_encoding"]
 version = "2.7"
 
 [dependencies.ml-dsa]
-version = "0.1.1"
+version = "0.1"
 features = [
     "alloc",
     "rand_core",
@@ -182,7 +205,7 @@ features = ["getrandom"]
 optional = true
 
 [dependencies.rustls-pki-types]
-version = "1.15"
+version = "1"
 
 [dependencies.serde]
 version = "1.0"

@@ -254,6 +254,7 @@ impl MessageAuthenticator {
                             | Error::Dkim(DkimError::UnsupportedAlgorithm)
                             | Error::Dkim(DkimError::UnsupportedCanonicalization)
                             | Error::Dkim(DkimError::UnsupportedKeyType)
+                            | Error::Dkim(DkimError::FromNotSigned)
                             | Error::Crypto(CryptoError::IncompatibleAlgorithms) => {
                                 (record.rr & RR_SIGNATURE) != 0
                             }
@@ -263,11 +264,13 @@ impl MessageAuthenticator {
                             Error::Dns(DnsError::Resolver(_))
                             | Error::Dns(DnsError::RecordNotFound(_))
                             | Error::Dns(DnsError::InvalidRecordType)
+                            | Error::Dns(DnsError::MultipleRecords)
                             | Error::Parse
                             | Error::Dkim(DkimError::PublicKeyRevoked) => (record.rr & RR_DNS) != 0,
                             #[cfg(feature = "arc")]
                             Error::Arc(_) => (record.rr & RR_OTHER) != 0,
                             Error::MissingParameters
+                            | Error::BodyNotAvailable
                             | Error::NoHeadersFound
                             | Error::Dkim(DkimError::BodyLengthTag)
                             | Error::NotAligned

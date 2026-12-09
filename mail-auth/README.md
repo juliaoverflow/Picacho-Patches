@@ -1,6 +1,6 @@
 # mail-auth
 
-Upstream: [`mail-auth`](https://crates.io/crates/mail-auth) 0.15.1, from
+Upstream: [`mail-auth`](https://crates.io/crates/mail-auth) 0.17.1, from
 [stalwartlabs/mail-auth](https://github.com/stalwartlabs/mail-auth).
 License: Apache-2.0 OR MIT (`Apache-2.0.txt`, `MIT.txt`). Copyright belongs
 to Stalwart Labs LLC.
