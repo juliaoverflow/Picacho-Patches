@@ -10,9 +10,9 @@ which crates.io doesn't carry, as a Git dependency).
 | [blitz-dom](blitz-dom) 0.3.0-beta.6 | Tables restacked for narrow screens; text selection hit where it is painted; blocks in tables; email legacy attributes; media device pixel ratio; reduced motion and contrast preferences; SVG images stay inside; inline SVG text stays text, and an SVG's pictures share a pixel budget |
 | [blitz-paint](blitz-paint) 0.3.0-beta.6 | Inline gradient backgrounds; anonymous table rows; SVG image layers |
 | [fcm_receiver_rs](fcm_receiver_rs) `fc43098` | Android messaging tokens use the Firebase installation ID and auth token; received messages are acknowledged, so they aren't delivered again |
-| [gpui-base](gpui-base) 0.13.0 | Arrow keys follow the text's direction |
+| [gpui-base](gpui-base) 0.13.0 | Arrow keys follow the text's direction; monospace defaults on iOS and Android |
 | [gpui-component](gpui-component) 0.13.0 | Window resize edges over the content; inputs in right-to-left windows |
-| [gpui-pre](gpui-pre) 0.3.16 | Backdrop blur primitive; right-to-left layouts and bidirectional text; nested synthetic accessibility nodes, and test windows that act as a screen reader; live regions (`aria_live`, `aria_atomic`, `aria_busy`) |
+| [gpui-pre](gpui-pre) 0.3.16 | Backdrop blur primitive; right-to-left layouts and bidirectional text; nested synthetic accessibility nodes, and test windows that act as a screen reader; live regions (`aria_live`, `aria_atomic`, `aria_busy`); Roboto in the fallback stack (Android) |
 | [gpui-pre-wgpu](gpui-pre-wgpu) 0.3.16 | Backdrop blur in the wgpu renderer |
 | [gpui-pre-windows](gpui-pre-windows) 0.3.16 | Right-to-left paragraphs laid out from the right |
 | [gpui-mobile](gpui-mobile) `5f6afdb` | Builds against gpui-pre 0.3.16; iOS refresh interval; password keyboard; iOS strings; iOS multiple windows (iPad scenes) |

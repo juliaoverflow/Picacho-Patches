@@ -151,6 +151,18 @@ regions from a test window's accessibility tree).
 
 Remove when upstream's elements can set `live`.
 
+### 0005 Roboto in the fallback stack
+
+`TextSystem::new` (`src/text_system.rs`): Roboto, Android's system font,
+ends the fallback stack. A family not installed resolves through that
+stack, and GPUI panics when none of it is installed either: none of
+upstream's desktop families ships with Android, so the first lookup of a
+missing family (gpui-component's probe of the default monospace font
+included) brought Picacho down at start.
+
+Remove when upstream's stack has a family Android ships, or platforms set
+their own fallbacks.
+
 ## Upgrading
 
 ```sh
