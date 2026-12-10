@@ -13,7 +13,7 @@
 edition = "2021"
 rust-version = "1.89"
 name = "webauthn-authenticator-rs"
-version = "0.6.2"
+version = "0.6.3"
 authors = [
     "William Brown <william@blackhats.net.au>",
     "Michael Farrell <micolous+git@gmail.com>",
@@ -144,10 +144,10 @@ version = "^0.11.8"
 optional = true
 
 [dependencies.crypto-glue]
-version = "^0.2.1"
+version = "^0.2.3"
 
 [dependencies.fido-hid-rs]
-version = "=0.6.2"
+version = "=0.6.3"
 optional = true
 
 [dependencies.futures]
@@ -231,11 +231,11 @@ version = "^1.19.0"
 features = ["v4"]
 
 [dependencies.webauthn-rs-core]
-version = "=0.6.2"
+version = "=0.6.3"
 optional = true
 
 [dependencies.webauthn-rs-proto]
-version = "=0.6.2"
+version = "=0.6.3"
 features = ["origin"]
 
 [dependencies.windows]
@@ -292,7 +292,7 @@ features = [
 ]
 
 [dev-dependencies.webauthn-rs-core]
-version = "=0.6.2"
+version = "=0.6.3"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies.bluer]
 version = "0.17.4"

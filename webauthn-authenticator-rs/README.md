@@ -1,7 +1,7 @@
 # webauthn-authenticator-rs
 
 Upstream: [`webauthn-authenticator-rs`](https://crates.io/crates/webauthn-authenticator-rs)
-0.6.2, from [kanidm/webauthn-rs](https://github.com/kanidm/webauthn-rs).
+0.6.3, from [kanidm/webauthn-rs](https://github.com/kanidm/webauthn-rs).
 License: MPL-2.0 (`LICENSE`). Copyright belongs to William Brown, Michael
 Farrell and the webauthn-rs contributors.
 
