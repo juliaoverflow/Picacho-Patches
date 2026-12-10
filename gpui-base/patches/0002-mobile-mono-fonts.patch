@@ -1,0 +1,20 @@
+Menlo on iOS and Droid Sans Mono on Android as the default monospace family
+
+diff --git a/src/theme_tokens.rs b/src/theme_tokens.rs
+index 1af99e8..5ad0a8e 100644
+--- a/src/theme_tokens.rs
++++ b/src/theme_tokens.rs
+@@ -227,10 +227,12 @@ fn text_style(size: f32, line_height: f32) -> TextStyleToken {
+ }
+ 
+ fn default_mono_font_family() -> SharedString {
+-    if cfg!(target_os = "macos") {
++    if cfg!(any(target_os = "macos", target_os = "ios")) {
+         "Menlo".into()
+     } else if cfg!(target_os = "windows") {
+         "Consolas".into()
++    } else if cfg!(target_os = "android") {
++        "Droid Sans Mono".into()
+     } else {
+         "DejaVu Sans Mono".into()
+     }

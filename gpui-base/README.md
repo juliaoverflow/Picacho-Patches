@@ -23,6 +23,14 @@ needs). Code editors stay left to right.
 
 Remove when upstream follows the text's direction.
 
+### 0002 Monospace defaults on iOS and Android
+
+`default_mono_font_family` in `src/theme_tokens.rs`: Menlo on iOS too (as
+on macOS), Droid Sans Mono on Android. Both fell to DejaVu Sans Mono, which
+neither ships, so code was set in the proportional fallback.
+
+Remove when upstream names a family for each.
+
 ## Upgrading
 
 ```sh
