@@ -918,10 +918,10 @@ index 58412a1..21e2153 100644
                      return WindowAppearance::Light;
                  }
 diff --git a/src/ios/platform_view.rs b/src/ios/platform_view.rs
-index 69e4b70..8c126e6 100644
+index 5fdfd8c..bce43bd 100644
 --- a/src/ios/platform_view.rs
 +++ b/src/ios/platform_view.rs
-@@ -303,11 +303,10 @@ impl IosPlatformView {
+@@ -304,21 +304,16 @@ impl IosPlatformView {
          }
  
          unsafe {
@@ -930,13 +930,29 @@ index 69e4b70..8c126e6 100644
 -                if let Some(&window_ptr) = windows.last() {
 -                    if !window_ptr.is_null() {
 -                        let window = &*window_ptr;
+-                        let metal_view = window.metal_view_ptr();
+-                        if !metal_view.is_null() {
+-                            let _: () = msg_send![metal_view, addSubview: native_view];
+-                            log::info!(
+-                                "IosPlatformView: inserted view {} into window hierarchy",
+-                                self.id
+-                            );
+-                            return Ok(());
+-                        }
+-                    }
 +            // In the window input goes to (the one in front, with several).
 +            if let Some(window) = super::ffi::focused_window() {
-+                {
-+                    {
-                         // Get the view controller's view (parent of Metal view)
-                         let vc: *mut AnyObject = window.view_controller_ptr();
-                         let vc_view: *mut AnyObject = msg_send![vc, view];
++                let metal_view = window.metal_view_ptr();
++                if !metal_view.is_null() {
++                    let _: () = msg_send![metal_view, addSubview: native_view];
++                    log::info!(
++                        "IosPlatformView: inserted view {} into window hierarchy",
++                        self.id
++                    );
++                    return Ok(());
+                 }
+             }
+         }
 diff --git a/src/ios/text_input.rs b/src/ios/text_input.rs
 index ab45f64..5fdda17 100644
 --- a/src/ios/text_input.rs
@@ -961,14 +977,13 @@ index ab45f64..5fdda17 100644
              objc2::msg_send![objc2::class!(NSString), stringWithUTF8String: c"password".as_ptr()]
          } else {
 diff --git a/src/ios/util.rs b/src/ios/util.rs
-index 9ffcaf6..ebb4fb6 100644
+index 18a1aa6..31db1f2 100644
 --- a/src/ios/util.rs
 +++ b/src/ios/util.rs
-@@ -21,3 +21,67 @@ pub unsafe fn nsstring(s: &str) -> *mut AnyObject {
-     ];
+@@ -22,6 +22,70 @@ pub unsafe fn nsstring(s: &str) -> *mut AnyObject {
      msg_send![ns, autorelease]
  }
-+
+ 
 +/// The window input goes to: the key window of a scene in front (an iPad
 +/// shows several scenes; the one the person is using is key), else of a
 +/// scene on screen, else UIKit's app-wide key window. Null if there is none.
@@ -1032,6 +1047,10 @@ index 9ffcaf6..ebb4fb6 100644
 +        msg_send![app, keyWindow]
 +    }
 +}
++
+ /// Refuse a call that blocks until the main run loop completes some work.
+ ///
+ /// On the main thread such a wait can never end, so `what` fails at once
 diff --git a/src/ios/window.rs b/src/ios/window.rs
 index 216f176..1ae8824 100644
 --- a/src/ios/window.rs
@@ -2435,10 +2454,10 @@ index 216f176..1ae8824 100644
  
      fn background_appearance(&self) -> WindowBackgroundAppearance {
 diff --git a/src/lib.rs b/src/lib.rs
-index 04fbc2c..c572093 100644
+index 6183674..8b898b5 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -145,7 +145,7 @@ pub fn set_system_chrome(style: &SystemChromeStyle) {
+@@ -161,7 +161,7 @@ fn apply_system_chrome(
  // ── Text input callback ──────────────────────────────────────────────────────
  
  use std::cell::RefCell;
@@ -2447,7 +2466,7 @@ index 04fbc2c..c572093 100644
  
  type TextInputCallbackFn = Box<dyn FnMut(&str)>;
  
-@@ -158,11 +158,17 @@ type TextInputCallbackFn = Box<dyn FnMut(&str)>;
+@@ -174,11 +174,17 @@ type TextInputCallbackFn = Box<dyn FnMut(&str)>;
  /// which in turn calls `drain_pending_text()` and updates the UI.
  pub static TEXT_INPUT_DIRTY: AtomicBool = AtomicBool::new(false);
  
@@ -2465,7 +2484,7 @@ index 04fbc2c..c572093 100644
      #[cfg(target_os = "ios")]
      ios::ffi::wake_windows();
      #[cfg(target_os = "android")]
-@@ -250,15 +256,11 @@ pub fn show_keyboard() {
+@@ -266,15 +272,11 @@ pub fn show_keyboard() {
  /// appropriate input type.
  /// On unsupported platforms this is a no-op.
  pub fn show_keyboard_with_type(keyboard_type: KeyboardType) {
@@ -2484,7 +2503,7 @@ index 04fbc2c..c572093 100644
          }
      }
      #[cfg(target_os = "android")]
-@@ -279,13 +281,8 @@ pub fn show_keyboard_with_type(keyboard_type: KeyboardType) {
+@@ -295,13 +297,8 @@ pub fn show_keyboard_with_type(keyboard_type: KeyboardType) {
  pub fn hide_keyboard() {
      #[cfg(target_os = "ios")]
      {
@@ -2500,7 +2519,7 @@ index 04fbc2c..c572093 100644
          }
      }
      #[cfg(target_os = "android")]
-@@ -296,6 +293,59 @@ pub fn hide_keyboard() {
+@@ -312,6 +309,59 @@ pub fn hide_keyboard() {
      {}
  }
  
@@ -2560,7 +2579,7 @@ index 04fbc2c..c572093 100644
  // ── Keyboard height ─────────────────────────────────────────────────────────
  
  use std::sync::atomic::AtomicU32;
-@@ -331,15 +381,12 @@ pub fn set_keyboard_height(height: f32) {
+@@ -347,15 +397,12 @@ pub fn set_keyboard_height(height: f32) {
  /// On Android use the `AndroidWindow::safe_area_insets_logical()` method instead.
  /// On unsupported platforms returns zeros.
  pub fn safe_area_insets() -> (f32, f32, f32, f32) {

@@ -1,7 +1,7 @@
 # gpui-mobile
 
 Upstream: [itsbalamurali/gpui-mobile](https://github.com/itsbalamurali/gpui-mobile)
-at commit `5f6afdb` (see `UPSTREAM`); its crates.io release only reserves
+at commit `391d8b5` (see `UPSTREAM`); its crates.io release only reserves
 the name. GPUI's platform for Android (wgpu over Vulkan, or GL ES) and iOS.
 License: Apache-2.0 (`LICENSE-APACHE`; upstream also offers GPL-3.0 and
 AGPL-3.0, in `crate/`). Copyright belongs to Balamurali Pandranki and the
@@ -101,6 +101,18 @@ The app-wide lifecycle functions (`gpui_ios_did_become_active` and the
 rest) still work for a host with one window.
 
 Remove when upstream supports several windows on iOS.
+
+### 0006 accesskit 0.25
+
+`Cargo.toml` and `src/android/a11y.rs`. Upstream's Android accessibility
+adapter (AccessKit, for TalkBack and UiAutomator) takes accesskit_android
+0.7.5, on the accesskit 0.24 of gpui-pre 0.3.12. gpui-pre 0.3.16 is on
+accesskit 0.25, so this takes accesskit_android 0.10.0, whose `TreeUpdate`
+is the same type. 0.10.0 re-exports jni 0.22 rather than 0.21, so
+`install` and `describe_pending_exception` use jni 0.22's API (the
+crate's own `with_env` and `activity`).
+
+Remove with 0001, when upstream builds against gpui-pre 0.3.16.
 
 ## Upgrading
 
