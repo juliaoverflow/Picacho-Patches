@@ -1,0 +1,15 @@
+icu_normalizer 2.4 accepted (upstream pins ~2.3), the ICU4X parley 0.14 needs.
+
+diff --git a/Cargo.toml b/Cargo.toml
+index ce0ab20..3b88be6 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -280,7 +280,7 @@ optional = true
+ default-features = false
+ 
+ [dependencies.icu_normalizer]
+-version = "~2.3.0"
++version = "2.4.0"
+ features = [
+     "compiled_data",
+     "utf16_iter",

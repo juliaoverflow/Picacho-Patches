@@ -1,0 +1,15 @@
+icu_properties 2.4 accepted (upstream pins ~2.3), the ICU4X parley 0.14 needs.
+
+diff --git a/Cargo.toml b/Cargo.toml
+index d8ae589..fdd18a9 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -63,7 +63,7 @@ version = "~0.22.0"
+ version = "0.2.4"
+ 
+ [dependencies.icu_properties]
+-version = "~2.3.0"
++version = "2.4.0"
+ default-features = true
+ 
+ [dependencies.num-bigint]

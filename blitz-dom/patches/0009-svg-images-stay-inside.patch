@@ -1,10 +1,10 @@
 parse_svg_image: an SVG's <image> loads no file (usvg's default string resolver read any path, UNC paths over SMB on Windows), and gzip (SVGZ) is refused rather than inflated without limit.
 
 diff --git a/src/node/svg.rs b/src/node/svg.rs
-index 3b65ac5..5dda527 100644
+index e9a657d..88d2833 100644
 --- a/src/node/svg.rs
 +++ b/src/node/svg.rs
-@@ -87,17 +87,15 @@ impl SvgImageData {
+@@ -87,21 +87,19 @@ impl SvgImageData {
      /// [`usvg::Tree`] and the declared root dimensions from a single XML
      /// parse.
      ///
@@ -14,7 +14,11 @@ index 3b65ac5..5dda527 100644
 +    /// refused: usvg inflates it to its end, so a few kilobytes could stand
 +    /// for gigabytes. Embedders inflate it themselves, within their limits,
 +    /// before handing it over (from their net provider).
-     pub fn from_data(data: &[u8], options: &usvg::Options) -> Result<Self, usvg::Error> {
+     pub fn from_data(
+         data: &[u8],
+         options: &usvg::Options,
+         resolvers: &usvg::Resolvers,
+     ) -> Result<Self, usvg::Error> {
          // Gzip magic bytes, matching the SVGZ detection in `usvg::Tree::from_data`.
 -        let decompressed;
 -        let data = if data.starts_with(&[0x1f, 0x8b]) {
@@ -30,37 +34,34 @@ index 3b65ac5..5dda527 100644
          let text = std::str::from_utf8(data).map_err(|_| usvg::Error::NotAnUtf8Str)?;
          let xml_options = roxmltree::ParsingOptions {
 diff --git a/src/util.rs b/src/util.rs
-index 47d81f9..247e5ca 100644
+index a6f8a11..efbcbe4 100644
 --- a/src/util.rs
 +++ b/src/util.rs
-@@ -165,6 +165,9 @@ pub fn walk_tree(indent: usize, node: &Node) {
- /// load external resources, as browsers render them in "secure animated mode".
+@@ -158,6 +158,9 @@ pub fn walk_tree(indent: usize, node: &Node) {
  ///
  /// Either way usvg never reads a local file.
-+///
+ ///
 +/// Picacho patch: nor does an SVG inside (a `data:` URL) inflate gzip, which
 +/// usvg does to its end.
++///
+ /// Text uses the fonts of `font_ctx`, the document's font context.
  #[cfg(feature = "svg")]
  pub(crate) fn parse_svg(
-     source: &[u8],
-@@ -174,9 +177,15 @@ pub(crate) fn parse_svg(
-     )>,
+@@ -170,7 +173,12 @@ pub(crate) fn parse_svg(
  ) -> Result<crate::node::SvgImageData, usvg::Error> {
-     let options = usvg::Options {
-+        resources_dir: None,
-         fontdb: Arc::clone(&*FONT_DB),
-         image_href_resolver: usvg::ImageHrefResolver {
+     let resolvers = usvg::Resolvers {
+         image_href: usvg::ImageHrefResolver {
 -            resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
-+            resolve_data: Box::new(|mime, data, options| {
++            resolve_data: Box::new(|mime, data, options, resolvers| {
 +                if data.starts_with(&[0x1f, 0x8b]) {
 +                    return None;
 +                }
-+                (usvg::ImageHrefResolver::default_data_resolver())(mime, data, options)
++                (usvg::ImageHrefResolver::default_data_resolver())(mime, data, options, resolvers)
 +            }),
-             resolve_string: Box::new(move |href, _| {
+             resolve_string: Box::new(move |href, _, _| {
                  let (base_url, image_cache) = images?;
                  svg_image_kind(image_cache.get(base_url.resolve_relative(href)?.as_str())?)
-@@ -233,6 +242,28 @@ impl ToColorColor for AbsoluteColor {
+@@ -227,6 +235,28 @@ impl ToColorColor for AbsoluteColor {
  mod svg_tests {
      use super::parse_svg;
  
@@ -81,7 +82,7 @@ index 47d81f9..247e5ca 100644
 +            r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><image href="{}" width="2" height="2"/></svg>"#,
 +            path.display()
 +        );
-+        let svg = parse_svg(src.as_bytes(), None).unwrap();
++        let svg = parse_svg(src.as_bytes(), &Default::default(), None).unwrap();
 +        let _ = std::fs::remove_file(&path);
 +        assert!(!svg.tree.root().has_children(), "the file was read");
 +    }

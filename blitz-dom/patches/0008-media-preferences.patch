@@ -1,11 +1,11 @@
 BaseDocument::set_media_preferences: what prefers-reduced-motion and prefers-contrast see.
 
 diff --git a/src/document.rs b/src/document.rs
-index fb3135f..269beca 100644
+index 5669edb..0729ac8 100644
 --- a/src/document.rs
 +++ b/src/document.rs
-@@ -11,7 +11,7 @@ use crate::node::{ImageData, NodeFlags, RasterImageData, SpecialElementData, Sta
- use crate::scrolling::ScrollAnimationState;
+@@ -12,7 +12,7 @@ use crate::node::{ImageData, NodeFlags, RasterImageData, SpecialElementData, Sta
+ use crate::scrolling::{ScrollAnimationState, ScrollTarget};
  use crate::selection::TextSelection;
  use crate::stylo::{BlitzNode, UserAgentStylesheet, init_stylo_prefs};
 -use crate::stylo::{DeviceChanges, make_device, make_media_data};
@@ -13,7 +13,7 @@ index fb3135f..269beca 100644
  use crate::stylo_to_cursor_icon::stylo_to_cursor_icon;
  use crate::traversal::TreeTraverser;
  use crate::url::DocumentUrl;
-@@ -270,6 +270,9 @@ pub struct BaseDocument {
+@@ -279,6 +279,9 @@ pub struct BaseDocument {
      /// The device pixel ratio `@media` rules see, when it isn't the
      /// viewport's scale (see [`Self::set_media_device_pixel_ratio`]).
      pub(crate) media_device_pixel_ratio: Option<f32>,
@@ -23,15 +23,15 @@ index fb3135f..269beca 100644
      /// Strategy for Stylo's style traversal during `resolve`.
      pub(crate) style_threading: StyleThreading,
      /// Whether incremental layout is enabled for this document. When disabled,
-@@ -544,6 +547,7 @@ impl BaseDocument {
+@@ -562,6 +565,7 @@ impl BaseDocument {
              pending_device_changes: DeviceChanges::empty(),
              flags: DocumentFlags::empty(),
              media_device_pixel_ratio: None,
 +            media_preferences: Default::default(),
              style_threading: config.style_threading,
              incremental_layout: config.incremental.unwrap_or(true),
-             subdocument_depth: config.subdocument_depth,
-@@ -2448,6 +2452,17 @@ impl BaseDocument {
+             time_origin: config.time_origin,
+@@ -2597,6 +2601,17 @@ impl BaseDocument {
          self.queue_device_changes(DeviceChanges::MEDIA_TYPE);
      }
  
@@ -49,7 +49,7 @@ index fb3135f..269beca 100644
      pub fn viewport(&self) -> &Viewport {
          &self.viewport
      }
-@@ -2552,6 +2567,7 @@ impl BaseDocument {
+@@ -2745,6 +2760,7 @@ impl BaseDocument {
          let device = self.stylist.device_mut();
          let old_viewport_size = device.au_viewport_size();
          device.set_media_data(media_data);
@@ -58,7 +58,7 @@ index fb3135f..269beca 100644
              old_viewport_size != device.au_viewport_size() && device.used_viewport_size();
          self.restyle_for_device_change(viewport_units_changed);
 diff --git a/src/lib.rs b/src/lib.rs
-index 0bfd103..72fdd38 100644
+index ca1ee26..8d55c30 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -76,6 +76,7 @@ pub use resolved_style::{
@@ -70,19 +70,10 @@ index 0bfd103..72fdd38 100644
  pub mod net;
  pub mod util;
 diff --git a/src/stylo/device.rs b/src/stylo/device.rs
-index fdfcd13..e647881 100644
+index 958e192..ef806ae 100644
 --- a/src/stylo/device.rs
 +++ b/src/stylo/device.rs
-@@ -15,7 +15,7 @@ use style::device::servo::MediaData;
- use style::media_queries::MediaType;
- use style::properties::ComputedValues;
- use style::properties::style_structs::Font;
--use style::queries::values::PrefersColorScheme;
-+use style::queries::values::{PrefersColorScheme, PrefersContrast, PrefersReducedMotion};
- use style::servo::media_features::PointerCapabilities;
- 
- use crate::font_metrics::BlitzFontMetricsProvider;
-@@ -61,6 +61,41 @@ impl DeviceChanges {
+@@ -64,6 +64,41 @@ impl DeviceChanges {
      }
  }
  
@@ -108,12 +99,12 @@ index fdfcd13..e647881 100644
 +
 +/// Gives the device's media queries `preferences`.
 +pub(crate) fn apply_media_preferences(device: &mut Device, preferences: MediaPreferences) {
-+    device.set_prefers_reduced_motion(if preferences.reduced_motion {
++    device.set_reduced_motion(if preferences.reduced_motion {
 +        PrefersReducedMotion::Reduce
 +    } else {
 +        PrefersReducedMotion::NoPreference
 +    });
-+    device.set_prefers_contrast(match preferences.contrast {
++    device.set_contrast(match preferences.contrast {
 +        Contrast::NoPreference => PrefersContrast::NoPreference,
 +        Contrast::More => PrefersContrast::More,
 +        Contrast::Less => PrefersContrast::Less,
@@ -125,7 +116,7 @@ index fdfcd13..e647881 100644
      viewport: &Viewport,
      media_type: MediaType,
 diff --git a/src/stylo/mod.rs b/src/stylo/mod.rs
-index 2736354..7d938e4 100644
+index a5b96c0..9729390 100644
 --- a/src/stylo/mod.rs
 +++ b/src/stylo/mod.rs
 @@ -10,7 +10,8 @@ mod svg_attrs;

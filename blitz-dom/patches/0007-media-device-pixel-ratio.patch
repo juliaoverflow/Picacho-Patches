@@ -1,10 +1,10 @@
 diff --git a/src/document.rs b/src/document.rs
-index c8dcc54..fb3135f 100644
+index 366b110..5669edb 100644
 --- a/src/document.rs
 +++ b/src/document.rs
-@@ -267,6 +267,9 @@ pub struct BaseDocument {
+@@ -276,6 +276,9 @@ pub struct BaseDocument {
      pub(crate) pending_device_changes: DeviceChanges,
-     /// Document-wide work for the next [`resolve`](Self::resolve).
+     /// Document-wide work for the next [`resolve`](Self::resolve_frame).
      pub(crate) flags: DocumentFlags,
 +    /// The device pixel ratio `@media` rules see, when it isn't the
 +    /// viewport's scale (see [`Self::set_media_device_pixel_ratio`]).
@@ -12,15 +12,15 @@ index c8dcc54..fb3135f 100644
      /// Strategy for Stylo's style traversal during `resolve`.
      pub(crate) style_threading: StyleThreading,
      /// Whether incremental layout is enabled for this document. When disabled,
-@@ -540,6 +543,7 @@ impl BaseDocument {
+@@ -558,6 +561,7 @@ impl BaseDocument {
              media_type,
              pending_device_changes: DeviceChanges::empty(),
              flags: DocumentFlags::empty(),
 +            media_device_pixel_ratio: None,
              style_threading: config.style_threading,
              incremental_layout: config.incremental.unwrap_or(true),
-             subdocument_depth: config.subdocument_depth,
-@@ -2431,6 +2435,19 @@ impl BaseDocument {
+             time_origin: config.time_origin,
+@@ -2580,6 +2584,19 @@ impl BaseDocument {
          self.queue_device_changes(DeviceChanges::MEDIA_TYPE);
      }
  
@@ -40,7 +40,7 @@ index c8dcc54..fb3135f 100644
      pub fn viewport(&self) -> &Viewport {
          &self.viewport
      }
-@@ -2527,7 +2544,11 @@ impl BaseDocument {
+@@ -2720,7 +2737,11 @@ impl BaseDocument {
              return;
          }
  
@@ -54,16 +54,19 @@ index c8dcc54..fb3135f 100644
          let old_viewport_size = device.au_viewport_size();
          device.set_media_data(media_data);
 diff --git a/src/stylo/device.rs b/src/stylo/device.rs
-index 841a6c4..fdfcd13 100644
+index 23a4b86..958e192 100644
 --- a/src/stylo/device.rs
 +++ b/src/stylo/device.rs
-@@ -70,16 +70,22 @@ pub(crate) fn make_device(
-         ComputedValues::initial_values_with_font_override(Font::initial_values()),
+@@ -74,7 +74,7 @@ pub(crate) fn make_device(
          Box::new(BlitzFontMetricsProvider { font_ctx }),
          "Submit Query".into(),
+         document_random_hasher_key(),
 -        make_media_data(viewport, media_type),
 +        make_media_data(viewport, media_type, None),
      )
+ }
+ 
+@@ -86,11 +86,17 @@ fn document_random_hasher_key() -> (u64, u64) {
  }
  
  /// The [`MediaData`] (the media-query-visible state of the [`Device`]) for the given viewport

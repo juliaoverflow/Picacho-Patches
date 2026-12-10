@@ -50,10 +50,10 @@ index 616a7cf..5a11f06 100644
 +    let first = *colors.first()?;
 +    (first.components[3] >= 1.0 && colors.iter().all(|c| *c == first)).then_some(first)
 +}
-diff --git a/src/text.rs b/src/text.rs
-index a3cd74a..9926011 100644
---- a/src/text.rs
-+++ b/src/text.rs
+diff --git a/src/text/parley.rs b/src/text/parley.rs
+index 84eeeec..f5a20bc 100644
+--- a/src/text/parley.rs
++++ b/src/text/parley.rs
 @@ -5,6 +5,7 @@ use kurbo::{Affine, Rect};
  use parley::{Affinity, Cursor, GlyphRun, Layout, Line, PositionedLayoutItem, Selection};
  use peniko::Fill;

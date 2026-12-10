@@ -40,15 +40,7 @@ pub fn decode_font_bytes(bytes: &[u8]) -> Cow<'_, [u8]> {
 }
 
 #[cfg(feature = "svg")]
-use std::sync::{Arc, LazyLock};
-#[cfg(feature = "svg")]
-use usvg::fontdb;
-#[cfg(feature = "svg")]
-pub(crate) static FONT_DB: LazyLock<Arc<fontdb::Database>> = LazyLock::new(|| {
-    let mut db = fontdb::Database::new();
-    db.load_system_fonts();
-    Arc::new(db)
-});
+use std::sync::{Arc, Mutex};
 
 /// Which kind of CSS image layer list (`background-image` or `mask-image`) to
 /// flush from style to dedicated storage on the node.
@@ -168,25 +160,26 @@ pub fn walk_tree(indent: usize, node: &Node) {
 ///
 /// Picacho patch: nor does an SVG inside (a `data:` URL) inflate gzip, which
 /// usvg does to its end.
+///
+/// Text uses the fonts of `font_ctx`, the document's font context.
 #[cfg(feature = "svg")]
 pub(crate) fn parse_svg(
     source: &[u8],
+    font_ctx: &Mutex<parley::FontContext>,
     images: Option<(
         &crate::url::DocumentUrl,
         &std::collections::HashMap<String, crate::node::ImageData>,
     )>,
 ) -> Result<crate::node::SvgImageData, usvg::Error> {
     // Picacho patch: every picture an SVG holds (its own and those of SVGs
-    // inside it, which usvg reads with the same options) is paid for from
+    // inside it, which usvg reads with the same resolvers) is paid for from
     // one budget of pixels, so that many pictures each within the limit
     // can't add up to gigabytes once decoded.
     let budget = Arc::new(std::sync::atomic::AtomicU64::new(SVG_MAX_TOTAL_PIXELS));
     let data_budget = Arc::clone(&budget);
-    let options = usvg::Options {
-        resources_dir: None,
-        fontdb: Arc::clone(&*FONT_DB),
-        image_href_resolver: usvg::ImageHrefResolver {
-            resolve_data: Box::new(move |mime, data, options| {
+    let resolvers = usvg::Resolvers {
+        image_href: usvg::ImageHrefResolver {
+            resolve_data: Box::new(move |mime, data, options, resolvers| {
                 if data.starts_with(&[0x1f, 0x8b]) || data.len() > SVG_MAX_DATA_BYTES {
                     return None;
                 }
@@ -209,9 +202,9 @@ pub(crate) fn parse_svg(
                         return None;
                     }
                 }
-                (usvg::ImageHrefResolver::default_data_resolver())(mime, data, options)
+                (usvg::ImageHrefResolver::default_data_resolver())(mime, data, options, resolvers)
             }),
-            resolve_string: Box::new(move |href, _| {
+            resolve_string: Box::new(move |href, _, _| {
                 let (base_url, image_cache) = images?;
                 let image = image_cache.get(base_url.resolve_relative(href)?.as_str())?;
                 if let crate::node::ImageData::Raster(raster) = image {
@@ -223,9 +216,9 @@ pub(crate) fn parse_svg(
                 svg_image_kind(image)
             }),
         },
-        ..Default::default()
+        font: &crate::text::svg_fonts::SvgFontResolver::new(font_ctx),
     };
-    crate::node::SvgImageData::from_data(source, &options)
+    crate::node::SvgImageData::from_data(source, &usvg::Options::default(), &resolvers)
 }
 
 /// Picacho patch: the most pixels one picture inside an SVG may have.
@@ -247,8 +240,7 @@ fn take_pixels(budget: &std::sync::atomic::AtomicU64, pixels: u64) -> bool {
     if pixels > SVG_MAX_IMAGE_PIXELS {
         return false;
     }
-    // A compare-and-swap loop: `AtomicU64::try_update` is younger than the
-    // crate's rust-version (1.91), and `fetch_update` is deprecated for it.
+    // A compare-and-swap loop rather than the deprecated `fetch_update`.
     let mut left = budget.load(Ordering::Relaxed);
     loop {
         let Some(rest) = left.checked_sub(pixels) else {
@@ -353,14 +345,14 @@ mod svg_tests {
             .map(|_| format!(r#"<image href="{big}" width="1" height="1"/>"#))
             .collect();
         let src = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2">{images}</svg>"#);
-        let svg = parse_svg(src.as_bytes(), None).unwrap();
+        let svg = parse_svg(src.as_bytes(), &Default::default(), None).unwrap();
         // 36 megapixels each: four fit in 160.
         assert_eq!(images_in(svg.tree.root()), 4);
         let huge = data_url(&png_header(10000, 10000));
         let src = format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><image href="{huge}" width="1" height="1"/></svg>"#
         );
-        let svg = parse_svg(src.as_bytes(), None).unwrap();
+        let svg = parse_svg(src.as_bytes(), &Default::default(), None).unwrap();
         assert_eq!(images_in(svg.tree.root()), 0);
     }
 
@@ -381,7 +373,7 @@ mod svg_tests {
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><image href="{}" width="2" height="2"/></svg>"#,
             path.display()
         );
-        let svg = parse_svg(src.as_bytes(), None).unwrap();
+        let svg = parse_svg(src.as_bytes(), &Default::default(), None).unwrap();
         let _ = std::fs::remove_file(&path);
         assert!(!svg.tree.root().has_children(), "the file was read");
     }
@@ -389,14 +381,14 @@ mod svg_tests {
     #[test]
     fn svg_without_xmlns_parses() {
         let src = br#"<svg viewBox="0 0 24 24"><path d="M0 0h24v24H0z"/></svg>"#;
-        let svg = parse_svg(src, None).unwrap();
+        let svg = parse_svg(src, &Default::default(), None).unwrap();
         assert!(!svg.tree.root().children().is_empty());
     }
 
     #[test]
     fn missing_height_is_computed_from_width_and_viewbox_ratio() {
         let src = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="200"><rect width="100%" height="100%" fill="green"/></svg>"#;
-        let svg = parse_svg(src, None).unwrap();
+        let svg = parse_svg(src, &Default::default(), None).unwrap();
         assert_eq!(svg.intrinsic_width(), Some(200.0));
         assert_eq!(svg.intrinsic_height(), None);
         assert_eq!(svg.viewbox_aspect_ratio(), Some(1.0));
@@ -407,7 +399,7 @@ mod svg_tests {
     #[test]
     fn viewbox_only_has_no_intrinsic_dimensions() {
         let src = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 485 58"></svg>"#;
-        let svg = parse_svg(src, None).unwrap();
+        let svg = parse_svg(src, &Default::default(), None).unwrap();
         assert_eq!(svg.intrinsic_width(), None);
         assert_eq!(svg.intrinsic_height(), None);
         // The aspect ratio is still available from the viewBox.
@@ -417,7 +409,7 @@ mod svg_tests {
     #[test]
     fn absolute_dimensions_are_intrinsic() {
         let src = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="16" viewBox="0 0 48 32"></svg>"#;
-        let svg = parse_svg(src, None).unwrap();
+        let svg = parse_svg(src, &Default::default(), None).unwrap();
         assert_eq!(svg.intrinsic_width(), Some(24.0));
         assert_eq!(svg.intrinsic_height(), Some(16.0));
     }
@@ -425,7 +417,7 @@ mod svg_tests {
     #[test]
     fn percentage_dimensions_are_not_intrinsic() {
         let src = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="50%" viewBox="0 0 200 100"></svg>"#;
-        let svg = parse_svg(src, None).unwrap();
+        let svg = parse_svg(src, &Default::default(), None).unwrap();
         assert_eq!(svg.intrinsic_width(), None);
         assert_eq!(svg.intrinsic_height(), None);
     }
@@ -433,7 +425,7 @@ mod svg_tests {
     #[test]
     fn unit_lengths_are_intrinsic() {
         let src = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24px" height="1.5em" viewBox="0 0 48 32"></svg>"#;
-        let svg = parse_svg(src, None).unwrap();
+        let svg = parse_svg(src, &Default::default(), None).unwrap();
         assert!(svg.intrinsic_width().is_some());
         assert!(svg.intrinsic_height().is_some());
     }
@@ -441,7 +433,7 @@ mod svg_tests {
     #[test]
     fn non_numeric_dimensions_are_not_intrinsic() {
         let src = br#"<svg xmlns="http://www.w3.org/2000/svg" width="auto" height="foo" viewBox="0 0 200 100"></svg>"#;
-        let svg = parse_svg(src, None).unwrap();
+        let svg = parse_svg(src, &Default::default(), None).unwrap();
         assert_eq!(svg.intrinsic_width(), None);
         assert_eq!(svg.intrinsic_height(), None);
     }

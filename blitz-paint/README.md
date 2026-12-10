@@ -1,6 +1,6 @@
 # blitz-paint
 
-Upstream: [`blitz-paint`](https://crates.io/crates/blitz-paint) 0.3.0-beta.6,
+Upstream: [`blitz-paint`](https://crates.io/crates/blitz-paint) 0.3.0-beta.7,
 from [DioxusLabs/blitz](https://github.com/DioxusLabs/blitz).
 License: MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`). Copyright belongs
 to the Blitz authors.

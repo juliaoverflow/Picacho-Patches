@@ -1,6 +1,6 @@
 # blitz-dom
 
-Upstream: [`blitz-dom`](https://crates.io/crates/blitz-dom) 0.3.0-beta.6, from
+Upstream: [`blitz-dom`](https://crates.io/crates/blitz-dom) 0.3.0-beta.7, from
 [DioxusLabs/blitz](https://github.com/DioxusLabs/blitz).
 License: MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`). Copyright belongs
 to the Blitz authors.
@@ -100,7 +100,8 @@ layout scale.
 `prefers-reduced-motion` and `prefers-contrast` media queries see (Media
 Queries 5 §11.3, §11.4), from the embedder's or the system's settings. They
 are kept on the document and given to the device each time its media data
-is updated, as 0007's pixel ratio is. Needs `stylo` 0001.
+is updated, as 0007's pixel ratio is, through Stylo's own
+`set_reduced_motion` and `set_contrast` (Stylo 0.25).
 
 Remove when upstream passes these preferences to Stylo.
 
