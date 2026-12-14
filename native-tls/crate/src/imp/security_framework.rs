@@ -517,6 +517,21 @@ impl<S: io::Read + io::Write> TlsStream<S> {
         Ok(trust.certificate_at_index(0).map(Certificate))
     }
 
+    // Picacho patch 0002: the chain the trust evaluation built, the peer's
+    // own certificate first.
+    #[allow(deprecated)]
+    pub fn peer_certificate_chain(&self) -> Result<Vec<Certificate>, Error> {
+        let Some(trust) = self.stream.context().peer_trust2()? else {
+            return Ok(Vec::new());
+        };
+        trust.evaluate()?;
+
+        Ok((0..trust.certificate_count())
+            .filter_map(|ix| trust.certificate_at_index(ix))
+            .map(Certificate)
+            .collect())
+    }
+
     // Picacho patch 0001: the protocol version and cipher suite negotiated.
     pub fn negotiated_protocol(&self) -> Result<Option<Protocol>, Error> {
         let version = self.stream.context().negotiated_protocol_version()?;

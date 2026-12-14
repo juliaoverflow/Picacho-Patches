@@ -455,6 +455,33 @@ impl<S: io::Read + io::Write> TlsStream<S> {
         Ok(self.0.ssl().peer_certificate().map(Certificate))
     }
 
+    // Picacho patch 0002: on the client side, OpenSSL's peer chain starts
+    // with the peer's own certificate.
+    pub fn peer_certificate_chain(&self) -> Result<Vec<Certificate>, Error> {
+        let ssl = self.0.ssl();
+        let mut chain: Vec<Certificate> = Vec::new();
+        if let Some(leaf) = ssl.peer_certificate() {
+            chain.push(Certificate(leaf));
+        }
+        if let Some(stack) = ssl.peer_cert_chain() {
+            for cert in stack {
+                let cert = cert.to_owned();
+                let der = cert.to_der()?;
+                let mut seen = false;
+                for kept in &chain {
+                    if kept.0.to_der()? == der {
+                        seen = true;
+                        break;
+                    }
+                }
+                if !seen {
+                    chain.push(Certificate(cert));
+                }
+            }
+        }
+        Ok(chain)
+    }
+
     #[cfg(feature = "alpn")]
     pub fn negotiated_alpn(&self) -> Result<Option<Vec<u8>>, Error> {
         Ok(self

@@ -42,6 +42,25 @@ library the accounts' connections use.
 Remove this patch when Picacho moves to an upstream release that exposes the
 negotiated protocol and cipher suite.
 
+### 0002 Peer certificate chain
+
+`TlsStream::peer_certificate_chain` gives the certificates the peer showed,
+its own first:
+
+- OpenSSL: the peer's certificate, then `SSL_get_peer_cert_chain`'s, without
+  repeats.
+- Secure Transport: the chain the trust evaluation built from what the peer
+  sent (with the root it found, where it found one).
+- SChannel: the peer's certificate, then the others in the store SChannel
+  keeps with it.
+
+Upstream exposes only the peer's own certificate. Picacho checks DANE TLSA
+records (RFC 6698) on its IMAP, POP3, SMTP, ManageSieve and LDAP connections,
+and records with usage 0 or 2 name an authority in the chain, not the
+server's certificate.
+
+Remove this patch when an upstream release exposes the peer's chain.
+
 ## Upgrading
 
 ```sh

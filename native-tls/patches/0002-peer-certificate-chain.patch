@@ -1,0 +1,124 @@
+Picacho patch 0002: TlsStream::peer_certificate_chain gives the certificates the peer showed, its own first, on every backend (OpenSSL's peer chain; the chain Secure Transport's trust evaluation built; SChannel's certificate and the store it keeps with it), so DANE TLSA records naming an authority (RFC 6698 usages 0 and 2) can be checked on the connection itself.
+
+diff --git a/src/imp/openssl.rs b/src/imp/openssl.rs
+index 7196e39..dbbecd9 100644
+--- a/src/imp/openssl.rs
++++ b/src/imp/openssl.rs
+@@ -455,6 +455,33 @@ impl<S: io::Read + io::Write> TlsStream<S> {
+         Ok(self.0.ssl().peer_certificate().map(Certificate))
+     }
+ 
++    // Picacho patch 0002: on the client side, OpenSSL's peer chain starts
++    // with the peer's own certificate.
++    pub fn peer_certificate_chain(&self) -> Result<Vec<Certificate>, Error> {
++        let ssl = self.0.ssl();
++        let mut chain: Vec<Certificate> = Vec::new();
++        if let Some(leaf) = ssl.peer_certificate() {
++            chain.push(Certificate(leaf));
++        }
++        if let Some(stack) = ssl.peer_cert_chain() {
++            for cert in stack {
++                let cert = cert.to_owned();
++                let der = cert.to_der()?;
++                let mut seen = false;
++                for kept in &chain {
++                    if kept.0.to_der()? == der {
++                        seen = true;
++                        break;
++                    }
++                }
++                if !seen {
++                    chain.push(Certificate(cert));
++                }
++            }
++        }
++        Ok(chain)
++    }
++
+     #[cfg(feature = "alpn")]
+     pub fn negotiated_alpn(&self) -> Result<Option<Vec<u8>>, Error> {
+         Ok(self
+diff --git a/src/imp/schannel.rs b/src/imp/schannel.rs
+index fc77c60..518cbb4 100644
+--- a/src/imp/schannel.rs
++++ b/src/imp/schannel.rs
+@@ -403,6 +403,27 @@ impl<S: io::Read + io::Write> TlsStream<S> {
+         }
+     }
+ 
++    // Picacho patch 0002: the peer's certificate, then the others it sent
++    // (the store SChannel keeps with it).
++    pub fn peer_certificate_chain(&self) -> Result<Vec<Certificate>, Error> {
++        let leaf = match self.0.peer_certificate() {
++            Ok(cert) => cert,
++            Err(ref e) if e.raw_os_error() == Some(SEC_E_NO_CREDENTIALS as i32) => {
++                return Ok(Vec::new())
++            }
++            Err(e) => return Err(Error(e)),
++        };
++        let mut chain = vec![Certificate(leaf.clone())];
++        if let Some(store) = leaf.cert_store() {
++            for cert in store.certs() {
++                if !chain.iter().any(|kept| kept.0.to_der() == cert.to_der()) {
++                    chain.push(Certificate(cert));
++                }
++            }
++        }
++        Ok(chain)
++    }
++
+     #[cfg(feature = "alpn")]
+     pub fn negotiated_alpn(&self) -> Result<Option<Vec<u8>>, Error> {
+         Ok(self.0.negotiated_application_protocol()?)
+diff --git a/src/imp/security_framework.rs b/src/imp/security_framework.rs
+index daaea1e..ccedde7 100644
+--- a/src/imp/security_framework.rs
++++ b/src/imp/security_framework.rs
+@@ -517,6 +517,21 @@ impl<S: io::Read + io::Write> TlsStream<S> {
+         Ok(trust.certificate_at_index(0).map(Certificate))
+     }
+ 
++    // Picacho patch 0002: the chain the trust evaluation built, the peer's
++    // own certificate first.
++    #[allow(deprecated)]
++    pub fn peer_certificate_chain(&self) -> Result<Vec<Certificate>, Error> {
++        let Some(trust) = self.stream.context().peer_trust2()? else {
++            return Ok(Vec::new());
++        };
++        trust.evaluate()?;
++
++        Ok((0..trust.certificate_count())
++            .filter_map(|ix| trust.certificate_at_index(ix))
++            .map(Certificate)
++            .collect())
++    }
++
+     // Picacho patch 0001: the protocol version and cipher suite negotiated.
+     pub fn negotiated_protocol(&self) -> Result<Option<Protocol>, Error> {
+         let version = self.stream.context().negotiated_protocol_version()?;
+diff --git a/src/lib.rs b/src/lib.rs
+index f7df75f..cb20aba 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -688,6 +688,21 @@ impl<S: io::Read + io::Write> TlsStream<S> {
+         Ok(self.0.peer_certificate()?.map(Certificate))
+     }
+ 
++    /// Picacho patch 0002: the certificates the peer showed, its own first,
++    /// for checking them against DANE TLSA records (RFC 6698), which may
++    /// name an authority rather than the peer's own certificate. Apple's
++    /// Secure Transport gives the chain it built from them (with the root
++    /// it found, where it found one). Empty where there is no peer
++    /// certificate.
++    pub fn peer_certificate_chain(&self) -> Result<Vec<Certificate>> {
++        Ok(self
++            .0
++            .peer_certificate_chain()?
++            .into_iter()
++            .map(Certificate)
++            .collect())
++    }
++
+     /// Returns the tls-server-end-point channel binding data as defined in [RFC 5929].
+     ///
+     /// [RFC 5929]: https://tools.ietf.org/html/rfc5929

@@ -688,6 +688,21 @@ impl<S: io::Read + io::Write> TlsStream<S> {
         Ok(self.0.peer_certificate()?.map(Certificate))
     }
 
+    /// Picacho patch 0002: the certificates the peer showed, its own first,
+    /// for checking them against DANE TLSA records (RFC 6698), which may
+    /// name an authority rather than the peer's own certificate. Apple's
+    /// Secure Transport gives the chain it built from them (with the root
+    /// it found, where it found one). Empty where there is no peer
+    /// certificate.
+    pub fn peer_certificate_chain(&self) -> Result<Vec<Certificate>> {
+        Ok(self
+            .0
+            .peer_certificate_chain()?
+            .into_iter()
+            .map(Certificate)
+            .collect())
+    }
+
     /// Returns the tls-server-end-point channel binding data as defined in [RFC 5929].
     ///
     /// [RFC 5929]: https://tools.ietf.org/html/rfc5929

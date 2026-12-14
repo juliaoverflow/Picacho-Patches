@@ -403,6 +403,27 @@ impl<S: io::Read + io::Write> TlsStream<S> {
         }
     }
 
+    // Picacho patch 0002: the peer's certificate, then the others it sent
+    // (the store SChannel keeps with it).
+    pub fn peer_certificate_chain(&self) -> Result<Vec<Certificate>, Error> {
+        let leaf = match self.0.peer_certificate() {
+            Ok(cert) => cert,
+            Err(ref e) if e.raw_os_error() == Some(SEC_E_NO_CREDENTIALS as i32) => {
+                return Ok(Vec::new())
+            }
+            Err(e) => return Err(Error(e)),
+        };
+        let mut chain = vec![Certificate(leaf.clone())];
+        if let Some(store) = leaf.cert_store() {
+            for cert in store.certs() {
+                if !chain.iter().any(|kept| kept.0.to_der() == cert.to_der()) {
+                    chain.push(Certificate(cert));
+                }
+            }
+        }
+        Ok(chain)
+    }
+
     #[cfg(feature = "alpn")]
     pub fn negotiated_alpn(&self) -> Result<Option<Vec<u8>>, Error> {
         Ok(self.0.negotiated_application_protocol()?)
