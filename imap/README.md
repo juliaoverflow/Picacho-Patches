@@ -61,6 +61,26 @@ A response the parser asks more of than its framing found (`Incomplete`
 after the retries), and a tagged reply that doesn't parse, are still
 errors at once, as before.
 
+### 0003 PREAUTH
+
+`Client::preauthenticated` turns a `Client` into the `Session` of a
+connection the server greeted with `* PREAUTH` (RFC 3501 and RFC 9051
+§7.1.4): one already in the authenticated state, such as a server that
+signed the client in by its TLS client certificate. Upstream could only make
+a `Session` through LOGIN or AUTHENTICATE, which such a server refuses. The
+caller reads the greeting and decides whether to trust it (Picacho refuses
+PREAUTH before STARTTLS, as RFC 9051 §7.1.4 asks).
+
+### 0004 Session sign-in
+
+`Session::authenticate` and `Session::login` sign in again on a connection
+whose sign-in the server took back with UNAUTHENTICATE (RFC 8437 §3), so a
+new password is used without a new connection and TLS handshake. The
+AUTHENTICATE exchange moved from `Client` to `Connection::auth_handshake`,
+which `Client::authenticate` still uses unchanged. `Connection::get_ref`
+gives the stream underneath, for its TLS channel binding (SCRAM-PLUS).
+Upstream could only sign in on a new `Client`.
+
 ## Upgrading
 
 ```sh

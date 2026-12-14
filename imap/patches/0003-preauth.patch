@@ -1,0 +1,22 @@
+Picacho patch 0003: Client::preauthenticated makes the Session of a connection the server greeted with * PREAUTH (RFC 3501 and RFC 9051 §7.1.4), which is in the authenticated state already. Upstream had no way to make a Session without LOGIN or AUTHENTICATE.
+
+diff --git a/src/client.rs b/src/client.rs
+index 1c9fd73..bad46b4 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -334,6 +334,15 @@ impl<T: Read + Write> Client<T> {
+         }
+     }
+ 
++    /// Picacho patch 0003: the session of a connection the server greeted
++    /// with `* PREAUTH` (RFC 3501 §7.1.4, RFC 9051 §7.1.4): it is in the
++    /// authenticated state already, so no LOGIN or AUTHENTICATE is sent.
++    /// The caller reads the greeting itself and checks that it said
++    /// PREAUTH; upstream had no way to make a `Session` without signing in.
++    pub fn preauthenticated(self) -> Session<T> {
++        Session::new(self.conn)
++    }
++
+     /// Log in to the IMAP server. Upon success a [`Session`](struct.Session.html) instance is
+     /// returned; on error the original `Client` instance is returned in addition to the error.
+     /// This is because `login` takes ownership of `self`, so in order to try again (e.g. after

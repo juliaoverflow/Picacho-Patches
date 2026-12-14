@@ -1,0 +1,141 @@
+Picacho patch 0004: a Session signs in again after UNAUTHENTICATE (RFC 8437 §3): Session::authenticate runs the AUTHENTICATE exchange (moved from Client to Connection::auth_handshake, which Client::authenticate still uses) and Session::login sends LOGIN. Connection::get_ref gives the stream underneath, for its TLS channel binding. Upstream could only sign in on a new Client.
+
+diff --git a/src/client.rs b/src/client.rs
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -448,53 +448,8 @@
+         mut self,
+         authenticator: &A,
+     ) -> ::std::result::Result<Session<T>, (Error, Client<T>)> {
+-        // TODO Clean up this code
+-        loop {
+-            let mut line = Vec::new();
+-
+-            // explicit match blocks neccessary to convert error to tuple and not bind self too
+-            // early (see also comment on `login`)
+-            ok_or_unauth_client_err!(self.readline(&mut line), self);
+-
+-            // ignore server comments
+-            if line.starts_with(b"* ") {
+-                continue;
+-            }
+-
+-            // Some servers will only send `+\r\n`.
+-            if line.starts_with(b"+ ") || &line == b"+\r\n" {
+-                let challenge = if &line == b"+\r\n" {
+-                    Vec::new()
+-                } else {
+-                    let line_str = ok_or_unauth_client_err!(
+-                        match str::from_utf8(line.as_slice()) {
+-                            Ok(line_str) => Ok(line_str),
+-                            Err(e) => Err(Error::Parse(ParseError::DataNotUtf8(line, e))),
+-                        },
+-                        self
+-                    );
+-                    let data =
+-                        ok_or_unauth_client_err!(parse_authenticate_response(line_str), self);
+-                    ok_or_unauth_client_err!(
+-                        base64::decode(data).map_err(|e| Error::Parse(ParseError::Authentication(
+-                            data.to_string(),
+-                            Some(e)
+-                        ))),
+-                        self
+-                    )
+-                };
+-
+-                let raw_response = &authenticator.process(&challenge);
+-                let auth_response = base64::encode(raw_response);
+-                ok_or_unauth_client_err!(
+-                    self.write_line(auth_response.into_bytes().as_slice()),
+-                    self
+-                );
+-            } else {
+-                ok_or_unauth_client_err!(self.read_response_onto(&mut line), self);
+-                return Ok(Session::new(self.conn));
+-            }
+-        }
++        ok_or_unauth_client_err!(self.conn.auth_handshake(authenticator), self);
++        Ok(Session::new(self.conn))
+     }
+ }
+ 
+@@ -509,6 +464,28 @@
+         }
+     }
+ 
++    /// Picacho patch 0004: signs in again on this connection after the
++    /// server took the sign-in back (UNAUTHENTICATE, RFC 8437 §3), with
++    /// AUTHENTICATE and `authenticator`, as `Client::authenticate` does for
++    /// a new connection. Upstream had no way to sign in on a `Session`.
++    pub fn authenticate<A: Authenticator, S: AsRef<str>>(
++        &mut self,
++        auth_type: S,
++        authenticator: &A,
++    ) -> Result<()> {
++        self.conn
++            .run_command(&format!("AUTHENTICATE {}", auth_type.as_ref()))?;
++        self.conn.auth_handshake(authenticator)
++    }
++
++    /// Picacho patch 0004: LOGIN on this connection after UNAUTHENTICATE
++    /// (RFC 8437 §3), quoting as `Client::login` does.
++    pub fn login<U: AsRef<str>, P: AsRef<str>>(&mut self, username: U, password: P) -> Result<()> {
++        let u = validate_str(username.as_ref())?;
++        let p = validate_str(password.as_ref())?;
++        self.run_command_and_check_ok(&format!("LOGIN {} {}", u, p))
++    }
++
+     /// Selects a mailbox
+     ///
+     /// The `SELECT` command selects a mailbox so that messages in the mailbox can be accessed.
+@@ -1314,6 +1291,50 @@
+ }
+ 
+ impl<T: Read + Write> Connection<T> {
++    /// Picacho patch 0004: the stream underneath, to read what it knows
++    /// (its TLS channel binding) without reading or writing through it.
++    pub fn get_ref(&self) -> &T {
++        self.stream.get_ref()
++    }
++
++    /// The AUTHENTICATE exchange after its command was sent: each `+`
++    /// challenge answered by `authenticator`, until the tagged reply
++    /// (Picacho patch 0004: on `Connection`, for `Session::authenticate`
++    /// too; it was `Client`'s alone).
++    fn auth_handshake<A: Authenticator>(&mut self, authenticator: &A) -> Result<()> {
++        loop {
++            let mut line = Vec::new();
++            self.readline(&mut line)?;
++
++            // ignore server comments
++            if line.starts_with(b"* ") {
++                continue;
++            }
++
++            // Some servers will only send `+\r\n`.
++            if line.starts_with(b"+ ") || &line == b"+\r\n" {
++                let challenge = if &line == b"+\r\n" {
++                    Vec::new()
++                } else {
++                    let line_str = match str::from_utf8(line.as_slice()) {
++                        Ok(line_str) => line_str,
++                        Err(e) => return Err(Error::Parse(ParseError::DataNotUtf8(line, e))),
++                    };
++                    let data = parse_authenticate_response(line_str)?;
++                    base64::decode(data).map_err(|e| {
++                        Error::Parse(ParseError::Authentication(data.to_string(), Some(e)))
++                    })?
++                };
++
++                let raw_response = &authenticator.process(&challenge);
++                let auth_response = base64::encode(raw_response);
++                self.write_line(auth_response.into_bytes().as_slice())?;
++            } else {
++                return self.read_response_onto(&mut line);
++            }
++        }
++    }
++
+     /// Read the greeting from the connection. Needs to be done after `connect`ing.
+     ///
+     /// Panics if called more than once on the same `Connection`.
