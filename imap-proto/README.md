@@ -132,6 +132,32 @@ negative numbers are still refused. A 0 can therefore mean "unknown": code
 that sizes downloads from `octets` or `lines` must not take it for an empty
 part (Picacho reads neither).
 
+### 0014 CONVERT replies
+
+Untagged `CONVERSION` and `n CONVERTED` (CONVERT, RFC 5259 §5.2 and §6) are
+kept as `Response::Other` text, or `Response::OtherBytes` where the
+converted part isn't UTF-8, with their literals whole (patch 0008). A
+FETCH still parses as one. Without it, `imap` 2.4 can't read a CONVERT
+reply, and Picacho can't preview attachments its server converts.
+
+### 0015 STATUS DELETED
+
+STATUS's `DELETED` and `DELETED-STORAGE` (RFC 9208 §4.2: how many messages
+are marked `\Deleted`, and the storage they take, in KiB) parse as
+`StatusAttribute::Deleted` and `StatusAttribute::DeletedStorage`. Without it
+a STATUS reply carrying either fails to parse, which ends the session, so
+Picacho asks only where the parser reads them (`reads_status_deleted`).
+
+### 0016 LIST-EXTENDED data
+
+A LIST or LSUB reply may carry LIST-EXTENDED's data after the mailbox's
+name (RFC 5258 §6, `mbox-list-extended`): `("CHILDINFO" ("SUBSCRIBED"))` for
+a `RECURSIVEMATCH` listing, `("OLDNAME" (…))` after a rename. It is passed
+over (atoms, quoted strings and lists of them, nested at most 16 deep; a
+literal there isn't taken), and the name parsed as before; the reply's text
+keeps the data for Picacho to read (`list_children_subscribed`). Without it,
+such a reply fails to parse and the listing fails.
+
 Remove these patches when Picacho moves to an `imap`/`imap-proto` release that
 parses this data.
 

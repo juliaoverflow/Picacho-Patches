@@ -222,8 +222,61 @@ named!(mailbox_list<(Vec<&str>, Option<&str>, &str)>, do_parse!(
     ) >>
     tag!(" ") >>
     name: mailbox >>
+    // Picacho patch 0016: LIST-EXTENDED's data after the name (RFC 5258
+    // §6, `mbox-list-extended`: CHILDINFO, OLDNAME…), passed over; the
+    // reply's text still has it for whoever reads it.
+    opt!(preceded!(tag!(" "), mbox_list_extended)) >>
     ((flags, delimiter, name))
 ));
+
+// RFC 5258 §6's `mbox-list-extended`: a parenthesized list of tagged
+// extension items whose values are atoms, numbers, quoted strings and
+// lists of them (Picacho patch 0016). Literals aren't taken (no server
+// sends one here); nesting deeper than `MAX_DEPTH` is refused rather than
+// followed.
+fn mbox_list_extended(i: &[u8]) -> IResult<&[u8], ()> {
+    const MAX_DEPTH: usize = 16;
+    fn fail(at: &[u8]) -> IResult<&[u8], ()> {
+        Err(nom::Err::Error((at, nom::error::ErrorKind::Verify)))
+    }
+    if i.first() != Some(&b'(') {
+        return fail(i);
+    }
+    let mut depth = 0usize;
+    let mut at = 0;
+    while at < i.len() {
+        match i[at] {
+            b'(' => {
+                depth += 1;
+                if depth > MAX_DEPTH {
+                    return fail(&i[at..]);
+                }
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok((&i[at + 1..], ()));
+                }
+            }
+            b'"' => {
+                at += 1;
+                loop {
+                    match i.get(at) {
+                        None => return Err(nom::Err::Incomplete(nom::Needed::Unknown)),
+                        Some(b'\\') => at += 2,
+                        Some(b'"') => break,
+                        Some(b'\r') | Some(b'\n') => return fail(&i[at..]),
+                        Some(_) => at += 1,
+                    }
+                }
+            }
+            b'{' | b'\r' | b'\n' | 0 => return fail(&i[at..]),
+            _ => {}
+        }
+        at += 1;
+    }
+    Err(nom::Err::Incomplete(nom::Needed::Unknown))
+}
 
 named!(mailbox_data_list<Response>, do_parse!(
     tag_no_case!("LIST ") >>
@@ -289,7 +342,19 @@ named!(status_att<StatusAttribute>, alt!(
     ) |
     // MAILBOXID (RFC 8474 §4.1, Picacho patch 0012): the mailbox's
     // permanent id, which a rename keeps.
-    extensions::status_att_val_mailbox_id
+    extensions::status_att_val_mailbox_id |
+    // DELETED-STORAGE and DELETED (RFC 9208 §4.2, Picacho patch 0015):
+    // the storage, in KiB, and the number of messages marked \Deleted.
+    do_parse!(
+        tag_no_case!("DELETED-STORAGE ") >>
+        val: number_64 >>
+        (StatusAttribute::DeletedStorage(val))
+    ) |
+    do_parse!(
+        tag_no_case!("DELETED ") >>
+        val: number >>
+        (StatusAttribute::Deleted(val))
+    )
 ));
 
 named!(status_att_list<Vec<StatusAttribute>>, parenthesized_nonempty_list!(status_att));
@@ -579,6 +644,10 @@ named!(resp_other<Response>, map!(
             // Picacho patch 0007: URLAUTH's GENURLAUTH and URLFETCH (RFC 4467).
             tag_no_case!("GENURLAUTH") |
             tag_no_case!("URLFETCH") |
+            // Picacho patch 0014: CONVERT's CONVERSION and CONVERTED
+            // (RFC 5259 §5.2, §6), the latter after a message number.
+            tag_no_case!("CONVERSION") |
+            recognize!(tuple!(number, tag!(" "), tag_no_case!("CONVERTED"))) |
             tag_no_case!("ENABLED")
         ),
         other_text
@@ -675,6 +744,27 @@ mod tests {
     use crate::types::*;
 
     #[test]
+    fn test_convert_replies() {
+        // Picacho patch 0014: RFC 5259's replies, kept as text or bytes.
+        match parse_response(b"* CONVERSION \"text/html\" \"text/plain\" (\"charset\")\r\n") {
+            Ok((_, Response::Other(text))) => assert!(text.starts_with("CONVERSION")),
+            rsp => panic!("unexpected response {:?}", rsp),
+        }
+        match parse_response(b"* 2 CONVERTED (TAG \"a1\") (UID 7 BINARY[3] ~{3}\r\n\xff\x00a)\r\n") {
+            Ok((rest, Response::OtherBytes(bytes))) => {
+                assert!(rest.is_empty());
+                assert!(bytes.starts_with(b"2 CONVERTED"));
+            }
+            rsp => panic!("unexpected response {:?}", rsp),
+        }
+        // A FETCH is still a FETCH.
+        match parse_response(b"* 2 FETCH (UID 7)\r\n") {
+            Ok((_, Response::Fetch(2, _))) => {}
+            rsp => panic!("unexpected response {:?}", rsp),
+        }
+    }
+
+    #[test]
     fn test_number_overflow() {
         match parse_response(b"* 2222222222222222222222222222222222222222222C\r\n") {
             Err(_) => {},
@@ -707,6 +797,35 @@ mod tests {
             },
             rsp => panic!("unexpected response {:?}", rsp),
         }
+    }
+
+    #[test]
+    fn test_list_extended_data() {
+        match parse_response(b"* LIST () \"/\" \"Foo\" (\"CHILDINFO\" (\"SUBSCRIBED\"))\r\n") {
+            Ok((rest, Response::MailboxData(MailboxDatum::List { name, .. }))) => {
+                assert_eq!(name, "Foo");
+                assert!(rest.is_empty());
+            },
+            rsp => panic!("unexpected response {:?}", rsp),
+        }
+        match parse_response(b"* LIST (\\Subscribed) \".\" Bar (\"OLDNAME\" (\"Old \\\"x\\\" (1)\"))\r\n") {
+            Ok((_, Response::MailboxData(MailboxDatum::List { name, .. }))) => assert_eq!(name, "Bar"),
+            rsp => panic!("unexpected response {:?}", rsp),
+        }
+        assert!(parse_response(b"* LIST () \"/\" Foo (\"X\" {3}\r\nabc)\r\n").is_err());
+        let deep = format!("* LIST () \"/\" Foo {}{}\r\n", "(".repeat(40), ")".repeat(40));
+        assert!(parse_response(deep.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn test_status_deleted() {
+        match parse_response(b"* STATUS INBOX (MESSAGES 9 DELETED 2 DELETED-STORAGE 41)\r\n") {
+            Ok((_, Response::MailboxData(MailboxDatum::Status { status, .. }))) => {
+                assert_eq!(status, [StatusAttribute::Messages(9), StatusAttribute::Deleted(2), StatusAttribute::DeletedStorage(41)]);
+            },
+            rsp => panic!("unexpected response {:?}", rsp),
+        }
+        assert!(parse_response(b"* STATUS INBOX (DELETED x)\r\n").is_err());
     }
 
     #[test]

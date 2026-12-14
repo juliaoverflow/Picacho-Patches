@@ -76,6 +76,8 @@ pub enum StatusAttribute {
     Size(u64), // RFC 8438 (Picacho patch)
     AppendLimit(Option<u64>), // RFC 7889 (Picacho patch 0009); None: NIL
     MailboxId(String), // RFC 8474 §4.1 (Picacho patch 0012)
+    Deleted(u32), // RFC 9208 §4.2.1 (Picacho patch 0015)
+    DeletedStorage(u64), // RFC 9208 §4.2.2, in KiB (Picacho patch 0015)
 }
 
 #[derive(Debug, Eq, PartialEq)]

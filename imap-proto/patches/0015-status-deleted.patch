@@ -1,0 +1,56 @@
+Picacho patch 0015: STATUS's DELETED and DELETED-STORAGE (RFC 9208 §4.2) parse as StatusAttribute::Deleted(u32) and StatusAttribute::DeletedStorage(u64); without it a STATUS reply carrying either fails to parse.
+
+diff --git a/src/parser/rfc3501.rs b/src/parser/rfc3501.rs
+--- a/src/parser/rfc3501.rs
++++ b/src/parser/rfc3501.rs
+@@ -289,7 +289,19 @@
+     ) |
+     // MAILBOXID (RFC 8474 §4.1, Picacho patch 0012): the mailbox's
+     // permanent id, which a rename keeps.
+-    extensions::status_att_val_mailbox_id
++    extensions::status_att_val_mailbox_id |
++    // DELETED-STORAGE and DELETED (RFC 9208 §4.2, Picacho patch 0015):
++    // the storage, in KiB, and the number of messages marked \Deleted.
++    do_parse!(
++        tag_no_case!("DELETED-STORAGE ") >>
++        val: number_64 >>
++        (StatusAttribute::DeletedStorage(val))
++    ) |
++    do_parse!(
++        tag_no_case!("DELETED ") >>
++        val: number >>
++        (StatusAttribute::Deleted(val))
++    )
+ ));
+ 
+ named!(status_att_list<Vec<StatusAttribute>>, parenthesized_nonempty_list!(status_att));
+@@ -735,6 +747,17 @@
+     }
+ 
+     #[test]
++    fn test_status_deleted() {
++        match parse_response(b"* STATUS INBOX (MESSAGES 9 DELETED 2 DELETED-STORAGE 41)\r\n") {
++            Ok((_, Response::MailboxData(MailboxDatum::Status { status, .. }))) => {
++                assert_eq!(status, [StatusAttribute::Messages(9), StatusAttribute::Deleted(2), StatusAttribute::DeletedStorage(41)]);
++            },
++            rsp => panic!("unexpected response {:?}", rsp),
++        }
++        assert!(parse_response(b"* STATUS INBOX (DELETED x)\r\n").is_err());
++    }
++
++    #[test]
+     fn test_status_appendlimit() {
+         match parse_response(b"* STATUS INBOX (MESSAGES 3 APPENDLIMIT 1048576)\r\n") {
+             Ok((_, Response::MailboxData(MailboxDatum::Status { status, .. }))) => {
+diff --git a/src/types.rs b/src/types.rs
+--- a/src/types.rs
++++ b/src/types.rs
+@@ -76,6 +76,8 @@
+     Size(u64), // RFC 8438 (Picacho patch)
+     AppendLimit(Option<u64>), // RFC 7889 (Picacho patch 0009); None: NIL
+     MailboxId(String), // RFC 8474 §4.1 (Picacho patch 0012)
++    Deleted(u32), // RFC 9208 §4.2.1 (Picacho patch 0015)
++    DeletedStorage(u64), // RFC 9208 §4.2.2, in KiB (Picacho patch 0015)
+ }
+ 
+ #[derive(Debug, Eq, PartialEq)]

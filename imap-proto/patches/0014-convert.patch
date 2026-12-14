@@ -1,0 +1,45 @@
+Picacho patch 0014: CONVERT's untagged replies (RFC 5259): CONVERSION, and CONVERTED after a message number, are kept as Response::Other (or OtherBytes, for a converted part that isn't UTF-8) as patch 0002 keeps other extensions' data. Without it, imap 2.4 can't read a CONVERT reply.
+
+diff --git a/src/parser/rfc3501.rs b/src/parser/rfc3501.rs
+index 7b13b3b..13a11ed 100644
+--- a/src/parser/rfc3501.rs
++++ b/src/parser/rfc3501.rs
+@@ -579,6 +579,10 @@ named!(resp_other<Response>, map!(
+             // Picacho patch 0007: URLAUTH's GENURLAUTH and URLFETCH (RFC 4467).
+             tag_no_case!("GENURLAUTH") |
+             tag_no_case!("URLFETCH") |
++            // Picacho patch 0014: CONVERT's CONVERSION and CONVERTED
++            // (RFC 5259 §5.2, §6), the latter after a message number.
++            tag_no_case!("CONVERSION") |
++            recognize!(tuple!(number, tag!(" "), tag_no_case!("CONVERTED"))) |
+             tag_no_case!("ENABLED")
+         ),
+         other_text
+@@ -674,6 +678,27 @@ mod tests {
+     use super::parse_response;
+     use crate::types::*;
+ 
++    #[test]
++    fn test_convert_replies() {
++        // Picacho patch 0014: RFC 5259's replies, kept as text or bytes.
++        match parse_response(b"* CONVERSION \"text/html\" \"text/plain\" (\"charset\")\r\n") {
++            Ok((_, Response::Other(text))) => assert!(text.starts_with("CONVERSION")),
++            rsp => panic!("unexpected response {:?}", rsp),
++        }
++        match parse_response(b"* 2 CONVERTED (TAG \"a1\") (UID 7 BINARY[3] ~{3}\r\n\xff\x00a)\r\n") {
++            Ok((rest, Response::OtherBytes(bytes))) => {
++                assert!(rest.is_empty());
++                assert!(bytes.starts_with(b"2 CONVERTED"));
++            }
++            rsp => panic!("unexpected response {:?}", rsp),
++        }
++        // A FETCH is still a FETCH.
++        match parse_response(b"* 2 FETCH (UID 7)\r\n") {
++            Ok((_, Response::Fetch(2, _))) => {}
++            rsp => panic!("unexpected response {:?}", rsp),
++        }
++    }
++
+     #[test]
+     fn test_number_overflow() {
+         match parse_response(b"* 2222222222222222222222222222222222222222222C\r\n") {
