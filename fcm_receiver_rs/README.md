@@ -42,6 +42,13 @@ and the same notification kept arriving. Now, as Chromium's MCS client does:
 - redeliveries are dropped by persistent id from a bounded list, rather than
   one 28-day sleeping thread per message.
 
+### 0003 No audio
+
+Drops `rodio` from the manifest: nothing in the crate plays sound, but the
+dependency built an audio stack (cpal, ALSA) into every app that receives
+pushes, and its ALSA link (`links = "alsa"`) kept those apps on rodio 0.21
+and cpal 0.16.
+
 ## Upgrading
 
 Change `commit` in `UPSTREAM`, then run `scripts/vendor.sh rebuild fcm_receiver_rs`.
