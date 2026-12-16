@@ -1,0 +1,86 @@
+Gmail's X-GM-MSGID, X-GM-THRID and X-GM-LABELS FETCH items (MessageDataItem::GmailMsgId, GmailThrId, GmailLabels).
+
+diff --git b/src/extensions/gmail.rs b/src/extensions/gmail.rs
+new file mode 100644
+index 0000000..1db0485
+--- /dev/null
++++ b/src/extensions/gmail.rs
+@@ -0,0 +1,26 @@
++//! Gmail's IMAP extensions (X-GM-EXT-1): permanent message and thread ids,
++//! and labels.
++//!
++//! See <https://developers.google.com/gmail/imap/imap-extensions>.
++
++#[cfg(feature = "arbitrary")]
++use arbitrary::Arbitrary;
++use bounded_static_derive::ToStatic;
++#[cfg(feature = "serde")]
++use serde::{Deserialize, Serialize};
++
++use crate::core::{AString, Atom};
++
++/// A label in an `X-GM-LABELS` list.
++#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
++#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
++#[cfg_attr(feature = "serde", serde(tag = "type", content = "content"))]
++#[derive(Debug, Clone, PartialEq, Eq, Hash, ToStatic)]
++pub enum GmailLabel<'a> {
++    /// One of Gmail's own labels, written as a flag: `\Inbox`, `\Sent`…
++    /// (the atom without its backslash).
++    System(Atom<'a>),
++    /// A label of the user's (in modified UTF-7, or UTF-8 once UTF8=ACCEPT
++    /// is enabled).
++    Label(AString<'a>),
++}
+diff --git a/src/extensions.rs b/src/extensions.rs
+index 313e1e2..37ae859 100644
+--- a/src/extensions.rs
++++ b/src/extensions.rs
+@@ -5,6 +5,7 @@ pub mod compress;
+ #[cfg(feature = "ext_condstore_qresync")]
+ pub mod condstore_qresync;
+ pub mod enable;
++pub mod gmail;
+ pub mod idle;
+ #[cfg(feature = "ext_list_extended")]
+ pub mod list_extended;
+diff --git a/src/fetch.rs b/src/fetch.rs
+index a76dc59..e1a7ee5 100644
+--- a/src/fetch.rs
++++ b/src/fetch.rs
+@@ -19,6 +19,7 @@ use crate::{
+     core::{AString, NString, NString8, Vec1},
+     datetime::DateTime,
+     envelope::Envelope,
++    extensions::gmail::GmailLabel,
+     flag::FlagFetch,
+ };
+ 
+@@ -384,6 +385,27 @@ pub enum MessageDataItem<'a> {
+ 
+     #[cfg(feature = "ext_condstore_qresync")]
+     ModSeq(NonZeroU64),
++
++    /// Gmail's permanent id of the message (X-GM-EXT-1).
++    ///
++    /// ```imap
++    /// X-GM-MSGID
++    /// ```
++    GmailMsgId(u64),
++
++    /// Gmail's id of the message's thread (X-GM-EXT-1).
++    ///
++    /// ```imap
++    /// X-GM-THRID
++    /// ```
++    GmailThrId(u64),
++
++    /// The message's Gmail labels (X-GM-EXT-1).
++    ///
++    /// ```imap
++    /// X-GM-LABELS
++    /// ```
++    GmailLabels(Vec<GmailLabel<'a>>),
+ }
+ 
+ /// A part specifier is either a part number or one of the following:

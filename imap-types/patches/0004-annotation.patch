@@ -1,0 +1,76 @@
+ANNOTATE's ANNOTATION FETCH item (RFC 5257 §4.4; MessageDataItem::Annotation, extensions::annotate::AnnotationEntry).
+
+diff --git b/src/extensions/annotate.rs b/src/extensions/annotate.rs
+new file mode 100644
+index 0000000..bdbc49d
+--- /dev/null
++++ b/src/extensions/annotate.rs
+@@ -0,0 +1,30 @@
++//! IMAP ANNOTATE Extension (RFC 5257): annotations in FETCH replies.
++
++use alloc::vec::Vec;
++
++#[cfg(feature = "arbitrary")]
++use arbitrary::Arbitrary;
++use bounded_static_derive::ToStatic;
++#[cfg(feature = "serde")]
++use serde::{Deserialize, Serialize};
++
++use crate::core::{AString, NString8};
++
++/// One annotation entry in an `ANNOTATION` FETCH item.
++///
++/// ```abnf
++/// entry-att = entry SP "(" att-value *(SP att-value) ")"
++/// att-value = attrib SP value
++/// ```
++///
++/// A server reporting a change names the entries alone, without values
++/// (`values` is then empty).
++#[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
++#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
++#[derive(Debug, Clone, PartialEq, Eq, Hash, ToStatic)]
++pub struct AnnotationEntry<'a> {
++    /// The entry's name (`/comment`, `/altsubject`…).
++    pub entry: AString<'a>,
++    /// Each attribute (`value.priv`, `value.shared`…) with its value.
++    pub values: Vec<(AString<'a>, NString8<'a>)>,
++}
+diff --git a/src/extensions.rs b/src/extensions.rs
+index 965b214..9d4ce9d 100644
+--- a/src/extensions.rs
++++ b/src/extensions.rs
+@@ -1,5 +1,6 @@
+ //! IMAP extensions.
+ 
++pub mod annotate;
+ pub mod binary;
+ pub mod compress;
+ #[cfg(feature = "ext_condstore_qresync")]
+diff --git a/src/fetch.rs b/src/fetch.rs
+index c0be8b0..d2a7123 100644
+--- a/src/fetch.rs
++++ b/src/fetch.rs
+@@ -19,7 +19,7 @@ use crate::{
+     core::{AString, NString, NString8, Vec1},
+     datetime::DateTime,
+     envelope::Envelope,
+-    extensions::{gmail::GmailLabel, objectid::ObjectId},
++    extensions::{annotate::AnnotationEntry, gmail::GmailLabel, objectid::ObjectId},
+     flag::FlagFetch,
+ };
+ 
+@@ -437,6 +437,13 @@ pub enum MessageDataItem<'a> {
+     /// SAVEDATE
+     /// ```
+     SaveDate(Option<DateTime>),
++
++    /// The message's annotations (RFC 5257 §4.4).
++    ///
++    /// ```imap
++    /// ANNOTATION
++    /// ```
++    Annotation(Vec1<AnnotationEntry<'a>>),
+ }
+ 
+ /// A part specifier is either a part number or one of the following:

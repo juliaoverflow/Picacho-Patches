@@ -1,0 +1,60 @@
+UIDONLY's * <uid> UIDFETCH (RFC 9586 §3.3) is read as a FETCH numbered by its UID, with the UID item added where missing.
+
+diff --git a/src/response.rs b/src/response.rs
+index 3d5990d..366b4df 100644
+--- a/src/response.rs
++++ b/src/response.rs
+@@ -437,6 +437,26 @@ pub(crate) fn message_data(input: &[u8]) -> IMAPResult<&[u8], Data> {
+                 TmpData::Fetch(items) => Data::Fetch { seq, items },
+             },
+         ),
++        // UIDONLY (RFC 9586 §3.3): `* <uid> UIDFETCH (...)`, sent in place
++        // of FETCH once the client enabled UIDONLY. Read as a FETCH whose
++        // number is the UID, with the UID item added where the server left
++        // it out, so a client reading UID FETCH replies reads these too.
++        map(
++            tuple((
++                terminated(nz_number, sp),
++                preceded(tag_no_case(b"UIDFETCH "), msg_att),
++            )),
++            |(uid, items)| {
++                let mut items = items.into_inner();
++                if !items.iter().any(|i| matches!(i, MessageDataItem::Uid(_))) {
++                    items.insert(0, MessageDataItem::Uid(uid));
++                }
++                Data::Fetch {
++                    seq: uid,
++                    items: Vec1::unvalidated(items),
++                }
++            },
++        ),
+         #[cfg(feature = "ext_condstore_qresync")]
+         map(
+             tuple((
+@@ -469,6 +489,26 @@ mod tests {
+     use super::*;
+     use crate::testing::{kat_inverse_greeting, kat_inverse_response, known_answer_test_encode};
+ 
++    #[test]
++    fn test_uidfetch() {
++        use crate::{ResponseCodec, decode::Decoder};
++        for (line, items) in [
++            (b"* 9 UIDFETCH (FLAGS ())\r\n".as_ref(), 2),
++            (b"* 9 UIDFETCH (UID 9 FLAGS ())\r\n".as_ref(), 2),
++        ] {
++            let (rest, response) = ResponseCodec::new().decode(line).unwrap();
++            assert!(rest.is_empty());
++            let Response::Data(Data::Fetch { seq, items: got }) = response else {
++                panic!("not a FETCH");
++            };
++            assert_eq!(seq.get(), 9);
++            assert_eq!(got.as_ref().len(), items);
++            assert!(got
++                .as_ref()
++                .contains(&MessageDataItem::Uid(NonZeroU32::new(9).unwrap())));
++        }
++    }
++
+     #[test]
+     fn test_kat_inverse_greeting() {
+         kat_inverse_greeting(&[

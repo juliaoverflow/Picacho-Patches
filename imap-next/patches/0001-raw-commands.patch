@@ -1,0 +1,336 @@
+Client::enqueue_raw_command: a command the caller encoded (its tag and fragments) is sent as typed ones are, a synchronizing literal once the server asks for it; Event::RawCommandSent and RawCommandRejected report it.
+
+diff --git a/src/client.rs b/src/client.rs
+index ac4338e..0930a59 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -1,9 +1,11 @@
+ use std::fmt::{Debug, Formatter};
+ 
+ use imap_codec::{
++    encode::Fragment,
+     imap_types::{
+         auth::AuthenticateData,
+         command::Command,
++        core::Tag,
+         response::{CommandContinuationRequest, Data, Greeting, Response, Status},
+         secret::Secret,
+     },
+@@ -99,6 +101,27 @@ impl Client {
+         handle
+     }
+ 
++    /// Enqueues a command the caller encoded, for being sent to the server.
++    ///
++    /// `fragments` are the command's lines and literals in order, as
++    /// [`Encoded`](imap_codec::encode::Encoded) yields them: each line with its
++    /// CRLF (a line announcing a literal ends with the announcement), each
++    /// literal with its mode. A synchronizing literal is sent once the server
++    /// asks for it, as for [`Client::enqueue_command`]. `tag` is the command's
++    /// tag, which the server's completion carries.
++    ///
++    /// The command is sent as given: nothing checks the fragments make one
++    /// command tagged `tag`.
++    pub fn enqueue_raw_command(
++        &mut self,
++        tag: Tag<'static>,
++        fragments: Vec<Fragment>,
++    ) -> CommandHandle {
++        let handle = self.handle_generator.generate();
++        self.send_state.enqueue_raw_command(handle, tag, fragments);
++        handle
++    }
++
+     fn progress_send(&mut self) -> Result<Option<Event>, Interrupt<Error>> {
+         // Abort if we didn't received the greeting yet
+         if let NextExpectedMessage::Greeting(_) = &self.next_expected_message {
+@@ -109,6 +132,9 @@ impl Client {
+             Ok(Some(ClientSendEvent::Command { handle, command })) => {
+                 Ok(Some(Event::CommandSent { handle, command }))
+             }
++            Ok(Some(ClientSendEvent::RawCommand { handle })) => {
++                Ok(Some(Event::RawCommandSent { handle }))
++            }
+             Ok(Some(ClientSendEvent::Authenticate { handle })) => {
+                 Ok(Some(Event::AuthenticateStarted { handle }))
+             }
+@@ -164,6 +190,9 @@ impl Client {
+                                             status,
+                                         }
+                                     }
++                                    ClientSendTermination::RawLiteralRejected { handle } => {
++                                        Event::RawCommandRejected { handle, status }
++                                    }
+                                     ClientSendTermination::AuthenticateAccepted {
+                                         handle,
+                                         command_authenticate,
+@@ -325,6 +354,18 @@ pub enum Event {
+         /// (e.g. [`Code::Alert`](crate::imap_types::response::Code::Alert)).
+         status: Status<'static>,
+     },
++    /// Raw command sent completely (see [`Client::enqueue_raw_command`]).
++    RawCommandSent {
++        /// Handle to the enqueued command.
++        handle: CommandHandle,
++    },
++    /// Raw command rejected due to literal.
++    RawCommandRejected {
++        /// Handle to the enqueued command.
++        handle: CommandHandle,
++        /// [`Status`] sent by the server to reject the command.
++        status: Status<'static>,
++    },
+     /// AUTHENTICATE sent.
+     AuthenticateStarted { handle: CommandHandle },
+     /// Server requests (more) authentication data.
+@@ -385,3 +426,92 @@ enum NextExpectedMessage {
+     Greeting(GreetingCodec),
+     Response(ResponseCodec),
+ }
++
++#[cfg(test)]
++mod raw_tests {
++    use imap_codec::imap_types::core::LiteralMode;
++
++    use super::*;
++    use crate::Io;
++
++    fn client() -> Client {
++        Client::new(Options {
++            discard_greeting: true,
++            ..Options::default()
++        })
++    }
++
++    fn output(client: &mut Client) -> Vec<u8> {
++        match client.next() {
++            Err(Interrupt::Io(Io::Output(bytes))) => bytes,
++            other => panic!("expected output, got {other:?}"),
++        }
++    }
++
++    fn needs_input(client: &mut Client) {
++        match client.next() {
++            Err(Interrupt::Io(Io::NeedMoreInput)) => {}
++            other => panic!("expected NeedMoreInput, got {other:?}"),
++        }
++    }
++
++    fn fragments() -> Vec<Fragment> {
++        vec![
++            Fragment::Line {
++                data: b"A1 X {1}\r\n".to_vec(),
++            },
++            Fragment::Literal {
++                data: b"a".to_vec(),
++                mode: LiteralMode::Sync,
++            },
++            Fragment::Line {
++                data: b" {2+}\r\n".to_vec(),
++            },
++            Fragment::Literal {
++                data: b"bc".to_vec(),
++                mode: LiteralMode::NonSync,
++            },
++            Fragment::Line {
++                data: b"\r\n".to_vec(),
++            },
++        ]
++    }
++
++    #[test]
++    fn raw_command_waits_for_its_synchronizing_literal() {
++        let mut client = client();
++        let handle = client.enqueue_raw_command(Tag::unvalidated("A1"), fragments());
++        assert_eq!(output(&mut client), b"A1 X {1}\r\n");
++        needs_input(&mut client);
++        client.enqueue_input(b"+ go\r\n");
++        assert_eq!(output(&mut client), b"a {2+}\r\nbc\r\n");
++        match client.next() {
++            Ok(Event::RawCommandSent { handle: sent }) => assert_eq!(sent, handle),
++            other => panic!("expected RawCommandSent, got {other:?}"),
++        }
++        needs_input(&mut client);
++        client.enqueue_input(b"A1 OK done\r\n");
++        assert!(matches!(
++            client.next(),
++            Ok(Event::StatusReceived {
++                status: Status::Tagged(_)
++            })
++        ));
++    }
++
++    #[test]
++    fn raw_command_rejected_before_its_literal_sends_nothing_more() {
++        let mut client = client();
++        let handle = client.enqueue_raw_command(Tag::unvalidated("A1"), fragments());
++        assert_eq!(output(&mut client), b"A1 X {1}\r\n");
++        needs_input(&mut client);
++        client.enqueue_input(b"A1 BAD no\r\n");
++        match client.next() {
++            Ok(Event::RawCommandRejected {
++                handle: rejected, ..
++            }) => assert_eq!(rejected, handle),
++            other => panic!("expected RawCommandRejected, got {other:?}"),
++        }
++        needs_input(&mut client);
++    }
++}
+diff --git a/src/client_send.rs b/src/client_send.rs
+index 97971e5..ecefd1c 100644
+--- a/src/client_send.rs
++++ b/src/client_send.rs
+@@ -46,8 +46,22 @@ impl ClientSendState {
+     }
+ 
+     pub fn enqueue_command(&mut self, handle: CommandHandle, command: Command<'static>) {
+-        self.queued_messages
+-            .push_back(QueuedMessage { handle, command });
++        self.queued_messages.push_back(QueuedMessage {
++            handle,
++            command: QueuedCommand::Typed(command),
++        });
++    }
++
++    pub fn enqueue_raw_command(
++        &mut self,
++        handle: CommandHandle,
++        tag: Tag<'static>,
++        fragments: Vec<Fragment>,
++    ) {
++        self.queued_messages.push_back(QueuedMessage {
++            handle,
++            command: QueuedCommand::Raw { tag, fragments },
++        });
+     }
+ 
+     /// Terminates the current message depending on the received status.
+@@ -64,11 +78,16 @@ impl ClientSendState {
+                     ..
+                 }) = status
+                 {
+-                    if *kind == StatusKind::Bad && tag == &state.command.tag {
++                    if *kind == StatusKind::Bad && tag == state.command.tag() {
+                         // Terminate command because literal was rejected
+-                        return Some(ClientSendTermination::LiteralRejected {
+-                            handle: state.handle,
+-                            command: state.command,
++                        return Some(match state.command {
++                            SentCommand::Typed(command) => ClientSendTermination::LiteralRejected {
++                                handle: state.handle,
++                                command,
++                            },
++                            SentCommand::Raw(_) => ClientSendTermination::RawLiteralRejected {
++                                handle: state.handle,
++                            },
+                         });
+                     }
+                 }
+@@ -331,14 +350,50 @@ impl ClientSendState {
+ /// Queued (and not sent yet) message.
+ struct QueuedMessage {
+     handle: CommandHandle,
+-    command: Command<'static>,
++    command: QueuedCommand,
++}
++
++/// A command as imap-codec encodes it, or one encoded by the caller.
++enum QueuedCommand {
++    Typed(Command<'static>),
++    Raw {
++        tag: Tag<'static>,
++        fragments: Vec<Fragment>,
++    },
++}
++
++/// The command a [`CommandState`] sends.
++enum SentCommand {
++    Typed(Command<'static>),
++    Raw(Tag<'static>),
++}
++
++impl SentCommand {
++    fn tag(&self) -> &Tag<'static> {
++        match self {
++            Self::Typed(command) => &command.tag,
++            Self::Raw(tag) => tag,
++        }
++    }
+ }
+ 
+ impl QueuedMessage {
+     /// Start the sending process for this message.
+     fn start(self, codec: &CommandCodec) -> CurrentMessage {
+         let handle = self.handle;
+-        let command = self.command;
++        let command = match self.command {
++            QueuedCommand::Typed(command) => command,
++            QueuedCommand::Raw { tag, fragments } => {
++                return CurrentMessage::Command(CommandState {
++                    handle,
++                    command: SentCommand::Raw(tag),
++                    fragments: fragments.into(),
++                    activity: CommandActivity::PushingFragments {
++                        accepted_literal: None,
++                    },
++                });
++            }
++        };
+         let mut fragments = codec.encode(&command);
+         let tag = command.tag;
+ 
+@@ -378,7 +433,7 @@ impl QueuedMessage {
+             }
+             body => CurrentMessage::Command(CommandState {
+                 handle,
+-                command: Command { tag, body },
++                command: SentCommand::Typed(Command { tag, body }),
+                 fragments: fragments.collect(),
+                 activity: CommandActivity::PushingFragments {
+                     accepted_literal: None,
+@@ -448,7 +503,7 @@ impl<S> FinishSendingResult<S> {
+ 
+ struct CommandState {
+     handle: CommandHandle,
+-    command: Command<'static>,
++    command: SentCommand,
+     /// Outstanding command fragments that needs to be sent.
+     fragments: VecDeque<Fragment>,
+     activity: CommandActivity,
+@@ -512,9 +567,14 @@ impl CommandState {
+                     event: None,
+                 },
+                 None => FinishSendingResult::Completed {
+-                    event: ClientSendEvent::Command {
+-                        handle: self.handle,
+-                        command: self.command,
++                    event: match self.command {
++                        SentCommand::Typed(command) => ClientSendEvent::Command {
++                            handle: self.handle,
++                            command,
++                        },
++                        SentCommand::Raw(_) => ClientSendEvent::RawCommand {
++                            handle: self.handle,
++                        },
+                     },
+                 },
+             },
+@@ -685,6 +745,9 @@ pub enum ClientSendEvent {
+         handle: CommandHandle,
+         command: Command<'static>,
+     },
++    RawCommand {
++        handle: CommandHandle,
++    },
+     Authenticate {
+         handle: CommandHandle,
+     },
+@@ -703,6 +766,8 @@ pub enum ClientSendTermination {
+         handle: CommandHandle,
+         command: Command<'static>,
+     },
++    /// Raw command was terminated because its literal was rejected by the server.
++    RawLiteralRejected { handle: CommandHandle },
+     /// Authenticate command was accepted.
+     AuthenticateAccepted {
+         handle: CommandHandle,

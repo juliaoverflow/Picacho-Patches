@@ -1,0 +1,101 @@
+Parses and encodes PREVIEW (RFC 8970, also with the drafts' (FUZZY)) and SAVEDATE (RFC 8514) FETCH items.
+
+diff --git a/src/codec/encode.rs b/src/codec/encode.rs
+index 6532cc1..e638d2b 100644
+--- a/src/codec/encode.rs
++++ b/src/codec/encode.rs
+@@ -1818,6 +1818,15 @@ impl EncodeIntoContext for MessageDataItem<'_> {
+                 ctx.write_all(b")")
+             }
+             Self::ThreadId(None) => ctx.write_all(b"THREADID NIL"),
++            Self::Preview(nstring) => {
++                ctx.write_all(b"PREVIEW ")?;
++                nstring.encode_ctx(ctx)
++            }
++            Self::SaveDate(Some(datetime)) => {
++                ctx.write_all(b"SAVEDATE ")?;
++                datetime.encode_ctx(ctx)
++            }
++            Self::SaveDate(None) => ctx.write_all(b"SAVEDATE NIL"),
+         }
+     }
+ }
+diff --git a/src/fetch.rs b/src/fetch.rs
+index a1819e6..9281e30 100644
+--- a/src/fetch.rs
++++ b/src/fetch.rs
+@@ -18,7 +18,7 @@ use nom::{
+ use crate::extensions::condstore_qresync::mod_sequence_value;
+ use crate::{
+     body::body,
+-    core::{astring, nstring, number, nz_number},
++    core::{astring, nil, nstring, number, nz_number},
+     datetime::date_time,
+     decode::IMAPResult,
+     envelope::envelope,
+@@ -264,8 +264,31 @@ pub(crate) fn msg_att_static(input: &[u8]) -> IMAPResult<&[u8], MessageDataItem>
+ }
+ 
+ /// Message data items that extensions add.
++///
++/// ```abnf
++/// msg-att-extension = gmail-msg-att /                            ; X-GM-EXT-1
++///                     fetch-emailid-resp / fetch-threadid-resp / ; RFC 8474
++///                     "PREVIEW" SP ["(FUZZY)" SP] nstring /      ; RFC 8970
++///                     "SAVEDATE" SP (date-time / nil)            ; RFC 8514
++/// ```
++///
++/// `(FUZZY)` is the modifier drafts of RFC 8970 had servers send.
+ pub(crate) fn msg_att_extension(input: &[u8]) -> IMAPResult<&[u8], MessageDataItem> {
+-    alt((gmail_msg_att, objectid_msg_att))(input)
++    alt((
++        gmail_msg_att,
++        objectid_msg_att,
++        map(
++            preceded(tag_no_case(b"PREVIEW "), preceded(opt(tag_no_case(b"(FUZZY) ")), nstring)),
++            MessageDataItem::Preview,
++        ),
++        map(
++            preceded(
++                tag_no_case(b"SAVEDATE "),
++                alt((map(date_time, Some), value(None, nil))),
++            ),
++            MessageDataItem::SaveDate,
++        ),
++    ))(input)
+ }
+ 
+ #[inline]
+@@ -580,4 +603,32 @@ mod tests {
+             known_answer_test_encode(test)
+         }
+     }
++
++    #[test]
++    fn test_preview_and_savedate() {
++        let (rest, items) =
++            msg_att(b"(UID 7 PREVIEW \"Hello there\" SAVEDATE \" 7-Jul-2026 02:44:25 -0700\")x")
++                .unwrap();
++        assert_eq!(rest, b"x");
++        assert_eq!(
++            items.as_ref()[1],
++            MessageDataItem::Preview(NString::try_from("Hello there").unwrap())
++        );
++        assert!(matches!(items.as_ref()[2], MessageDataItem::SaveDate(Some(_))));
++
++        let (_, items) = msg_att(b"(PREVIEW (FUZZY) NIL SAVEDATE NIL)x").unwrap();
++        assert_eq!(
++            items.as_ref(),
++            &[
++                MessageDataItem::Preview(NString(None)),
++                MessageDataItem::SaveDate(None)
++            ]
++        );
++
++        known_answer_test_encode((
++            MessageDataItem::Preview(NString::try_from("Hi").unwrap()),
++            b"PREVIEW \"Hi\"".as_ref(),
++        ));
++        known_answer_test_encode((MessageDataItem::SaveDate(None), b"SAVEDATE NIL".as_ref()));
++    }
+ }

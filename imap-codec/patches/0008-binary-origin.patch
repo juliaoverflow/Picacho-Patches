@@ -1,0 +1,80 @@
+Parses and encodes BINARY's origin in FETCH replies (BINARY[1]<0> ~{n}, RFC 3516 §4.2), sent for partial BINARY fetches.
+
+diff --git a/src/codec/encode.rs b/src/codec/encode.rs
+index aa15e77..a45827e 100644
+--- a/src/codec/encode.rs
++++ b/src/codec/encode.rs
+@@ -1792,10 +1792,18 @@ impl EncodeIntoContext for MessageDataItem<'_> {
+                 nstring.encode_ctx(ctx)
+             }
+             Self::Uid(uid) => write!(ctx, "UID {uid}"),
+-            Self::Binary { section, value } => {
++            Self::Binary {
++                section,
++                origin,
++                value,
++            } => {
+                 ctx.write_all(b"BINARY[")?;
+                 join_serializable(section, b".", ctx)?;
+-                ctx.write_all(b"] ")?;
++                ctx.write_all(b"]")?;
++                if let Some(origin) = origin {
++                    write!(ctx, "<{origin}>")?;
++                }
++                ctx.write_all(b" ")?;
+                 value.encode_ctx(ctx)
+             }
+             Self::BinarySize { section, size } => {
+diff --git a/src/fetch.rs b/src/fetch.rs
+index 5e75f5f..a0e829b 100644
+--- a/src/fetch.rs
++++ b/src/fetch.rs
+@@ -188,7 +188,7 @@ pub(crate) fn msg_att_dynamic(input: &[u8]) -> IMAPResult<&[u8], MessageDataItem
+ ///                  "BODY" ["STRUCTURE"] SP body /
+ ///                  "BODY" section ["<" number ">"] SP nstring /
+ ///                  "UID" SP uniqueid /
+-///                  "BINARY" section-binary SP (nstring / literal8) / ; RFC 3516
++///                  "BINARY" section-binary ["<" number ">"] SP (nstring / literal8) / ; RFC 3516
+ ///                  "BINARY.SIZE" section-binary SP number            ; RFC 3516
+ /// ```
+ ///
+@@ -249,13 +249,18 @@ pub(crate) fn msg_att_static(input: &[u8]) -> IMAPResult<&[u8], MessageDataItem>
+             tuple((
+                 tag_no_case(b"BINARY"),
+                 section_binary,
++                opt(delimited(tag(b"<"), number, tag(b">"))),
+                 sp,
+                 alt((
+                     map(nstring, NString8::NString),
+                     map(literal8, NString8::Literal8),
+                 )),
+             )),
+-            |(_, section, _, value)| MessageDataItem::Binary { section, value },
++            |(_, section, origin, _, value)| MessageDataItem::Binary {
++                section,
++                origin,
++                value,
++            },
+         ),
+         map(
+             tuple((tag_no_case(b"BINARY.SIZE"), section_binary, sp, number)),
+@@ -634,4 +639,19 @@ mod tests {
+         ));
+         known_answer_test_encode((MessageDataItem::SaveDate(None), b"SAVEDATE NIL".as_ref()));
+     }
++
++    #[test]
++    fn test_binary_origin() {
++        let (_, items) = msg_att(b"(UID 7 BINARY[2]<4> ~{4}\r\nef\0h)x").unwrap();
++        let MessageDataItem::Binary { section, origin, .. } = &items.as_ref()[1] else {
++            panic!("not BINARY");
++        };
++        assert_eq!(section.len(), 1);
++        assert_eq!(*origin, Some(4));
++        let (_, items) = msg_att(b"(BINARY[2] NIL)x").unwrap();
++        assert!(matches!(
++            items.as_ref()[0],
++            MessageDataItem::Binary { origin: None, .. }
++        ));
++    }
+ }

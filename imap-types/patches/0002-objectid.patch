@@ -1,0 +1,205 @@
+OBJECTID (RFC 8474): EMAILID and THREADID FETCH items, MAILBOXID in STATUS (extensions::objectid::ObjectId).
+
+diff --git a/src/arbitrary.rs b/src/arbitrary.rs
+index 0cc46ab..39a93bf 100644
+--- a/src/arbitrary.rs
++++ b/src/arbitrary.rs
+@@ -19,7 +19,7 @@ use crate::{
+         Text, Vec1, Vec2,
+     },
+     datetime::{DateTime, NaiveDate},
+-    extensions::{enable::CapabilityEnable, quota::Resource},
++    extensions::{enable::CapabilityEnable, objectid::ObjectId, quota::Resource},
+     flag::{Flag, FlagNameAttribute},
+     mailbox::{ListCharString, Mailbox, MailboxOther},
+     response::{
+@@ -83,6 +83,7 @@ impl_arbitrary_try_from! { MailboxOther<'a>, AString<'a> }
+ impl_arbitrary_try_from! { CapabilityEnable<'a>, &str }
+ impl_arbitrary_try_from! { Resource<'a>, &str }
+ impl_arbitrary_try_from! { AuthMechanism<'a>, &str }
++impl_arbitrary_try_from! { ObjectId, &str }
+ impl_arbitrary_try_from_t! { Vec1<T>, Vec<T> }
+ impl_arbitrary_try_from_t! { Vec2<T>, Vec<T> }
+ 
+diff --git b/src/extensions/objectid.rs b/src/extensions/objectid.rs
+new file mode 100644
+index 0000000..3299204
+--- /dev/null
++++ b/src/extensions/objectid.rs
+@@ -0,0 +1,99 @@
++//! IMAP Extension for Object Identifiers (RFC 8474): EMAILID and THREADID
++//! in FETCH, MAILBOXID in STATUS.
++
++use alloc::string::String;
++use core::fmt::{Display, Formatter};
++
++use bounded_static_derive::ToStatic;
++#[cfg(feature = "serde")]
++use serde::{Deserialize, Serialize};
++
++use crate::error::{ValidationError, ValidationErrorKind};
++
++/// An object id: 1 to 255 letters, digits, `-` and `_` (RFC 8474 §4).
++///
++/// ```abnf
++/// objectid = 1*255(ALPHA / DIGIT / "_" / "-")
++/// ```
++#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
++#[cfg_attr(feature = "serde", serde(try_from = "String"))]
++#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, ToStatic)]
++pub struct ObjectId(String);
++
++impl ObjectId {
++    /// The longest an object id may be.
++    pub const MAX_LEN: usize = 255;
++
++    /// Checks `value` is an object id.
++    pub fn validate(value: impl AsRef<[u8]>) -> Result<(), ValidationError> {
++        let value = value.as_ref();
++        if value.is_empty() {
++            return Err(ValidationError::new(ValidationErrorKind::Empty));
++        }
++        if value.len() > Self::MAX_LEN {
++            return Err(ValidationError::new(ValidationErrorKind::Invalid));
++        }
++        if let Some(at) = value.iter().position(|b| !is_objectid_char(*b)) {
++            return Err(ValidationError::new(ValidationErrorKind::InvalidByteAt {
++                byte: value[at],
++                at,
++            }));
++        }
++        Ok(())
++    }
++
++    /// The id.
++    pub fn inner(&self) -> &str {
++        &self.0
++    }
++}
++
++/// `ALPHA / DIGIT / "_" / "-"`
++pub fn is_objectid_char(byte: u8) -> bool {
++    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
++}
++
++impl TryFrom<&str> for ObjectId {
++    type Error = ValidationError;
++
++    fn try_from(value: &str) -> Result<Self, Self::Error> {
++        Self::validate(value)?;
++        Ok(Self(value.into()))
++    }
++}
++
++impl TryFrom<String> for ObjectId {
++    type Error = ValidationError;
++
++    fn try_from(value: String) -> Result<Self, Self::Error> {
++        Self::validate(&value)?;
++        Ok(Self(value))
++    }
++}
++
++impl AsRef<str> for ObjectId {
++    fn as_ref(&self) -> &str {
++        &self.0
++    }
++}
++
++impl Display for ObjectId {
++    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
++        f.write_str(&self.0)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn test_objectid_validation() {
++        assert!(ObjectId::try_from("F2212ea87-6097-4256-9d51-71338625").is_ok());
++        assert!(ObjectId::try_from("M_1").is_ok());
++        assert!(ObjectId::try_from("").is_err());
++        assert!(ObjectId::try_from("a b").is_err());
++        assert!(ObjectId::try_from("a".repeat(255).as_str()).is_ok());
++        assert!(ObjectId::try_from("a".repeat(256).as_str()).is_err());
++    }
++}
+diff --git a/src/extensions.rs b/src/extensions.rs
+index 37ae859..965b214 100644
+--- a/src/extensions.rs
++++ b/src/extensions.rs
+@@ -14,6 +14,7 @@ pub mod metadata;
+ pub mod r#move;
+ #[cfg(feature = "ext_namespace")]
+ pub mod namespace;
++pub mod objectid;
+ pub mod quota;
+ pub mod sort;
+ pub mod thread;
+diff --git a/src/fetch.rs b/src/fetch.rs
+index e1a7ee5..8e67caa 100644
+--- a/src/fetch.rs
++++ b/src/fetch.rs
+@@ -19,7 +19,7 @@ use crate::{
+     core::{AString, NString, NString8, Vec1},
+     datetime::DateTime,
+     envelope::Envelope,
+-    extensions::gmail::GmailLabel,
++    extensions::{gmail::GmailLabel, objectid::ObjectId},
+     flag::FlagFetch,
+ };
+ 
+@@ -406,6 +406,21 @@ pub enum MessageDataItem<'a> {
+     /// X-GM-LABELS
+     /// ```
+     GmailLabels(Vec<GmailLabel<'a>>),
++
++    /// The message's id, the same in every mailbox (RFC 8474).
++    ///
++    /// ```imap
++    /// EMAILID
++    /// ```
++    EmailId(ObjectId),
++
++    /// The id of the message's thread (RFC 8474), `None` where the server
++    /// doesn't thread it.
++    ///
++    /// ```imap
++    /// THREADID
++    /// ```
++    ThreadId(Option<ObjectId>),
+ }
+ 
+ /// A part specifier is either a part number or one of the following:
+diff --git a/src/status.rs b/src/status.rs
+index cb4020e..4cb9484 100644
+--- a/src/status.rs
++++ b/src/status.rs
+@@ -1,5 +1,7 @@
+ use core::num::NonZeroU32;
+ 
++use crate::extensions::objectid::ObjectId;
++
+ #[cfg(feature = "arbitrary")]
+ use arbitrary::Arbitrary;
+ use bounded_static_derive::ToStatic;
+@@ -39,6 +41,9 @@ pub enum StatusDataItemName {
+ 
+     #[cfg(feature = "ext_condstore_qresync")]
+     HighestModSeq,
++
++    /// The mailbox's permanent id (RFC 8474).
++    MailboxId,
+ }
+ 
+ /// Status data item.
+@@ -84,4 +89,7 @@ pub enum StatusDataItem {
+     /// If the server doesn't support the persistent storage of mod-sequences for the mailbox (see
+     /// Section 3.1.2.2), the server MUST return 0 as the value of the HIGHESTMODSEQ status data item.
+     HighestModSeq(u64),
++
++    /// The mailbox's permanent id, which a rename keeps (RFC 8474 §4.1).
++    MailboxId(ObjectId),
+ }

@@ -1,0 +1,261 @@
+Parses and encodes OBJECTID's EMAILID and THREADID FETCH items and STATUS MAILBOXID (RFC 8474; src/extensions/objectid.rs).
+
+diff --git a/src/codec/encode.rs b/src/codec/encode.rs
+index eb9b14f..6532cc1 100644
+--- a/src/codec/encode.rs
++++ b/src/codec/encode.rs
+@@ -868,6 +868,7 @@ impl EncodeIntoContext for StatusDataItemName {
+             Self::Size => ctx.write_all(b"SIZE"),
+             #[cfg(feature = "ext_condstore_qresync")]
+             Self::HighestModSeq => ctx.write_all(b"HIGHESTMODSEQ"),
++            Self::MailboxId => ctx.write_all(b"MAILBOXID"),
+         }
+     }
+ }
+@@ -1721,6 +1722,11 @@ impl EncodeIntoContext for StatusDataItem {
+                 ctx.write_all(b"HIGHESTMODSEQ ")?;
+                 value.encode_ctx(ctx)
+             }
++            Self::MailboxId(id) => {
++                ctx.write_all(b"MAILBOXID (")?;
++                id.encode_ctx(ctx)?;
++                ctx.write_all(b")")
++            }
+         }
+     }
+ }
+@@ -1801,6 +1807,17 @@ impl EncodeIntoContext for MessageDataItem<'_> {
+                 join_serializable(labels, b" ", ctx)?;
+                 ctx.write_all(b")")
+             }
++            Self::EmailId(id) => {
++                ctx.write_all(b"EMAILID (")?;
++                id.encode_ctx(ctx)?;
++                ctx.write_all(b")")
++            }
++            Self::ThreadId(Some(id)) => {
++                ctx.write_all(b"THREADID (")?;
++                id.encode_ctx(ctx)?;
++                ctx.write_all(b")")
++            }
++            Self::ThreadId(None) => ctx.write_all(b"THREADID NIL"),
+         }
+     }
+ }
+diff --git b/src/extensions/objectid.rs b/src/extensions/objectid.rs
+new file mode 100644
+index 0000000..d2d7dda
+--- /dev/null
++++ b/src/extensions/objectid.rs
+@@ -0,0 +1,150 @@
++//! IMAP Extension for Object Identifiers (RFC 8474).
++
++use alloc::string::ToString;
++use core::{fmt, str::from_utf8};
++
++use imap_types::{
++    extensions::objectid::{ObjectId, is_objectid_char},
++    fetch::MessageDataItem,
++    status::StatusDataItem,
++};
++use nom::{
++    branch::alt,
++    bytes::streaming::{tag_no_case, take_while_m_n},
++    character::streaming::char,
++    combinator::{map, value},
++    sequence::{delimited, preceded},
++};
++
++use crate::{
++    core::nil,
++    decode::IMAPResult,
++    encode::{EncodeContext, EncodeIntoContext},
++};
++
++/// ```abnf
++/// objectid = 1*255(ALPHA / DIGIT / "_" / "-")
++/// ```
++pub(crate) fn objectid(input: &[u8]) -> IMAPResult<&[u8], ObjectId> {
++    map(
++        take_while_m_n(1, ObjectId::MAX_LEN, is_objectid_char),
++        |bytes: &[u8]| {
++            // # Safety
++            //
++            // `unwrap` is safe: `is_objectid_char` only takes ASCII, and
++            // validation only checks the same characters and length.
++            ObjectId::try_from(from_utf8(bytes).unwrap().to_string()).unwrap()
++        },
++    )(input)
++}
++
++/// ```abnf
++/// fetch-emailid-resp  = "EMAILID" SP "(" objectid ")"
++/// fetch-threadid-resp = "THREADID" SP ( "(" objectid ")" / nil )
++/// ```
++pub(crate) fn objectid_msg_att(input: &[u8]) -> IMAPResult<&[u8], MessageDataItem> {
++    alt((
++        map(
++            preceded(
++                tag_no_case(b"EMAILID "),
++                delimited(char('('), objectid, char(')')),
++            ),
++            MessageDataItem::EmailId,
++        ),
++        map(
++            preceded(
++                tag_no_case(b"THREADID "),
++                alt((
++                    map(delimited(char('('), objectid, char(')')), Some),
++                    value(None, nil),
++                )),
++            ),
++            MessageDataItem::ThreadId,
++        ),
++    ))(input)
++}
++
++/// ```abnf
++/// status-att-val =/ "MAILBOXID" SP "(" objectid ")"
++/// ```
++pub(crate) fn objectid_status_att_val(input: &[u8]) -> IMAPResult<&[u8], StatusDataItem> {
++    map(
++        preceded(
++            tag_no_case(b"MAILBOXID "),
++            delimited(char('('), objectid, char(')')),
++        ),
++        StatusDataItem::MailboxId,
++    )(input)
++}
++
++impl EncodeIntoContext for ObjectId {
++    fn encode_ctx(&self, ctx: &mut EncodeContext) -> fmt::Result {
++        ctx.write_all(self.inner().as_bytes())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use alloc::vec;
++    use core::num::NonZeroU32;
++
++    use imap_types::{
++        core::Vec1,
++        mailbox::Mailbox,
++        response::{Data, Response},
++    };
++
++    use super::*;
++    use crate::testing::kat_inverse_response;
++
++    #[test]
++    fn test_kat_inverse_objectid() {
++        kat_inverse_response(&[
++            (
++                b"* 3 FETCH (UID 7 EMAILID (M6d99ac3275bb4e) THREADID (T64b478a75b7ea9))\r\n"
++                    .as_ref(),
++                b"".as_ref(),
++                Response::Data(Data::Fetch {
++                    seq: NonZeroU32::new(3).unwrap(),
++                    items: Vec1::try_from(vec![
++                        MessageDataItem::Uid(NonZeroU32::new(7).unwrap()),
++                        MessageDataItem::EmailId(ObjectId::try_from("M6d99ac3275bb4e").unwrap()),
++                        MessageDataItem::ThreadId(Some(
++                            ObjectId::try_from("T64b478a75b7ea9").unwrap(),
++                        )),
++                    ])
++                    .unwrap(),
++                }),
++            ),
++            (
++                b"* 3 FETCH (THREADID NIL)\r\n".as_ref(),
++                b"".as_ref(),
++                Response::Data(Data::Fetch {
++                    seq: NonZeroU32::new(3).unwrap(),
++                    items: Vec1::from(MessageDataItem::ThreadId(None)),
++                }),
++            ),
++            (
++                b"* STATUS INBOX (MESSAGES 1 MAILBOXID (F2212ea87-6097-4256-9d51-71338625))\r\n"
++                    .as_ref(),
++                b"".as_ref(),
++                Response::Data(Data::Status {
++                    mailbox: Mailbox::Inbox,
++                    items: vec![
++                        StatusDataItem::Messages(1),
++                        StatusDataItem::MailboxId(
++                            ObjectId::try_from("F2212ea87-6097-4256-9d51-71338625").unwrap(),
++                        ),
++                    ]
++                    .into(),
++                }),
++            ),
++        ]);
++    }
++
++    #[test]
++    fn test_objectid_too_long() {
++        let long = alloc::format!("EMAILID ({})", "a".repeat(256));
++        assert!(objectid_msg_att(long.as_bytes()).is_err());
++    }
++}
+diff --git a/src/extensions.rs b/src/extensions.rs
+index a9f3bed..84ada4d 100644
+--- a/src/extensions.rs
++++ b/src/extensions.rs
+@@ -13,6 +13,7 @@ pub mod metadata;
+ pub mod r#move;
+ #[cfg(feature = "ext_namespace")]
+ pub mod namespace;
++pub mod objectid;
+ pub mod quota;
+ pub mod sort;
+ pub mod thread;
+diff --git a/src/fetch.rs b/src/fetch.rs
+index 27b0a98..a1819e6 100644
+--- a/src/fetch.rs
++++ b/src/fetch.rs
+@@ -25,6 +25,7 @@ use crate::{
+     extensions::{
+         binary::{literal8, partial, section_binary},
+         gmail::gmail_msg_att,
++        objectid::objectid_msg_att,
+     },
+     flag::flag_fetch,
+ };
+@@ -264,7 +265,7 @@ pub(crate) fn msg_att_static(input: &[u8]) -> IMAPResult<&[u8], MessageDataItem>
+ 
+ /// Message data items that extensions add.
+ pub(crate) fn msg_att_extension(input: &[u8]) -> IMAPResult<&[u8], MessageDataItem> {
+-    gmail_msg_att(input)
++    alt((gmail_msg_att, objectid_msg_att))(input)
+ }
+ 
+ #[inline]
+diff --git a/src/status.rs b/src/status.rs
+index 9c11690..977fed2 100644
+--- a/src/status.rs
++++ b/src/status.rs
+@@ -15,6 +15,7 @@ use crate::extensions::condstore_qresync::mod_sequence_valzer;
+ use crate::{
+     core::{number, number64, nz_number},
+     decode::IMAPResult,
++    extensions::objectid::objectid_status_att_val,
+ };
+ 
+ /// `status-att = "MESSAGES" /
+@@ -41,6 +42,7 @@ pub(crate) fn status_att(input: &[u8]) -> IMAPResult<&[u8], StatusDataItemName>
+             StatusDataItemName::HighestModSeq,
+             tag_no_case(b"HIGHESTMODSEQ"),
+         ),
++        value(StatusDataItemName::MailboxId, tag_no_case(b"MAILBOXID")),
+     ))(input)
+ }
+ 
+@@ -101,6 +103,7 @@ fn status_att_val(input: &[u8]) -> IMAPResult<&[u8], StatusDataItem> {
+             preceded(tag_no_case(b"HIGHESTMODSEQ "), mod_sequence_valzer),
+             StatusDataItem::HighestModSeq,
+         ),
++        objectid_status_att_val,
+     ))(input)
+ }
+ 

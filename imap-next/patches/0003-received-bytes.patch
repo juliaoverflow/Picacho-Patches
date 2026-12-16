@@ -1,0 +1,62 @@
+Client::received_bytes: the bytes of the response the last event or error came from, for data imap-types doesn't keep and responses imap-codec can't decode.
+
+diff --git a/src/client.rs b/src/client.rs
+index 603510e..89f738b 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -246,6 +246,17 @@ impl Client {
+         Ok(event)
+     }
+ 
++    /// The bytes of the response the last event or error came from (its
++    /// lines and literals as the server sent them), as long as [`State::next`]
++    /// isn't called again: for data the types don't keep, or a response that
++    /// couldn't be decoded.
++    ///
++    /// After an event about sending (such as [`Event::CommandSent`]), these
++    /// are an earlier response's.
++    pub fn received_bytes(&self) -> &[u8] {
++        self.receive_state.message_bytes()
++    }
++
+     pub fn set_authenticate_data(
+         &mut self,
+         authenticate_data: AuthenticateData<'static>,
+@@ -514,6 +525,20 @@ mod raw_tests {
+         needs_input(&mut client);
+     }
+ 
++    #[test]
++    fn received_bytes_are_the_last_responses() {
++        let mut client = client();
++        client.enqueue_input(b"* 1 FETCH (BODY[] {3}\r\nabc)\r\n* MYRIGHTS x lr\r\n");
++        assert!(matches!(client.next(), Ok(Event::DataReceived { .. })));
++        assert_eq!(client.received_bytes(), b"* 1 FETCH (BODY[] {3}\r\nabc)\r\n");
++        assert!(matches!(
++            client.next(),
++            Err(Interrupt::Error(Error::MalformedMessage { .. }))
++        ));
++        assert_eq!(client.received_bytes(), b"* MYRIGHTS x lr\r\n");
++        needs_input(&mut client);
++    }
++
+     #[test]
+     fn a_no_instead_of_a_continuation_ends_the_command() {
+         let mut client = client();
+diff --git a/src/receive.rs b/src/receive.rs
+index 95efc4d..9a94f3d 100644
+--- a/src/receive.rs
++++ b/src/receive.rs
+@@ -56,6 +56,12 @@ impl ReceiveState {
+         self.fragmentizer.poison_message();
+     }
+ 
++    /// The bytes of the message last received whole, lines and literals as
++    /// sent, until the next message starts.
++    pub fn message_bytes(&self) -> &[u8] {
++        self.fragmentizer.message_bytes()
++    }
++
+     /// Tries to decode the tag of the current message before it was received completely.
+     pub fn message_tag(&self) -> Option<Tag<'static>> {
+         let tag = self.fragmentizer.decode_tag()?;

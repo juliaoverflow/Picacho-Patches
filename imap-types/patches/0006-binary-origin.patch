@@ -1,0 +1,16 @@
+BINARY's origin in FETCH replies (BINARY[1]<0>, RFC 3516 §4.2): MessageDataItem::Binary::origin.
+
+diff --git a/src/fetch.rs b/src/fetch.rs
+index d2a7123..37172ca 100644
+--- a/src/fetch.rs
++++ b/src/fetch.rs
+@@ -375,6 +375,9 @@ pub enum MessageDataItem<'a> {
+ 
+     Binary {
+         section: Vec<NonZeroU32>,
++        /// Where the data starts in the decoded part, when only some of it
++        /// was asked for (`BINARY[1]<0>`, RFC 3516 §4.2).
++        origin: Option<u32>,
+         value: NString8<'a>,
+     },
+ 

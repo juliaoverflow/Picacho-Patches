@@ -1,0 +1,78 @@
+# imap-codec
+
+Upstream: [`imap-codec`](https://crates.io/crates/imap-codec) 2.0.0-alpha.10,
+from [duesee/imap-codec](https://github.com/duesee/imap-codec).
+License: MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`). Copyright
+belongs to Damian Poddebniak and the imap-codec contributors.
+
+`crate/` is the crates.io release with `patches/` applied in order. It needs
+the patched [imap-types](../imap-types): patches 0001 to 0005 and 0008 parse
+and encode the types its patches of the same names add.
+
+Without these patches a FETCH, STATUS or LIST reply carrying any of this
+data doesn't parse at all, so Picacho would lose the whole reply.
+
+## Patches
+
+### 0001 Gmail
+
+`X-GM-MSGID`, `X-GM-THRID` (number64) and `X-GM-LABELS` (a list of labels,
+`\Inbox` or an astring) in FETCH replies (`src/extensions/gmail.rs`).
+
+### 0002 OBJECTID
+
+`EMAILID (id)`, `THREADID (id)` or `THREADID NIL` in FETCH replies, and
+`MAILBOXID (id)` in STATUS (RFC 8474; `src/extensions/objectid.rs`). A run
+of more than 255 id characters is refused.
+
+### 0003 PREVIEW and SAVEDATE
+
+`PREVIEW nstring` (RFC 8970; also with the `(FUZZY)` its drafts had servers
+send) and `SAVEDATE date-time` or `SAVEDATE NIL` (RFC 8514) in FETCH
+replies.
+
+### 0004 ANNOTATION
+
+`ANNOTATION (entry (attrib value …) …)` in FETCH replies (RFC 5257 §4.4),
+values NIL, quoted, literal or literal8; or `ANNOTATION (entry …)`, entries
+alone, as a server reports a change (`src/extensions/annotate.rs`). Entries
+and attributes are astrings: atoms (`/comment`) are taken too.
+
+### 0005 STATUS APPENDLIMIT
+
+`APPENDLIMIT n` or `APPENDLIMIT NIL` in STATUS (RFC 7889 §4), which a
+server listing `APPENDLIMIT` without a number sends for each mailbox's own
+limit.
+
+### 0006 LIST-EXTENDED data
+
+A LIST or LSUB reply may carry LIST-EXTENDED's data after the mailbox's
+name (RFC 5258 §6): `("CHILDINFO" ("SUBSCRIBED"))` for a `RECURSIVEMATCH`
+listing, `("OLDNAME" (…))` after a rename. It is passed over (strings,
+atoms and lists of them, nested at most 16 deep), and the name parsed as
+before; Picacho reads the data from the reply's text.
+
+### 0007 UIDFETCH
+
+Once a client enables UIDONLY (RFC 9586), the server sends
+`* <uid> UIDFETCH (...)` in place of FETCH, numbered by UID, whose items may
+leave the UID out. It is read as `Data::Fetch` numbered by the UID, with
+`MessageDataItem::Uid` added where missing, so a client reading UID FETCH
+replies reads these too. Encoding such a reply gives a FETCH.
+
+### 0008 BINARY origin
+
+`BINARY[section]<origin>` in FETCH replies (RFC 3516 §4.2), as a server
+answers a partial `BINARY.PEEK[section]<offset.length>`.
+
+Remove these patches when Picacho moves to an `imap-codec` release that
+parses this data.
+
+## Upgrading
+
+```sh
+scripts/vendor.sh rebuild imap-codec <version>
+```
+
+Then update the version above and in Picacho's `Cargo.toml`, with
+imap-types'.

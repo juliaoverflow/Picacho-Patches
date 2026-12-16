@@ -1,0 +1,25 @@
+STATUS APPENDLIMIT (RFC 7889 §4; StatusDataItem::AppendLimit, StatusDataItemName::AppendLimit).
+
+diff --git a/src/status.rs b/src/status.rs
+index 4cb9484..ada038e 100644
+--- a/src/status.rs
++++ b/src/status.rs
+@@ -44,6 +44,9 @@ pub enum StatusDataItemName {
+ 
+     /// The mailbox's permanent id (RFC 8474).
+     MailboxId,
++
++    /// The largest message the mailbox takes (RFC 7889).
++    AppendLimit,
+ }
+ 
+ /// Status data item.
+@@ -92,4 +95,8 @@ pub enum StatusDataItem {
+ 
+     /// The mailbox's permanent id, which a rename keeps (RFC 8474 §4.1).
+     MailboxId(ObjectId),
++
++    /// The largest message, in octets, the mailbox takes (RFC 7889 §4),
++    /// `None` where it has no limit of its own.
++    AppendLimit(Option<u64>),
+ }

@@ -1,0 +1,29 @@
+PREVIEW (RFC 8970) and SAVEDATE (RFC 8514) FETCH items (MessageDataItem::Preview, SaveDate).
+
+diff --git a/src/fetch.rs b/src/fetch.rs
+index 8e67caa..c0be8b0 100644
+--- a/src/fetch.rs
++++ b/src/fetch.rs
+@@ -421,6 +421,22 @@ pub enum MessageDataItem<'a> {
+     /// THREADID
+     /// ```
+     ThreadId(Option<ObjectId>),
++
++    /// A short preview of the message's text (RFC 8970), `NIL` where the
++    /// server has none to give now.
++    ///
++    /// ```imap
++    /// PREVIEW
++    /// ```
++    Preview(NString<'a>),
++
++    /// When the message was saved in this mailbox (RFC 8514), `None`
++    /// where the server doesn't know.
++    ///
++    /// ```imap
++    /// SAVEDATE
++    /// ```
++    SaveDate(Option<DateTime>),
+ }
+ 
+ /// A part specifier is either a part number or one of the following:

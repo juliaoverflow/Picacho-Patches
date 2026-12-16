@@ -1,0 +1,99 @@
+LIST and LSUB replies with LIST-EXTENDED's data after the name (RFC 5258 §6: CHILDINFO, OLDNAME…) parse; the data is passed over.
+
+diff --git a/src/mailbox.rs b/src/mailbox.rs
+index 34e16c3..46c5066 100644
+--- a/src/mailbox.rs
++++ b/src/mailbox.rs
+@@ -6,15 +6,14 @@ use imap_types::{
+     flag::FlagNameAttribute,
+     mailbox::{ListCharString, ListMailbox, Mailbox},
+     response::Data,
+-    utils::indicators::is_list_char,
++    utils::indicators::{is_astring_char, is_list_char},
+ };
+-#[cfg(feature = "ext_condstore_qresync")]
+-use nom::character::streaming::char;
+ use nom::{
+     branch::alt,
+     bytes::streaming::{tag, tag_no_case, take_while1},
++    character::streaming::char,
+     combinator::{map, opt, value},
+-    multi::many0,
++    multi::{many0, separated_list1},
+     sequence::{delimited, preceded, terminated, tuple},
+ };
+ 
+@@ -26,7 +25,7 @@ use crate::extensions::metadata::metadata_resp;
+ use crate::extensions::namespace::namespace_response;
+ use crate::{
+     core::{astring, nil, number, nz_number, quoted_char, string},
+-    decode::IMAPResult,
++    decode::{IMAPErrorKind, IMAPParseError, IMAPResult},
+     extensions::{
+         quota::{quota_response, quotaroot_response},
+         thread::thread_data,
+@@ -197,17 +196,63 @@ pub(crate) fn mailbox_list(
+         )),
+         sp,
+         mailbox,
++        // LIST-EXTENDED's data after the name (RFC 5258 §6), such as
++        // `("CHILDINFO" ("SUBSCRIBED"))` or `("OLDNAME" ("Old"))`: passed
++        // over, as `Data::List` has no place for it.
++        opt(preceded(sp, |input| mbox_list_extended_skip(input, 16))),
+     ));
+ 
+-    let (remaining, (mbx_list_flags, _, maybe_delimiter, _, mailbox)) = parser(input)?;
++    let (remaining, (mbx_list_flags, _, maybe_delimiter, _, mailbox, _)) = parser(input)?;
+ 
+     Ok((remaining, (mbx_list_flags, maybe_delimiter, mailbox)))
+ }
+ 
++/// ```abnf
++/// mbox-list-extended = "(" [mbox-list-extended-item *(SP mbox-list-extended-item)] ")"
++/// mbox-list-extended-item = mbox-list-extended-item-tag SP tagged-ext-val
++/// ```
++///
++/// Read as any parenthesized list of strings, atoms and lists, nested at
++/// most `remaining_recursions` deep.
++fn mbox_list_extended_skip(input: &[u8], remaining_recursions: usize) -> IMAPResult<&[u8], ()> {
++    if remaining_recursions == 0 {
++        return Err(nom::Err::Failure(IMAPParseError {
++            input,
++            kind: IMAPErrorKind::RecursionLimitExceeded,
++        }));
++    }
++    let value_skip = |input| {
++        alt((
++            |input| mbox_list_extended_skip(input, remaining_recursions - 1),
++            value((), string),
++            value((), take_while1(is_astring_char)),
++        ))(input)
++    };
++    value(
++        (),
++        delimited(char('('), opt(separated_list1(sp, value_skip)), char(')')),
++    )(input)
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn test_list_extended_data() {
++        for line in [
++            b"LIST () \"/\" \"Foo\" (\"CHILDINFO\" (\"SUBSCRIBED\"))\r\n".as_ref(),
++            b"LIST () \"/\" Foo (\"OLDNAME\" (\"Bar\"))\r\n".as_ref(),
++            b"LIST (\\Subscribed) \".\" INBOX.x (\"CHILDINFO\" (\"SUBSCRIBED\") X-OTHER 1:3)\r\n".as_ref(),
++        ] {
++            let (rest, data) = mailbox_data(line).unwrap();
++            assert_eq!(rest, b"\r\n");
++            assert!(matches!(data, Data::List { .. }));
++        }
++        let deep = alloc::format!("LIST () \"/\" x {}{}\r\n", "(".repeat(20), ")".repeat(20));
++        assert!(mailbox_data(deep.as_bytes()).is_err());
++    }
++
+     #[test]
+     fn test_mailbox() {
+         assert!(mailbox(b"\"iNbOx\"").is_ok());

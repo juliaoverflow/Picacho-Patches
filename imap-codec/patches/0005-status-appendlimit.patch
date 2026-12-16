@@ -1,0 +1,82 @@
+Parses and encodes STATUS APPENDLIMIT n or NIL (RFC 7889 §4).
+
+diff --git a/src/codec/encode.rs b/src/codec/encode.rs
+index 029d4b6..aa15e77 100644
+--- a/src/codec/encode.rs
++++ b/src/codec/encode.rs
+@@ -869,6 +869,7 @@ impl EncodeIntoContext for StatusDataItemName {
+             #[cfg(feature = "ext_condstore_qresync")]
+             Self::HighestModSeq => ctx.write_all(b"HIGHESTMODSEQ"),
+             Self::MailboxId => ctx.write_all(b"MAILBOXID"),
++            Self::AppendLimit => ctx.write_all(b"APPENDLIMIT"),
+         }
+     }
+ }
+@@ -1727,6 +1728,11 @@ impl EncodeIntoContext for StatusDataItem {
+                 id.encode_ctx(ctx)?;
+                 ctx.write_all(b")")
+             }
++            Self::AppendLimit(Some(limit)) => {
++                ctx.write_all(b"APPENDLIMIT ")?;
++                limit.encode_ctx(ctx)
++            }
++            Self::AppendLimit(None) => ctx.write_all(b"APPENDLIMIT NIL"),
+         }
+     }
+ }
+diff --git a/src/status.rs b/src/status.rs
+index 977fed2..8b1117e 100644
+--- a/src/status.rs
++++ b/src/status.rs
+@@ -13,7 +13,7 @@ use nom::{
+ #[cfg(feature = "ext_condstore_qresync")]
+ use crate::extensions::condstore_qresync::mod_sequence_valzer;
+ use crate::{
+-    core::{number, number64, nz_number},
++    core::{nil, number, number64, nz_number},
+     decode::IMAPResult,
+     extensions::objectid::objectid_status_att_val,
+ };
+@@ -43,6 +43,7 @@ pub(crate) fn status_att(input: &[u8]) -> IMAPResult<&[u8], StatusDataItemName>
+             tag_no_case(b"HIGHESTMODSEQ"),
+         ),
+         value(StatusDataItemName::MailboxId, tag_no_case(b"MAILBOXID")),
++        value(StatusDataItemName::AppendLimit, tag_no_case(b"APPENDLIMIT")),
+     ))(input)
+ }
+ 
+@@ -104,11 +105,34 @@ fn status_att_val(input: &[u8]) -> IMAPResult<&[u8], StatusDataItem> {
+             StatusDataItem::HighestModSeq,
+         ),
+         objectid_status_att_val,
++        // RFC 7889 §4: "APPENDLIMIT" SP (number64 / nil)
++        map(
++            preceded(
++                tag_no_case(b"APPENDLIMIT "),
++                alt((map(number64, Some), value(None, nil))),
++            ),
++            StatusDataItem::AppendLimit,
++        ),
+     ))(input)
+ }
+ 
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    fn test_status_appendlimit() {
++        use imap_types::status::StatusDataItem;
++        assert_eq!(
++            super::status_att_list(b"APPENDLIMIT 1024 APPENDLIMIT NIL)").unwrap(),
++            (
++                b")".as_ref(),
++                alloc::vec![
++                    StatusDataItem::AppendLimit(Some(1024)),
++                    StatusDataItem::AppendLimit(None)
++                ]
++            )
++        );
++    }
++
+     #[cfg(feature = "ext_status_size")]
+     use alloc::vec;
+     use core::num::NonZeroU32;

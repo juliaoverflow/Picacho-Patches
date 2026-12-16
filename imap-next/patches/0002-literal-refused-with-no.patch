@@ -1,0 +1,57 @@
+A command whose synchronizing literal the server refuses with a tagged NO ends as one refused with BAD does (CommandRejected, RawCommandRejected); before, it waited for a continuation that never came, and every later command waited behind it.
+
+diff --git a/src/client.rs b/src/client.rs
+index 0930a59..603510e 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -513,4 +513,26 @@ mod raw_tests {
+         }
+         needs_input(&mut client);
+     }
++
++    #[test]
++    fn a_no_instead_of_a_continuation_ends_the_command() {
++        let mut client = client();
++        client.enqueue_raw_command(Tag::unvalidated("A1"), fragments());
++        assert_eq!(output(&mut client), b"A1 X {1}\r\n");
++        needs_input(&mut client);
++        client.enqueue_input(b"A1 NO [TOOBIG] too big\r\n");
++        assert!(matches!(
++            client.next(),
++            Ok(Event::RawCommandRejected { .. })
++        ));
++        // The next command goes out.
++        client.enqueue_command(
++            Command::new(
++                Tag::unvalidated("A2"),
++                imap_codec::imap_types::command::CommandBody::Noop,
++            )
++            .unwrap(),
++        );
++        assert_eq!(output(&mut client), b"A2 NOOP\r\n");
++    }
+ }
+diff --git a/src/client_send.rs b/src/client_send.rs
+index ecefd1c..078c5b8 100644
+--- a/src/client_send.rs
++++ b/src/client_send.rs
+@@ -72,13 +72,12 @@ impl ClientSendState {
+         self.current_message = Some(match current_message {
+             CurrentMessage::Command(state) => {
+                 // Check if status matches the current command
+-                if let Status::Tagged(Tagged {
+-                    tag,
+-                    body: StatusBody { kind, .. },
+-                    ..
+-                }) = status
+-                {
+-                    if *kind == StatusKind::Bad && tag == state.command.tag() {
++                if let Status::Tagged(Tagged { tag, .. }) = status {
++                    // A server refusing the command instead of asking for its
++                    // literal completes it with NO or BAD (RFC 9051 §7.5).
++                    // Either way nothing more of it is sent; waiting for a
++                    // continuation would hold every later command back.
++                    if tag == state.command.tag() {
+                         // Terminate command because literal was rejected
+                         return Some(match state.command {
+                             SentCommand::Typed(command) => ClientSendTermination::LiteralRejected {
