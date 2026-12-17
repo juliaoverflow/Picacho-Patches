@@ -5,6 +5,10 @@ Third-party crates that [Picacho](https://github.com/pinaltech/Picacho) (and
 with small patches, pulled in through Cargo's `[patch.crates-io]` (gpui-mobile,
 which crates.io doesn't carry, as a Git dependency).
 
+Third-party crates only. PinalTech's own libraries (`safe_email_bridge`,
+`protected_email_bridge`) are changed in their own repository, never
+patched here.
+
 | Software | Patches |
 | --- | --- |
 | [blitz-dom](blitz-dom) 0.3.0-beta.7 | Tables restacked for narrow screens; text selection hit where it is painted; blocks in tables; email legacy attributes; media device pixel ratio; reduced motion and contrast preferences; SVG images stay inside; inline SVG text stays text, and an SVG's pictures share a pixel budget |
@@ -27,7 +31,6 @@ which crates.io doesn't carry, as a Git dependency).
 | [mail-auth](mail-auth) 0.17.2 | Authentication-Results entries for methods the crate doesn't build (Picacho Server's `bimi`), also in ARC seals |
 | [native-tls](native-tls) 0.2.18 | The negotiated TLS version and cipher suite (`negotiated_protocol`, `negotiated_cipher`) |
 | [reqwest](reqwest) 0.13.5 | The negotiated TLS version and cipher suite in `TlsInfo` with native-tls; Extended CONNECT (RFC 8441) and blocking upgrades |
-| [safe_email_bridge](safe_email_bridge) `c4b573c` | Builds outside its workspace; Drive uploads streamed a blob at a time; share links written and read as Tuta's web app does, and read back by their owner; received invitations read in bounded pages and one by id |
 | [schannel](schannel) 0.1.31 | The negotiated protocol and cipher suite, for native-tls |
 | [stylo_derive](stylo_derive) 0.25.0 | ToCss explicit error type |
 | [wasm_thread](wasm_thread) 0.3.3 | No `eval` (strict content security policies) |

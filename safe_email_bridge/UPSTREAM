@@ -1,4 +1,0 @@
-url=https://github.com/pinaltech/Protected-Email-Bridge
-commit=c4b573c1fdc9bf2c4187e864a46a0ea5ef5e76dc
-subdir=crates/safe_email_bridge
-paths=Cargo.toml src README.md
