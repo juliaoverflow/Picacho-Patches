@@ -34,6 +34,24 @@ impl fmt::Debug for Response {
 }
 
 impl Response {
+    /// Picacho patch 0002: the connection this response switched to (a
+    /// `101 Switching Protocols` on HTTP/1.1, or a `2xx` to an Extended
+    /// CONNECT on HTTP/2, RFC 8441), as a blocking stream. Waits at most the
+    /// request's timeout for it.
+    pub fn upgrade(self) -> crate::Result<super::Upgraded> {
+        let Response {
+            inner,
+            timeout,
+            _thread_handle,
+            ..
+        } = self;
+        let upgraded = wait::timeout(inner.upgrade(), timeout).map_err(|e| match e {
+            wait::Waited::TimedOut(e) => crate::error::upgrade(e),
+            wait::Waited::Inner(e) => e,
+        })?;
+        Ok(super::Upgraded::new(upgraded, _thread_handle))
+    }
+
     pub(crate) fn new(
         res: async_impl::Response,
         timeout: Option<Duration>,

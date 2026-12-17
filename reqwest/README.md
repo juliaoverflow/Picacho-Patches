@@ -28,6 +28,24 @@ as it does for IMAP, POP3, SMTP and ManageSieve; and Protected Email Bridge's
 Remove this patch when Picacho moves to an upstream release whose native-tls
 backend reports the version and cipher suite.
 
+### 0002 Extended CONNECT
+
+`RequestBuilder::extended_connect(protocol)` (async and blocking, with the
+`http2` feature) makes a `CONNECT` an Extended CONNECT (RFC 8441 §4): its
+`:protocol` pseudo-header goes to hyper as `hyper::ext::Protocol`, which
+upstream's client never hands on from a request. `blocking::Response::upgrade`
+gives the stream the response switched to (a `2xx` to an Extended CONNECT on
+HTTP/2, or a `101` on HTTP/1.1) as a `blocking::Upgraded`: `Read` and `Write`,
+with `set_read_timeout` and `set_write_timeout`, driven by the client's own
+runtime as a blocking response's body is.
+
+Picacho opens its JMAP WebSocket (RFC 8887) this way, as a stream of the
+HTTP/2 connection its method calls, downloads and event stream already use,
+so they share one connection with the same certificate checks and proxy.
+
+Remove this patch when upstream reqwest passes `ext::Protocol` through and has
+a blocking upgrade.
+
 ## Upgrading
 
 ```sh

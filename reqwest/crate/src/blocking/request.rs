@@ -432,6 +432,19 @@ impl RequestBuilder {
         self
     }
 
+    /// Picacho patch 0002: makes this an Extended CONNECT (RFC 8441 §4)
+    /// for `protocol` (`websocket`): sent with the `:protocol` pseudo-header
+    /// on an HTTP/2 connection. Use it with `Method::CONNECT` and
+    /// `Version::HTTP_2`, and take the stream with `Response::upgrade`.
+    #[cfg(feature = "http2")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
+    pub fn extended_connect(mut self, protocol: &str) -> RequestBuilder {
+        if let Ok(ref mut req) = self.request {
+            req.inner.set_extended_connect(protocol);
+        }
+        self
+    }
+
     /// Send a form body.
     ///
     /// Sets the body to the url encoded serialization of the passed value,

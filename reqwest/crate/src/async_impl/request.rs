@@ -103,6 +103,14 @@ impl Request {
         &mut self.body
     }
 
+    /// Picacho patch 0002: makes this an Extended CONNECT for `protocol`
+    /// (see `RequestBuilder::extended_connect`).
+    #[cfg(feature = "http2")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
+    pub fn set_extended_connect(&mut self, protocol: &str) {
+        self.extensions.insert(ExtendedConnect(protocol.to_owned()));
+    }
+
     /// Get the extensions.
     #[inline]
     pub(crate) fn extensions(&self) -> &Extensions {
@@ -389,6 +397,20 @@ impl RequestBuilder {
     pub fn version(mut self, version: Version) -> RequestBuilder {
         if let Ok(ref mut req) = self.request {
             req.version = version;
+        }
+        self
+    }
+
+    /// Picacho patch 0002: makes this an Extended CONNECT (RFC 8441 §4)
+    /// for `protocol` (`websocket`): sent with the `:protocol` pseudo-header
+    /// on an HTTP/2 connection. Use it with `Method::CONNECT` and
+    /// `Version::HTTP_2`, and take the stream with `Response::upgrade`.
+    #[cfg(feature = "http2")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
+    pub fn extended_connect(mut self, protocol: &str) -> RequestBuilder {
+        if let Ok(ref mut req) = self.request {
+            req.extensions_mut()
+                .insert(ExtendedConnect(protocol.to_owned()));
         }
         self
     }
@@ -1149,3 +1171,9 @@ mod tests {
     }
     */
 }
+
+/// Picacho patch 0002: the `:protocol` an Extended CONNECT names (RFC 8441
+/// §4), handed to hyper as its `ext::Protocol` when the request is sent.
+#[cfg(feature = "http2")]
+#[derive(Clone, Debug)]
+pub(crate) struct ExtendedConnect(pub(crate) String);

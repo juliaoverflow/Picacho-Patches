@@ -1,0 +1,116 @@
+The workspace's package fields and dependency versions written into the crate's own manifest, so it builds outside its workspace.
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 5ea1437..f56a999 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,56 +1,56 @@
+ [package]
+ name = "safe_email_bridge"
+-version.workspace = true
+-edition.workspace = true
+-rust-version.workspace = true
+-license.workspace = true
++version = "0.1.0"
++edition = "2024"
++rust-version = "1.98"
++license = "MIT"
+ description = "Client library for the end-to-end encrypted mail, calendar, contacts and file-storage service in SPECIFICATION_SAFE.md."
+ publish = false
+ 
+ [dependencies]
+-aes.workspace = true
+-argon2.workspace = true
+-base64.workspace = true
+-bcrypt.workspace = true
+-blake3.workspace = true
+-chrono.workspace = true
+-chrono-tz.workspace = true
+-cbc.workspace = true
+-ctr.workspace = true
+-curve25519-dalek.workspace = true
+-ed25519-dalek.workspace = true
+-futures.workspace = true
+-hkdf.workspace = true
+-hmac.workspace = true
+-httpdate.workspace = true
+-lz4_flex.workspace = true
+-ml-kem.workspace = true
+-num-bigint.workspace = true
+-percent-encoding.workspace = true
+-rand.workspace = true
+-regex.workspace = true
+-reqwest-ring.workspace = true
+-rsa.workspace = true
+-rustls-platform-verifier.workspace = true
+-rustls-ring.workspace = true
+-serde.workspace = true
+-serde_json.workspace = true
+-sha1.workspace = true
+-sha2.workspace = true
+-subtle.workspace = true
+-thiserror.workspace = true
+-tokio.workspace = true
+-tokio-tungstenite.workspace = true
+-aes-gcm.workspace = true
+-encoding_rs.workspace = true
+-hex.workspace = true
+-mail-parser.workspace = true
+-quoted_printable.workspace = true
+-rcgen-ring.workspace = true
+-tokio-rustls-ring.workspace = true
+-tracing.workspace = true
+-uuid.workspace = true
+-zeroize.workspace = true
++aes = "0.9.4"
++argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
++base64 = "0.23.1"
++bcrypt = "0.19.3"
++blake3 = "1.8.9"
++chrono = "0.4.46"
++chrono-tz = "0.10.4"
++cbc = { version = "0.2.1", features = ["alloc"] }
++ctr = "0.10.1"
++curve25519-dalek = "5.1"
++ed25519-dalek = "3.0.0"
++futures = "0.3.34"
++hkdf = "0.13"
++hmac = "0.13"
++httpdate = "1.0.4"
++lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
++ml-kem = { version = "0.2.3", features = ["deterministic"] }
++num-bigint = "0.5.1"
++percent-encoding = "2.3.2"
++rand = "0.10.5"
++regex = "1.13.2"
++reqwest-ring = { package = "reqwest", version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2"] }
++rsa = { version = "0.10.0", default-features = false, features = ["std"] }
++rustls-platform-verifier = "0.7.1"
++rustls-ring = { package = "rustls", version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
++serde = { version = "1.0.230", features = ["derive"] }
++serde_json = "1.0.157"
++sha1 = "0.11"
++sha2 = "0.11.3"
++subtle = "2.6.1"
++thiserror = "2.0.21"
++tokio = { version = "1.54.2", features = ["full"] }
++tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "__rustls-tls"] }
++aes-gcm = "0.11.1"
++encoding_rs = "0.8.44"
++hex = "0.4.3"
++mail-parser = "1.0.6"
++quoted_printable = "0.5.2"
++rcgen-ring = { package = "rcgen", version = "0.14.12", default-features = false, features = ["ring", "pem"] }
++tokio-rustls-ring = { package = "tokio-rustls", version = "0.26.6", default-features = false, features = ["logging", "tls12", "ring"] }
++tracing = "0.1.45"
++uuid = { version = "1.29.3", features = ["v4"] }
++zeroize = "1.9.2"
+ 
+ [features]
+ # TLS through rustls's aws-lc provider, which prefers the hybrid post-quantum
+@@ -62,4 +62,4 @@ tls-cipher = []
+ aws-lc = ["rustls-ring/aws_lc_rs", "rustls-ring/prefer-post-quantum", "tokio-rustls-ring/aws_lc_rs"]
+ 
+ [dev-dependencies]
+-tokio = { workspace = true, features = ["test-util"] }
++tokio = { version = "1.54.2", features = ["full", "test-util"] }

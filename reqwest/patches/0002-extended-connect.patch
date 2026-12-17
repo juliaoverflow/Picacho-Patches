@@ -1,0 +1,235 @@
+Picacho patch 0002: Extended CONNECT (RFC 8441) and blocking upgrades. A request builder's extended_connect(protocol) sends the :protocol pseudo-header (hyper's ext::Protocol, which reqwest otherwise never hands on) on an HTTP/2 connection, and blocking::Response::upgrade gives the stream a 2xx to it (or a 101 on HTTP/1.1) switched to, as a blocking Read + Write with read and write timeouts, driven by the client's own runtime. For Picacho's JMAP WebSocket (RFC 8887) as a stream of the HTTP/2 connection its other requests use.
+
+diff --git a/src/async_impl/client.rs b/src/async_impl/client.rs
+index 20ca85b..241c68a 100644
+--- a/src/async_impl/client.rs
++++ b/src/async_impl/client.rs
+@@ -2662,6 +2662,12 @@ impl Client {
+             _ => {
+                 let mut req = builder.body(body).expect("valid request parts");
+                 *req.headers_mut() = headers.clone();
++                // Picacho patch 0002: an Extended CONNECT's `:protocol`.
++                #[cfg(feature = "http2")]
++                if let Some(protocol) = extensions.get::<super::request::ExtendedConnect>() {
++                    req.extensions_mut()
++                        .insert(hyper::ext::Protocol::from(protocol.0.as_str()));
++                }
+                 let mut hyper = self.inner.hyper.clone();
+                 ResponseFuture::Default(hyper.call(req))
+             }
+diff --git a/src/async_impl/request.rs b/src/async_impl/request.rs
+index 4e9c57e..9844a66 100644
+--- a/src/async_impl/request.rs
++++ b/src/async_impl/request.rs
+@@ -103,6 +103,14 @@ impl Request {
+         &mut self.body
+     }
+ 
++    /// Picacho patch 0002: makes this an Extended CONNECT for `protocol`
++    /// (see `RequestBuilder::extended_connect`).
++    #[cfg(feature = "http2")]
++    #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
++    pub fn set_extended_connect(&mut self, protocol: &str) {
++        self.extensions.insert(ExtendedConnect(protocol.to_owned()));
++    }
++
+     /// Get the extensions.
+     #[inline]
+     pub(crate) fn extensions(&self) -> &Extensions {
+@@ -393,6 +401,20 @@ impl RequestBuilder {
+         self
+     }
+ 
++    /// Picacho patch 0002: makes this an Extended CONNECT (RFC 8441 §4)
++    /// for `protocol` (`websocket`): sent with the `:protocol` pseudo-header
++    /// on an HTTP/2 connection. Use it with `Method::CONNECT` and
++    /// `Version::HTTP_2`, and take the stream with `Response::upgrade`.
++    #[cfg(feature = "http2")]
++    #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
++    pub fn extended_connect(mut self, protocol: &str) -> RequestBuilder {
++        if let Ok(ref mut req) = self.request {
++            req.extensions_mut()
++                .insert(ExtendedConnect(protocol.to_owned()));
++        }
++        self
++    }
++
+     /// Send a form body.
+     ///
+     /// Sets the body to the url encoded serialization of the passed value,
+@@ -1149,3 +1171,9 @@ mod tests {
+     }
+     */
+ }
++
++/// Picacho patch 0002: the `:protocol` an Extended CONNECT names (RFC 8441
++/// §4), handed to hyper as its `ext::Protocol` when the request is sent.
++#[cfg(feature = "http2")]
++#[derive(Clone, Debug)]
++pub(crate) struct ExtendedConnect(pub(crate) String);
+diff --git a/src/blocking/mod.rs b/src/blocking/mod.rs
+index 76ced8f..4622e1d 100644
+--- a/src/blocking/mod.rs
++++ b/src/blocking/mod.rs
+@@ -69,12 +69,14 @@ mod client;
+ pub mod multipart;
+ mod request;
+ mod response;
++mod upgrade;
+ mod wait;
+ 
+ pub use self::body::Body;
+ pub use self::client::{Client, ClientBuilder};
+ pub use self::request::{Request, RequestBuilder};
+ pub use self::response::Response;
++pub use self::upgrade::Upgraded;
+ 
+ /// Shortcut method to quickly make a *blocking* `GET` request.
+ ///
+diff --git a/src/blocking/request.rs b/src/blocking/request.rs
+index c76ebbd..593161e 100644
+--- a/src/blocking/request.rs
++++ b/src/blocking/request.rs
+@@ -432,6 +432,19 @@ impl RequestBuilder {
+         self
+     }
+ 
++    /// Picacho patch 0002: makes this an Extended CONNECT (RFC 8441 §4)
++    /// for `protocol` (`websocket`): sent with the `:protocol` pseudo-header
++    /// on an HTTP/2 connection. Use it with `Method::CONNECT` and
++    /// `Version::HTTP_2`, and take the stream with `Response::upgrade`.
++    #[cfg(feature = "http2")]
++    #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
++    pub fn extended_connect(mut self, protocol: &str) -> RequestBuilder {
++        if let Ok(ref mut req) = self.request {
++            req.inner.set_extended_connect(protocol);
++        }
++        self
++    }
++
+     /// Send a form body.
+     ///
+     /// Sets the body to the url encoded serialization of the passed value,
+diff --git a/src/blocking/response.rs b/src/blocking/response.rs
+index 19fb7fe..08e961b 100644
+--- a/src/blocking/response.rs
++++ b/src/blocking/response.rs
+@@ -34,6 +34,24 @@ impl fmt::Debug for Response {
+ }
+ 
+ impl Response {
++    /// Picacho patch 0002: the connection this response switched to (a
++    /// `101 Switching Protocols` on HTTP/1.1, or a `2xx` to an Extended
++    /// CONNECT on HTTP/2, RFC 8441), as a blocking stream. Waits at most the
++    /// request's timeout for it.
++    pub fn upgrade(self) -> crate::Result<super::Upgraded> {
++        let Response {
++            inner,
++            timeout,
++            _thread_handle,
++            ..
++        } = self;
++        let upgraded = wait::timeout(inner.upgrade(), timeout).map_err(|e| match e {
++            wait::Waited::TimedOut(e) => crate::error::upgrade(e),
++            wait::Waited::Inner(e) => e,
++        })?;
++        Ok(super::Upgraded::new(upgraded, _thread_handle))
++    }
++
+     pub(crate) fn new(
+         res: async_impl::Response,
+         timeout: Option<Duration>,
+diff --git a/src/blocking/upgrade.rs b/src/blocking/upgrade.rs
+new file mode 100644
+index 0000000..0586ad7
+--- /dev/null
++++ b/src/blocking/upgrade.rs
+@@ -0,0 +1,88 @@
++//! Picacho patch 0002: an upgraded connection, read and written blocking.
++use std::fmt;
++use std::io::{self, Read, Write};
++use std::pin::Pin;
++use std::task::Poll;
++use std::time::Duration;
++
++use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
++
++use super::client::KeepCoreThreadAlive;
++use super::wait;
++use crate::async_impl;
++
++/// An upgraded HTTP connection (`Response::upgrade`): a WebSocket's, or
++/// another protocol's, read and written as a blocking stream. The client's
++/// runtime drives it, and is kept running while this is.
++pub struct Upgraded {
++    inner: async_impl::Upgraded,
++    read_timeout: Option<Duration>,
++    write_timeout: Option<Duration>,
++    _thread_handle: KeepCoreThreadAlive,
++}
++
++impl Upgraded {
++    pub(crate) fn new(inner: async_impl::Upgraded, thread: KeepCoreThreadAlive) -> Self {
++        Upgraded {
++            inner,
++            read_timeout: None,
++            write_timeout: None,
++            _thread_handle: thread,
++        }
++    }
++
++    /// How long a read waits for data before it fails with
++    /// `ErrorKind::TimedOut` (nothing having been read); `None` waits on.
++    pub fn set_read_timeout(&mut self, timeout: Option<Duration>) {
++        self.read_timeout = timeout;
++    }
++
++    /// How long a write or flush waits for room before it fails with
++    /// `ErrorKind::TimedOut`; `None` waits on.
++    pub fn set_write_timeout(&mut self, timeout: Option<Duration>) {
++        self.write_timeout = timeout;
++    }
++}
++
++fn waited(e: wait::Waited<io::Error>) -> io::Error {
++    match e {
++        wait::Waited::TimedOut(_) => io::ErrorKind::TimedOut.into(),
++        wait::Waited::Inner(e) => e,
++    }
++}
++
++impl Read for Upgraded {
++    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
++        let inner = &mut self.inner;
++        // A read still pending when the time is up has taken nothing.
++        let read = futures_util::future::poll_fn(|cx| {
++            let mut out = ReadBuf::new(buf);
++            match Pin::new(&mut *inner).poll_read(cx, &mut out) {
++                Poll::Ready(Ok(())) => Poll::Ready(Ok(out.filled().len())),
++                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
++                Poll::Pending => Poll::Pending,
++            }
++        });
++        wait::timeout(read, self.read_timeout).map_err(waited)
++    }
++}
++
++impl Write for Upgraded {
++    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
++        let inner = &mut self.inner;
++        let write = futures_util::future::poll_fn(|cx| Pin::new(&mut *inner).poll_write(cx, buf));
++        wait::timeout(write, self.write_timeout).map_err(waited)
++    }
++
++    fn flush(&mut self) -> io::Result<()> {
++        let inner = &mut self.inner;
++        let flush = futures_util::future::poll_fn(|cx| Pin::new(&mut *inner).poll_flush(cx));
++        wait::timeout(flush, self.write_timeout).map_err(waited)
++    }
++}
++
++impl fmt::Debug for Upgraded {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("Upgraded").finish()
++    }
++}

@@ -2662,6 +2662,12 @@ impl Client {
             _ => {
                 let mut req = builder.body(body).expect("valid request parts");
                 *req.headers_mut() = headers.clone();
+                // Picacho patch 0002: an Extended CONNECT's `:protocol`.
+                #[cfg(feature = "http2")]
+                if let Some(protocol) = extensions.get::<super::request::ExtendedConnect>() {
+                    req.extensions_mut()
+                        .insert(hyper::ext::Protocol::from(protocol.0.as_str()));
+                }
                 let mut hyper = self.inner.hyper.clone();
                 ResponseFuture::Default(hyper.call(req))
             }

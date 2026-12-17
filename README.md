@@ -26,7 +26,8 @@ which crates.io doesn't carry, as a Git dependency).
 | [imap-types](imap-types) 2.0.0-alpha.8 | The types for imap-codec's patches: Gmail FETCH items, object ids, PREVIEW, SAVEDATE, ANNOTATION, STATUS APPENDLIMIT, BINARY's origin |
 | [mail-auth](mail-auth) 0.17.2 | Authentication-Results entries for methods the crate doesn't build (Picacho Server's `bimi`), also in ARC seals |
 | [native-tls](native-tls) 0.2.18 | The negotiated TLS version and cipher suite (`negotiated_protocol`, `negotiated_cipher`) |
-| [reqwest](reqwest) 0.13.5 | The negotiated TLS version and cipher suite in `TlsInfo` with native-tls |
+| [reqwest](reqwest) 0.13.5 | The negotiated TLS version and cipher suite in `TlsInfo` with native-tls; Extended CONNECT (RFC 8441) and blocking upgrades |
+| [safe_email_bridge](safe_email_bridge) `c4b573c` | Builds outside its workspace; Drive uploads streamed a blob at a time; share links written and read as Tuta's web app does, and read back by their owner; received invitations read in bounded pages and one by id |
 | [schannel](schannel) 0.1.31 | The negotiated protocol and cipher suite, for native-tls |
 | [stylo_derive](stylo_derive) 0.25.0 | ToCss explicit error type |
 | [wasm_thread](wasm_thread) 0.3.3 | No `eval` (strict content security policies) |
