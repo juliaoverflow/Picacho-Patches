@@ -1,6 +1,6 @@
 # gpui-base
 
-Upstream: [`gpui-base`](https://crates.io/crates/gpui-base) 0.13.0, from
+Upstream: [`gpui-base`](https://crates.io/crates/gpui-base) 1.0.0, from
 [longbridge/gpui-kit](https://github.com/longbridge/gpui-kit).
 License: Apache-2.0 (`LICENSE-APACHE`). Copyright belongs to Longbridge and the
 gpui-kit authors.
@@ -13,12 +13,12 @@ gpui-kit authors.
 
 `arrows_mirrored` in `src/input/base/movement.rs`. Upstream mirrored Left
 and Right by its global `LayoutDirection` alone, which Picacho leaves left
-to right (GPUI mirrors its windows, `gpui-pre` 0002). They now follow the
-direction of the line the caret is on, by its first strong character (its
+to right (GPUI mirrors its windows, `gpui` 0002). They now follow the
+direction of the line the active caret is on, by its first strong character (its
 first 4,096 characters read), so they move the way they point in Hebrew
 text in a left-to-right window and in English text in a right-to-left one;
 a line without letters takes the layout's direction (the global one, or the
-window's: `App::layout_direction`, from `gpui-pre` 0002, which this patch
+window's: `App::layout_direction`, from `gpui` 0002, which this patch
 needs). Code editors stay left to right.
 
 Remove when upstream follows the text's direction.

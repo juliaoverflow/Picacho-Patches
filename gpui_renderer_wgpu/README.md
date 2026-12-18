@@ -1,0 +1,51 @@
+# gpui_renderer_wgpu
+
+Upstream: [`gpui_renderer_wgpu`](https://crates.io/crates/gpui_renderer_wgpu)
+0.3.0, GPUI's wgpu renderer, from
+[zed-industries/gpui](https://github.com/zed-industries/gpui).
+License: Apache-2.0 (`LICENSE-APACHE`). Copyright belongs to Zed Industries
+and the gpui authors.
+
+`crate/` is the crates.io release with `patches/` applied in order.
+
+## Patches
+
+### 0001 Backdrop blur
+
+Draws `gpui` 0001's `BackdropBlur` (`src/backdrop_blur.rs`,
+`src/backdrop_blur.wgsl`). At each blur the main render pass ends; the
+region, widened by the blur's reach, is copied out of the frame, scaled down
+by a power of two that keeps the Gaussian within a few dozen taps, blurred
+horizontally then vertically, and drawn back scaled up, clipped to its
+rounded rectangle; the main pass then resumes over it. Pipelines and
+textures are made when a frame first has a blur (on wgpu 31, with no
+`texture_binding_view_dimension`).
+
+The renderer draws every opaque rectangle first, front to back
+with depths, and the rest of the frame tested against them. A rectangle
+painted over a blur would then be in the frame before the blur and blurred
+with it, so the opaque pass draws only the rectangles before the first blur,
+and at each blur the resumed pass clears the depths and draws those up to
+the next.
+
+A benchmark's GPU queries (`bench-support`) measure each part
+of the main pass; the blur's own passes aren't measured.
+
+The window surface is configured with `COPY_SRC` where it supports it
+(`surface_configuration`); without it, blurs are left out. `render_frame`
+takes the frame's texture for the copy. The headless renderer's target
+already allowed copies.
+
+Tests (`wgpu_renderer.rs`, headless): content below a blur mixes across an
+edge while what is drawn after it stays sharp; a scaled-down blur keeps to
+its rounded rectangle.
+
+Remove with `gpui` 0001.
+
+## Upgrading
+
+```sh
+scripts/vendor.sh rebuild gpui_renderer_wgpu <version>
+```
+
+Keep it in step with `gpui`.

@@ -329,7 +329,10 @@ impl<M: InputModeKind> InputBaseState<M> {
         if self.is_code_editor() {
             return false;
         }
-        let row = self.text.offset_to_point(self.cursor()).row;
+        let row = self
+            .text
+            .offset_to_point(self.active_selection().cursor_offset())
+            .row;
         let line: String = self
             .text
             .slice_line(row)

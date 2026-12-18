@@ -1,0 +1,174 @@
+# gpui
+
+Upstream: [`gpui`](https://crates.io/crates/gpui) 0.3.0, from
+[zed-industries/gpui](https://github.com/zed-industries/gpui).
+The patches were carried over from `gpui-pre` 0.3.16, the snapshot of Zed's
+`gpui` crate Picacho used before.
+License: Apache-2.0 (`LICENSE-APACHE`). Copyright belongs to Zed Industries
+and the gpui authors.
+
+`crate/` is the crates.io release with `patches/` applied in order.
+
+## Patches
+
+### 0001 Backdrop blur
+
+A new scene primitive, `BackdropBlur`, and `Window::paint_backdrop_blur`,
+which blurs what was painted before it within a rounded rectangle, as CSS's
+`backdrop-filter: blur()` does. Picacho covers its window with it while it
+closes.
+
+`src/scene.rs`: blurs are kept in `Scene::backdrop_blurs`, sorted by draw
+order like the other primitives, and replayed with cached views. A blur's
+kind comes first, so what is painted over a blur shares its order and is
+drawn after it. A layer holding a blur is inserted in parts around it, as
+upstream does for native views, since a layer's primitives otherwise share
+one order and the blur would take in what the layer paints after it. The batch
+iterator stops batches at each blur's order but yields no batch for it, so
+`PrimitiveBatch` is unchanged and renderers that know nothing of blurs (Metal,
+DirectX) keep compiling and simply leave them out. A renderer that draws them
+places each before the first batch of a greater or equal order
+(`Scene::batch_order`). `src/window.rs`: `paint_backdrop_blur`.
+
+Drawn by `gpui_renderer_wgpu` 0001 (Linux, and the BSDs).
+
+Remove when upstream has a backdrop blur.
+
+### 0002 Right-to-left layouts and bidirectional text
+
+Picacho lays its whole interface out mirrored for Arabic, Hebrew, Persian
+and Urdu. Upstream has no notion of direction: Taffy places every child
+from its parent's left, and text was wrapped in the order it was laid out
+for display, so a wrapped right-to-left paragraph showed its last words
+first.
+
+Layout. `LayoutDirection` (`src/style.rs`): `App::set_layout_direction`
+sets every window's (`src/app.rs`), `Styled::layout_direction` (with
+`layout_ltr`, `layout_rtl`) an element's and its descendants'
+(`Style::layout_direction`). `TaffyLayoutEngine::layout_bounds`
+(`src/taffy.rs`) mirrors each child within a right-to-left parent's border
+box as absolute origins are computed (`parent_width - x - width`), so a
+whole subtree is the mirror image of its left-to-right layout: flex order,
+padding, margins, gaps and absolute insets reversed, sizes unchanged. A
+node's direction is its style's, else its parent's, else (a node laid out
+on its own: a window's root, a list's item, a deferred element) the one it
+is drawn in, which `Window` keeps on a stack (`layout_direction`,
+`with_layout_direction`, restored for deferred draws). Nothing is kept
+while no element is right to left. Taffy's nodes outlive a frame;
+the directions their styles chose are still recorded each frame they're
+requested, and dropped with the frame's absolute bounds. `Interactivity`
+pushes an element's
+direction for its prepaint and paint and, right to left, paints its style
+mirrored (`Style::mirror_horizontally`: borders, corner radii, shadow
+offsets, gradient angles). `Window::text_style` aligns text as laid out:
+left (the default) is the line's start, on the right in a right-to-left
+layout; `Text` keeps that alignment for hit testing too
+(`TextLayout::index_for_position` and `position_for_index` now follow
+centered and right-aligned rows, through `WrappedLineLayout`'s
+`aligned_index_for_position` and `aligned_position_for_index`). A
+scroll offset counts from the content's start, its right edge right to
+left (`mirror_scroll_offset`: wheel deltas, `scroll_to_item` and
+`uniform_list` follow). `Anchored` places a right-to-left element as the
+mirror image of where it would go (anchor corners and offsets flipped,
+where it is laid out and positions relative to it taken from its right).
+`Svg::mirror_in_rtl` draws an icon that points the way text reads
+mirrored, its transformation with it (`Transformation::mirrored`).
+
+Text. `LineLayoutCache::layout_wrapped_line` (`src/text_system/
+line_layout.rs`) wraps a line with right-to-left text in the text's order
+(`wrap_bidi`: by each character's width in the line laid out whole, at the
+line's break opportunities, spaces hanging), then lays each row out on its
+own with a mark of the paragraph's direction in front (RLM or LRM, its
+glyph removed), so the platform reorders it for display; the rows' glyphs
+follow one another in the unwrapped layout, as a wrapped line's do, and
+`WrappedLineLayout::rows` (with the private `BidiRows`) says where each
+starts in the text. Carets in visually ordered text (`BidiCarets`):
+`LineLayout::x_for_index` and `closest_index_for_x`, and wrapped lines'
+positions, put a character's leading edge on its right in right-to-left
+runs. Glyphs of bidirectional formatting characters (isolates, embeddings,
+marks) are removed with the space they took (`remove_bidi_controls`, in
+time linear but for sorting): some fonts drew them as boxes. A
+right-to-left line's glyphs are put left to right
+(`sort_glyphs_left_to_right`), and painting decorations no longer assumes
+glyphs in the text's order (`paint_line`, `paint_line_background`).
+
+Tests in `src/elements/layout_direction_tests.rs` and
+`src/text_system/line_layout.rs` (a text system laying characters out with
+`unicode-bidi`, added as a dependency, with its line in `Cargo.lock`).
+
+Remove when upstream has layout directions and wraps bidirectional text in
+logical order.
+
+### 0003 Nested synthetic accessibility nodes; test windows as a screen reader
+
+An element's synthetic accessibility children (`a11y_synthetic_children`)
+could only be a flat list of leaves under its node. Picacho's HTML reader
+paints each email into strips and gives screen readers the email's
+structure as synthetic nodes: headings, paragraphs with their links, lists
+of items, tables of rows and cells, which nest.
+
+`src/window/a11y.rs`: `A11ySubtreeBuilder::push_child_of(parent, id, node)`
+appends a synthetic node as the last child of the element's node or of a
+synthetic node the same builder pushed earlier (parents before children);
+any other parent is refused (`false`, and a debug assertion). The builder
+remembers where each node it pushed sits in the frame's node list
+(`pushed`), so nesting costs a lookup, and `A11yNodeBuilder::push_nested_leaf`
+adds the child to that finished node. Tests: `synthetic_children_nest`,
+`synthetic_children_nest_only_under_their_own` (the crate's own tests don't
+build outside Zed's workspace; Picacho's test of its reader exercises them).
+
+`src/platform/test/window.rs`, `src/app/test_context.rs`: upstream's test windows keep the accessibility callbacks GPUI gives them
+and a test can connect a screen reader
+(`VisualTestContext::simulate_accessibility_activation`), then see the
+window's accessibility tree (`Window::debug_a11y_tree_json`). This patch
+lets it act as one too: `VisualTestContext::simulate_a11y_deactivation` and
+`simulate_a11y_action` (with the `TestWindow` methods behind them), which
+call the kept callbacks as upstream's activation does.
+
+Remove when upstream nests synthetic children and its test windows can
+disconnect a screen reader and take its actions.
+
+### 0004 Live regions
+
+Upstream's elements could set most of an AccessKit node's properties
+(`aria_label`, `aria_value`, …) but not `live`, so nothing a GPUI app
+showed on its own (a notice, a sync's progress, an error) reached a screen
+reader unless focus moved to it. Picacho announces those through live
+regions.
+
+`src/elements/div.rs`: `StatefulInteractiveElement::aria_live`
+(`accesskit::Live`), `aria_atomic` and `aria_busy`, kept in
+`AriaProperties` and written by `Interactivity::write_a11y_info`
+(`set_live`; `set_live_atomic`/`clear_live_atomic`;
+`set_busy`/`clear_busy`). `src/window/a11y/debug.rs`: the tree's JSON
+(`Window::debug_a11y_tree_json`) shows `live`, `atomic` and `busy`.
+`src/gpui.rs` re-exports `accesskit::Live` beside `Role`. AccessKit's adapters do the rest: a live node
+added with a name, or whose name changes, raises macOS's announcement
+notification, UIA's `LiveRegionChanged` or AT-SPI's `Announcement`. Tests:
+`test_live_region_builders_write_live_atomic_and_busy`,
+`test_elements_without_live_settings_leave_them_unset` (built in Zed's
+workspace, as 0003's; Picacho's `display::announce` tests read the live
+regions from a test window's accessibility tree).
+
+Remove when upstream's elements can set `live`.
+
+### 0005 Roboto in the fallback stack
+
+`TextSystem::new` (`src/text_system.rs`): Roboto, Android's system font,
+ends the fallback stack. A family not installed resolves through that
+stack, and GPUI panics when none of it is installed either: none of
+upstream's desktop families ships with Android, so the first lookup of a
+missing family (gpui-component's probe of the default monospace font
+included) brought Picacho down at start.
+
+Remove when upstream's stack has a family Android ships, or platforms set
+their own fallbacks.
+
+## Upgrading
+
+```sh
+scripts/vendor.sh rebuild gpui <version>
+```
+
+Keep it in step with `gpui_renderer_wgpu` and `gpui_platform_windows`, then update the version above and in
+Picacho's `Cargo.toml`.

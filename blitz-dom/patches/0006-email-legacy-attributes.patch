@@ -1,46 +1,8 @@
 diff --git a/src/stylo/presentational_hints.rs b/src/stylo/presentational_hints.rs
-index 62fb21e..50e2dec 100644
+index 0278c97..778fb8c 100644
 --- a/src/stylo/presentational_hints.rs
 +++ b/src/stylo/presentational_hints.rs
-@@ -6,7 +6,6 @@ use markup5ever::{local_name, ns};
- use selectors::sink::Push;
- use style::Atom;
- use style::applicable_declarations::ApplicableDeclarationBlock;
--use style::color::AbsoluteColor;
- use style::properties::{Importance, PropertyDeclaration, PropertyDeclarationBlock};
- use style::rule_tree::{CascadeLevel, CascadeOrigin, StyleSourceBorrow};
- use style::servo_arc::Arc as ServoArc;
-@@ -129,29 +128,6 @@ fn compute_presentational_hints(node: &Node, elem: &ElementData) -> Presentation
- 
-     let mut hints = Hints(PropertyDeclarationBlock::new());
- 
--    fn parse_color_attr(value: &str) -> Option<(u8, u8, u8, f32)> {
--        if !value.starts_with('#') {
--            return None;
--        }
--
--        let value = &value[1..];
--        if value.len() == 3 {
--            let r = u8::from_str_radix(&value[0..1], 16).ok()?;
--            let g = u8::from_str_radix(&value[1..2], 16).ok()?;
--            let b = u8::from_str_radix(&value[2..3], 16).ok()?;
--            return Some((r, g, b, 1.0));
--        }
--
--        if value.len() == 6 {
--            let r = u8::from_str_radix(&value[0..2], 16).ok()?;
--            let g = u8::from_str_radix(&value[2..4], 16).ok()?;
--            let b = u8::from_str_radix(&value[4..6], 16).ok()?;
--            return Some((r, g, b, 1.0));
--        }
--
--        None
--    }
--
-     /// The HTML "rules for parsing dimension values" -- Stylo's
-     /// implementation of them -- packaged as a specified
-     /// `<length-percentage>`. `ignoring_zero` selects the spec's separate
-@@ -257,6 +233,56 @@ fn compute_presentational_hints(node: &Node, elem: &ElementData) -> Presentation
+@@ -255,6 +255,56 @@ fn compute_presentational_hints(node: &Node, elem: &ElementData) -> Presentation
          declarations.drain().declarations.next()
      }
  
@@ -97,7 +59,7 @@ index 62fb21e..50e2dec 100644
      /// The `face` attribute's value parsed as a `font-family` list, as Gecko and
      /// Blink parse it: CSS-wide keywords and `var()` are not family lists.
      fn parse_font_face_attr(value: &str) -> Option<PropertyDeclaration> {
-@@ -366,17 +392,81 @@ fn compute_presentational_hints(node: &Node, elem: &ElementData) -> Presentation
+@@ -365,17 +415,67 @@ fn compute_presentational_hints(node: &Node, elem: &ElementData) -> Presentation
              }
          }
  
@@ -170,36 +132,6 @@ index 62fb21e..50e2dec 100644
 +                    "background-image",
 +                    &format!("url({})", css_string(url)),
 +                ));
-+            }
-+        }
-+
-+        // Picacho patch: `<font color>` and `<body text>` set the color, as
-+        // legacy color values.
-+        // https://html.spec.whatwg.org/multipage/rendering.html#phrasing-content-3
-+        if (*tag == local_name!("font") && *name == local_name!("color"))
-+            || (*tag == local_name!("body") && *name == local_name!("text"))
-+        {
-+            use style::values::specified::{Color, ColorPropertyValue};
-+            if let Ok(color) = style::servo::attr::parse_legacy_color(value) {
-+                hints.push(PropertyDeclaration::Color(ColorPropertyValue(
-+                    Color::from_absolute_color(color),
-+                )));
              }
          }
  
-@@ -624,11 +714,13 @@ fn compute_presentational_hints(node: &Node, elem: &ElementData) -> Presentation
-             )));
-         }
- 
-+        // Picacho patch: the legacy color rules, so `bgcolor="white"` and
-+        // `bgcolor="ffffff"` work too, not only `#rgb` and `#rrggbb`.
-         if *name == local_name!("bgcolor") {
-             use style::values::specified::Color;
--            if let Some((r, g, b, a)) = parse_color_attr(value) {
-+            if let Ok(color) = style::servo::attr::parse_legacy_color(value) {
-                 hints.push(PropertyDeclaration::BackgroundColor(
--                    Color::from_absolute_color(AbsoluteColor::srgb_legacy(r, g, b, a)),
-+                    Color::from_absolute_color(color),
-                 ));
-             }
-         }

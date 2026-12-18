@@ -192,6 +192,7 @@ impl BaseDocument {
         if clamped != current {
             *self.nodes[node_id].scroll_offset_mut() = clamped;
             self.nodes.bump_geometry_generation();
+            self.queue_scroll_event(ScrollTarget::Node(node_id), self.frame_time());
         }
     }
 
@@ -217,6 +218,7 @@ impl BaseDocument {
         };
         if clamped != current {
             self.set_viewport_scroll(clamped);
+            self.queue_scroll_event(ScrollTarget::Viewport, self.frame_time());
         }
     }
 
@@ -438,11 +440,7 @@ impl BaseDocument {
                     return false;
                 }
 
-                if let Some(root_id) = self.try_root_element().map(|root| root.id)
-                    && let Some(event) = self.viewport_scroll_event_data()
-                {
-                    self.queue_ua_event(root_id, DomEventData::Scroll(event), timestamp);
-                }
+                self.queue_scroll_event(ScrollTarget::Viewport, timestamp);
 
                 self.shell_provider.request_redraw();
                 true
@@ -459,12 +457,27 @@ impl BaseDocument {
                 }
 
                 self.nodes.bump_geometry_generation();
-                let event = self.nodes[node_id].scroll_event_data();
-                self.queue_ua_event(node_id, DomEventData::Scroll(event), timestamp);
+                self.queue_scroll_event(ScrollTarget::Node(node_id), timestamp);
 
                 self.show_scrollbars(node_id);
                 self.shell_provider.request_redraw();
                 true
+            }
+        }
+    }
+
+    fn queue_scroll_event(&mut self, target: ScrollTarget, timestamp: Timestamp) {
+        match target {
+            ScrollTarget::Viewport => {
+                if let Some(root_id) = self.try_root_element().map(|root| root.id)
+                    && let Some(event) = self.viewport_scroll_event_data()
+                {
+                    self.queue_ua_event(root_id, DomEventData::Scroll(event), timestamp);
+                }
+            }
+            ScrollTarget::Node(node_id) => {
+                let event = self.nodes[node_id].scroll_event_data();
+                self.queue_ua_event(node_id, DomEventData::Scroll(event), timestamp);
             }
         }
     }
@@ -819,24 +832,24 @@ impl BaseDocument {
     /// the element to scroll to, or `None` to scroll to the top of the document (matching
     /// browser behaviour for empty and `top` fragments).
     fn resolve_fragment_scroll_target(&self, fragment: &str) -> Option<Option<NodeId>> {
-        // Fragments are percent-encoded in URLs (e.g. `%20`); decode before matching.
-        let decoded = percent_encoding::percent_decode_str(fragment)
-            .decode_utf8_lossy()
-            .into_owned();
-
-        if !decoded.is_empty() {
-            if let Some(node_id) = self.get_fragment_target(&decoded) {
-                return Some(Some(node_id));
-            }
-        }
-
-        // An empty fragment, or the special "top" fragment when no matching element exists,
-        // scrolls to the top of the document.
-        if decoded.is_empty() || decoded.eq_ignore_ascii_case("top") {
+        if fragment.is_empty() {
             return Some(None);
         }
 
-        None
+        // HTML looks up the literal fragment before trying its UTF-8 decoded form.
+        // Avoid a second named-anchor search when decoding did not change it.
+        if let Some(node_id) = self.get_fragment_target(fragment) {
+            return Some(Some(node_id));
+        }
+
+        let decoded = percent_encoding::percent_decode_str(fragment).decode_utf8_lossy();
+        if decoded != fragment
+            && let Some(node_id) = self.get_fragment_target(&decoded)
+        {
+            return Some(Some(node_id));
+        }
+
+        decoded.eq_ignore_ascii_case("top").then_some(None)
     }
 
     fn scroll_to_fragment_with_behavior(

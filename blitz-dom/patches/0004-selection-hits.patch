@@ -1,10 +1,10 @@
 Hit testing an inline root's boxes and text where they are painted.
 
 diff --git a/src/document.rs b/src/document.rs
-index 4402225..c8dcc54 100644
+index 0895d82..f08dcb2 100644
 --- a/src/document.rs
 +++ b/src/document.rs
-@@ -2948,7 +2948,20 @@ impl BaseDocument {
+@@ -3407,7 +3407,20 @@ impl BaseDocument {
          let hit = self.hit(x, y)?;
          let hit_node = self.get_node(hit.node_id)?;
          let inline_root = hit_node.inline_root_ancestor()?;
@@ -27,10 +27,10 @@ index 4402225..c8dcc54 100644
      }
  
 diff --git a/src/node/node.rs b/src/node/node.rs
-index e6fbeb7..6973fb6 100644
+index 08cc20a..8e445a1 100644
 --- a/src/node/node.rs
 +++ b/src/node/node.rs
-@@ -1675,11 +1675,16 @@ impl Node {
+@@ -1724,11 +1724,16 @@ impl Node {
              if let Some(ild) = element_data.inline_layout_data.as_ref() {
                  let layout = &ild.layout;
                  let scale = layout.scale();

@@ -145,6 +145,7 @@ pub(crate) struct DrawTextContext {
 pub(crate) struct TextPaintOptions {
     pub scale: f64,
     pub brush_override: Option<Color>,
+    pub hint: bool,
 }
 
 pub(crate) fn stroke_text<'a>(
@@ -159,6 +160,7 @@ pub(crate) fn stroke_text<'a>(
     let TextPaintOptions {
         scale,
         brush_override,
+        hint,
     } = options;
     let DrawTextContext {
         stack,
@@ -328,7 +330,7 @@ pub(crate) fn stroke_text<'a>(
 
         // Pass 3: the glyphs themselves.
         for (glyph_run, record) in glyph_runs(&line).zip(run_records.iter()) {
-            draw_glyph_run(scene, &glyph_run, record.fill_color, transform);
+            draw_glyph_run(scene, &glyph_run, record.fill_color, transform, hint);
         }
 
         // Pass 4: decorations, on top of the glyphs.
@@ -373,6 +375,7 @@ pub(crate) fn draw_glyph_run(
     glyph_run: &GlyphRun<'_, TextBrush>,
     color: Color,
     transform: Affine,
+    hint: bool,
 ) {
     let run = glyph_run.run();
     let font_size = run.font_size();
@@ -392,15 +395,19 @@ pub(crate) fn draw_glyph_run(
         kurbo::Vec2::default()
     };
 
+    let pixel_snap = if !hint {
+        GlyphPixelSnap::None
+    } else if FONT_EMBOLDEN_ENABLED {
+        GlyphPixelSnap::Baseline
+    } else {
+        GlyphPixelSnap::Hinted
+    };
+
     let normalized_coords: &[i16] = bytemuck::cast_slice(run.normalized_coords());
     scene.draw_glyphs(
         run.font(),
         font_size,
-        if FONT_EMBOLDEN_ENABLED {
-            GlyphPixelSnap::Baseline
-        } else {
-            GlyphPixelSnap::Hinted
-        },
+        pixel_snap,
         normalized_coords,
         embolden,
         Fill::NonZero,

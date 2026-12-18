@@ -1,7 +1,7 @@
 BaseDocument::set_media_preferences: what prefers-reduced-motion and prefers-contrast see.
 
 diff --git a/src/document.rs b/src/document.rs
-index 5669edb..0729ac8 100644
+index 717da5d..8b36639 100644
 --- a/src/document.rs
 +++ b/src/document.rs
 @@ -12,7 +12,7 @@ use crate::node::{ImageData, NodeFlags, RasterImageData, SpecialElementData, Sta
@@ -13,7 +13,7 @@ index 5669edb..0729ac8 100644
  use crate::stylo_to_cursor_icon::stylo_to_cursor_icon;
  use crate::traversal::TreeTraverser;
  use crate::url::DocumentUrl;
-@@ -279,6 +279,9 @@ pub struct BaseDocument {
+@@ -281,6 +281,9 @@ pub struct BaseDocument {
      /// The device pixel ratio `@media` rules see, when it isn't the
      /// viewport's scale (see [`Self::set_media_device_pixel_ratio`]).
      pub(crate) media_device_pixel_ratio: Option<f32>,
@@ -23,7 +23,7 @@ index 5669edb..0729ac8 100644
      /// Strategy for Stylo's style traversal during `resolve`.
      pub(crate) style_threading: StyleThreading,
      /// Whether incremental layout is enabled for this document. When disabled,
-@@ -562,6 +565,7 @@ impl BaseDocument {
+@@ -576,6 +579,7 @@ impl BaseDocument {
              pending_device_changes: DeviceChanges::empty(),
              flags: DocumentFlags::empty(),
              media_device_pixel_ratio: None,
@@ -31,7 +31,7 @@ index 5669edb..0729ac8 100644
              style_threading: config.style_threading,
              incremental_layout: config.incremental.unwrap_or(true),
              time_origin: config.time_origin,
-@@ -2597,6 +2601,17 @@ impl BaseDocument {
+@@ -2803,6 +2807,17 @@ impl BaseDocument {
          self.queue_device_changes(DeviceChanges::MEDIA_TYPE);
      }
  
@@ -49,8 +49,8 @@ index 5669edb..0729ac8 100644
      pub fn viewport(&self) -> &Viewport {
          &self.viewport
      }
-@@ -2745,6 +2760,7 @@ impl BaseDocument {
-         let device = self.stylist.device_mut();
+@@ -2980,6 +2995,7 @@ impl BaseDocument {
+         let viewport_size_changed = device.viewport_size() != new_css_size;
          let old_viewport_size = device.au_viewport_size();
          device.set_media_data(media_data);
 +        apply_media_preferences(device, self.media_preferences);
@@ -58,10 +58,10 @@ index 5669edb..0729ac8 100644
              old_viewport_size != device.au_viewport_size() && device.used_viewport_size();
          self.restyle_for_device_change(viewport_units_changed);
 diff --git a/src/lib.rs b/src/lib.rs
-index ca1ee26..8d55c30 100644
+index 499b4d5..a8b51b5 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -76,6 +76,7 @@ pub use resolved_style::{
+@@ -77,6 +77,7 @@ pub use resolved_style::{
  };
  pub use stylo_taffy::CopyStyleGetters;
  pub use stylo_to_kurbo::resolve_2d_transform;
@@ -116,10 +116,10 @@ index 958e192..ef806ae 100644
      viewport: &Viewport,
      media_type: MediaType,
 diff --git a/src/stylo/mod.rs b/src/stylo/mod.rs
-index a5b96c0..9729390 100644
+index 0557b59..30ec733 100644
 --- a/src/stylo/mod.rs
 +++ b/src/stylo/mod.rs
-@@ -10,7 +10,8 @@ mod svg_attrs;
+@@ -11,7 +11,8 @@ mod svg_attrs;
  mod traversal;
  mod user_agent;
  

@@ -1,0 +1,75 @@
+Right-to-left paragraphs laid out from the right
+
+diff --git a/Cargo.lock b/Cargo.lock
+index a748b04..cd61a2a 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1187,6 +1187,7 @@ dependencies = [
+  "rand 0.9.5",
+  "raw-window-handle",
+  "smallvec",
++ "unicode-bidi",
+  "uuid",
+  "windows 0.62.2",
+  "windows-core 0.62.2",
+diff --git a/Cargo.toml b/Cargo.toml
+index 7dbf9bd..3b1ba10 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -107,6 +107,9 @@ default-features = false
+ [target.'cfg(target_os = "windows")'.dependencies.itertools]
+ version = "0.14.0"
+ 
++[target.'cfg(target_os = "windows")'.dependencies.unicode-bidi]
++version = "0.3.18"
++
+ [target.'cfg(target_os = "windows")'.dependencies.log]
+ version = "0.4"
+ features = ["std"]
+diff --git a/src/direct_write.rs b/src/direct_write.rs
+index 9c55262..35da926 100644
+--- a/src/direct_write.rs
++++ b/src/direct_write.rs
+@@ -618,6 +618,18 @@ impl DirectWriteState {
+                 layout
+             };
+ 
++            // A paragraph whose first strong character reads right to left
++            // is laid out right to left, as Core Text and cosmic-text lay
++            // it out: its first word on the right. Laid out that wide, so
++            // it's aligned to the right of the line rather than of an
++            // endless one.
++            let right_to_left =
++                unicode_bidi::get_base_direction(text) == unicode_bidi::Direction::Rtl;
++            if right_to_left {
++                text_layout.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)?;
++                text_layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
++            }
++
+             let (ascent, descent) = {
+                 let mut first_metrics = [DWRITE_LINE_METRICS::default(); 4];
+                 let mut line_count = 0u32;
+@@ -655,6 +667,14 @@ impl DirectWriteState {
+                 break_ligatures = !break_ligatures;
+             }
+ 
++            let mut line_width = 0.0;
++            if right_to_left {
++                let mut metrics = DWRITE_TEXT_METRICS::default();
++                text_layout.GetMetrics(&mut metrics)?;
++                line_width = metrics.widthIncludingTrailingWhitespace;
++                text_layout.SetMaxWidth(line_width.max(0.0))?;
++            }
++
+             self.index_converter.reset(text);
+             self.run_order_scratch.clear();
+             let mut renderer_context = RendererContext {
+@@ -663,7 +683,7 @@ impl DirectWriteState {
+                 runs: Vec::new(),
+                 runs_in_visual_order: true,
+                 layout: &text_layout,
+-                width: 0.0,
++                width: line_width,
+             };
+             text_layout.Draw(
+                 Some((&raw mut renderer_context).cast::<c_void>().cast_const()),

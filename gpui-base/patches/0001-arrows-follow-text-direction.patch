@@ -1,13 +1,24 @@
 Left and Right move the way they point in the text's own direction
 
 diff --git a/src/input/base/movement.rs b/src/input/base/movement.rs
-index f048217..013d27e 100644
+index 35193e2..f1ffc5d 100644
 --- a/src/input/base/movement.rs
 +++ b/src/input/base/movement.rs
-@@ -293,8 +293,30 @@ impl<M: InputModeKind> InputBaseState<M> {
-     /// Whether Left and Right arrows are mirrored: a right-to-left paragraph
-     /// reads from the right, so Right moves back toward its start. Source code
-     /// stays left to right in any layout direction.
+@@ -316,37 +316,36 @@ impl<M: InputModeKind> InputBaseState<M> {
+         );
+     }
+ 
+-    /// Whether Left and Right arrows are mirrored for the active caret: in a
+-    /// right-to-left paragraph Right moves back toward the start of the text.
+-    /// The paragraph direction comes from the first strongly directional
+-    /// character on the caret's line (Unicode bidi rules P2 and P3), so a line
+-    /// of numbers, dates or Latin words keeps the logical meaning even in a
+-    /// right-to-left layout. Deciding per line rather than per run keeps a
+-    /// repeated arrow moving across a run boundary instead of bouncing back.
+-    /// Source code stays left to right in any layout direction.
++    /// Whether Left and Right arrows are mirrored: a right-to-left paragraph
++    /// reads from the right, so Right moves back toward its start. Source code
++    /// stays left to right in any layout direction.
 +    ///
 +    /// The paragraph's direction is its text's: that of its first letter
 +    /// (skipping isolated runs), as the text is laid out, so the arrows move
@@ -15,15 +26,38 @@ index f048217..013d27e 100644
 +    /// English text in a right-to-left one. A line without letters takes
 +    /// the layout's direction: this crate's, or the window's (GPUI's).
      pub(super) fn arrows_mirrored(&self, cx: &App) -> bool {
--        crate::LayoutDirection::global(cx).is_rtl() && !self.is_code_editor()
+-        crate::LayoutDirection::global(cx).is_rtl()
+-            && !self.is_code_editor()
+-            && self.line_is_rtl_at(self.active_selection().cursor_offset())
+-    }
+-
+-    /// Whether the line containing `offset` is a right-to-left paragraph.
+-    fn line_is_rtl_at(&self, offset: usize) -> bool {
+-        use unicode_bidi::{BidiClass, bidi_class};
+-        let offset = offset.min(self.text.len());
+-        let row = self.text.offset_to_point(offset).row;
+-        let start = self.text.line_start_offset(row);
+-        let end = self.text.line_end_offset(row).max(offset);
+-        self.text
+-            .slice(start..end)
+-            .to_string()
 +        if self.is_code_editor() {
 +            return false;
 +        }
-+        let row = self.text.offset_to_point(self.cursor()).row;
++        let row = self
++            .text
++            .offset_to_point(self.active_selection().cursor_offset())
++            .row;
 +        let line: String = self
 +            .text
 +            .slice_line(row)
-+            .chars()
+             .chars()
+-            .find_map(|c| match bidi_class(c) {
+-                BidiClass::R | BidiClass::AL => Some(true),
+-                BidiClass::L => Some(false),
+-                _ => None,
+-            })
+-            .unwrap_or(false)
 +            .take(PARAGRAPH_DIRECTION_SCAN)
 +            .collect();
 +        match unicode_bidi::get_base_direction(line.as_str()) {
@@ -36,7 +70,7 @@ index f048217..013d27e 100644
      }
  
      pub(super) fn left(&mut self, _: &MoveLeft, window: &mut Window, cx: &mut Context<Self>) {
-@@ -496,3 +518,6 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -548,3 +547,6 @@ impl<M: InputModeKind> InputBaseState<M> {
          );
      }
  }

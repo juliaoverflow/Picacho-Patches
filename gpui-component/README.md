@@ -1,6 +1,6 @@
 # gpui-component
 
-Upstream: [`gpui-component`](https://crates.io/crates/gpui-component) 0.13.0,
+Upstream: [`gpui-component`](https://crates.io/crates/gpui-component) 1.0.0,
 from [longbridge/gpui-kit](https://github.com/longbridge/gpui-kit).
 License: Apache-2.0 (`LICENSE-APACHE`). Copyright belongs to Longbridge and the
 gpui-component authors.
@@ -27,7 +27,7 @@ Remove when upstream measures edges against the drawn surface.
 
 `src/input/input.rs`. gpui-component's own right-to-left support swaps
 logical styles by its global `LayoutDirection`, which Picacho leaves left
-to right: GPUI (`gpui-pre` 0002) mirrors right-to-left windows instead. An
+to right: GPUI (`gpui` 0002) mirrors right-to-left windows instead. An
 input draws its own text unmirrored, so its alignment is now resolved
 against the window's direction too (`window_text_align`): text aligned to
 the start (the default) is on the right in a right-to-left window.

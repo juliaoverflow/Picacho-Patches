@@ -1,6 +1,6 @@
 # blitz-dom
 
-Upstream: [`blitz-dom`](https://crates.io/crates/blitz-dom) 0.3.0-beta.7, from
+Upstream: [`blitz-dom`](https://crates.io/crates/blitz-dom) 0.3.0-beta.8, from
 [DioxusLabs/blitz](https://github.com/DioxusLabs/blitz).
 License: MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`). Copyright belongs
 to the Blitz authors.
@@ -61,8 +61,9 @@ Remove when upstream wraps blocks in tables in anonymous rows and cells.
 
 `compute_presentational_hints` in `src/stylo/presentational_hints.rs`.
 Email HTML is written with the presentational attributes of old HTML, which
-upstream maps only partly (since 0.3.0-beta.6 it maps `cellspacing`,
-`cellpadding`, `valign` and `<font face size>` itself):
+upstream maps only partly (it maps `cellspacing`, `cellpadding`,
+`valign`, `<font face size color>`, `<body text>` and `bgcolor` with the legacy
+color rules itself, since 0.3.0-beta.8 the last three):
 
 - `align` gave every element a `text-align`. On a table it centers or floats
   the table, not its content: `align="center"` now gives it auto margins
@@ -71,9 +72,6 @@ upstream maps only partly (since 0.3.0-beta.6 it maps `cellspacing`,
   other keywords set `vertical-align`. Keywords match case-insensitively, and
   `justify` justifies.
 - `background` on the body and table parts is a background image.
-- `<font color>` and `<body text>` set the color.
-- `bgcolor` read only `#rgb` and `#rrggbb`; it now follows the legacy color
-  rules, so `bgcolor="white"` and `bgcolor="ffffff"` work too.
 
 Attribute values written into CSS are quoted, so an attribute can't add
 declarations of its own.

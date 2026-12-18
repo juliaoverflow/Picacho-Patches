@@ -1,10 +1,10 @@
 Lay out row groups and rows outside a table as a table of their own, and boxes directly in a row as an anonymous cell, as emails restacked for narrow screens need.
 
 diff --git a/src/layout/construct.rs b/src/layout/construct.rs
-index e29794a..2e09682 100644
+index 9f9225a..51282d6 100644
 --- a/src/layout/construct.rs
 +++ b/src/layout/construct.rs
-@@ -567,7 +567,17 @@ fn collect_layout_children_with_wrap(
+@@ -572,7 +572,17 @@ fn collect_layout_children_with_wrap(
              sort_layout_children_by_order(&doc.nodes, &mut out.children);
          }
  
@@ -23,7 +23,7 @@ index e29794a..2e09682 100644
              let (table_context, tlayout_children) = build_table_context(doc, container_node_id);
              #[allow(clippy::arc_with_non_send_sync)]
              let data = SpecialElementData::TableRoot(Arc::new(table_context));
-@@ -666,6 +676,31 @@ fn collect_layout_children_with_wrap(
+@@ -671,6 +681,31 @@ fn collect_layout_children_with_wrap(
      }
  }
  
@@ -56,7 +56,7 @@ index e29794a..2e09682 100644
  /// (only string content items are currently supported; other item types
  /// are skipped).
 diff --git a/src/layout/table.rs b/src/layout/table.rs
-index 8f99427..b4b2cf0 100644
+index 74e2203..065e5b4 100644
 --- a/src/layout/table.rs
 +++ b/src/layout/table.rs
 @@ -215,8 +215,22 @@ pub(crate) fn build_table_context(
@@ -172,9 +172,9 @@ index 8f99427..b4b2cf0 100644
              // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
              let stylo_style = &node.primary_styles().unwrap();
              let colspan: u16 = node
-@@ -755,13 +785,27 @@ fn collect_table_cells(
+@@ -765,13 +795,27 @@ fn collect_table_cells(
              node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-             //Ignore
+             // Ignore unsupported MathML layout.
          }
 -        DisplayInside::None => {
 +        // Cells are taken by the first arm.
@@ -198,6 +198,6 @@ index 8f99427..b4b2cf0 100644
 +    node.is_element() && node.display_style().is_some_and(is_anonymous_cell_display)
 +}
 +
- pub struct RangeIter(Range<usize>);
+ pub struct RangeIter(range::RangeIter<usize>);
  
  impl Iterator for RangeIter {

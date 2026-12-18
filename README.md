@@ -11,17 +11,17 @@ patched here.
 
 | Software | Patches |
 | --- | --- |
-| [blitz-dom](blitz-dom) 0.3.0-beta.7 | Tables restacked for narrow screens; text selection hit where it is painted; blocks in tables; email legacy attributes; media device pixel ratio; reduced motion and contrast preferences; SVG images stay inside; inline SVG text stays text, and an SVG's pictures share a pixel budget |
-| [blitz-paint](blitz-paint) 0.3.0-beta.7 | Inline gradient backgrounds; anonymous table rows; SVG image layers |
+| [blitz-dom](blitz-dom) 0.3.0-beta.8 | Tables restacked for narrow screens; text selection hit where it is painted; blocks in tables; email legacy attributes; media device pixel ratio; reduced motion and contrast preferences; SVG images stay inside; inline SVG text stays text, and an SVG's pictures share a pixel budget |
+| [blitz-paint](blitz-paint) 0.3.0-beta.8 | Inline gradient backgrounds; anonymous table rows; SVG image layers |
 | [boa_engine](boa_engine) 0.22.0 | ICU4X 2.4 accepted |
 | [boa_parser](boa_parser) 0.22.0 | ICU4X 2.4 accepted |
 | [fcm_receiver_rs](fcm_receiver_rs) `fc43098` | Android messaging tokens use the Firebase installation ID and auth token; received messages are acknowledged, so they aren't delivered again; no unused audio dependency |
-| [gpui-base](gpui-base) 0.13.0 | Arrow keys follow the text's direction; monospace defaults on iOS and Android |
-| [gpui-component](gpui-component) 0.13.0 | Window resize edges over the content; inputs in right-to-left windows |
-| [gpui-pre](gpui-pre) 0.3.16 | Backdrop blur primitive; right-to-left layouts and bidirectional text; nested synthetic accessibility nodes, and test windows that act as a screen reader; live regions (`aria_live`, `aria_atomic`, `aria_busy`); Roboto in the fallback stack (Android) |
-| [gpui-pre-wgpu](gpui-pre-wgpu) 0.3.16 | Backdrop blur in the wgpu renderer |
-| [gpui-pre-windows](gpui-pre-windows) 0.3.16 | Right-to-left paragraphs laid out from the right |
-| [gpui-mobile](gpui-mobile) `391d8b5` | Builds against gpui-pre 0.3.16 (and its accesskit 0.25); iOS refresh interval; password keyboard; iOS strings; iOS multiple windows (iPad scenes) |
+| [gpui](gpui) 0.3.0 | Backdrop blur primitive; right-to-left layouts and bidirectional text; nested synthetic accessibility nodes, and test windows that act as a screen reader; live regions (`aria_live`, `aria_atomic`, `aria_busy`); Roboto in the fallback stack (Android) |
+| [gpui-base](gpui-base) 1.0.0 | Arrow keys follow the text's direction; monospace defaults on iOS and Android |
+| [gpui-component](gpui-component) 1.0.0 | Window resize edges over the content; inputs in right-to-left windows |
+| [gpui_renderer_wgpu](gpui_renderer_wgpu) 0.3.0 | Backdrop blur in the wgpu renderer |
+| [gpui_platform_windows](gpui_platform_windows) 0.3.0 | Right-to-left paragraphs laid out from the right |
+| [gpui-mobile](gpui-mobile) `391d8b5` | Builds against gpui 0.3.0 and wgpu 31; iOS refresh interval; password keyboard; iOS strings; iOS multiple windows (iPad scenes) |
 | [hayro](hayro) 0.10.0 | Soft mask, glyph and outline caches kept to a number of entries (soft masks also to 64 MiB) |
 | [hayro-interpret](hayro-interpret) 0.10.0 | Images over the pixel limit aren't decoded |
 | [hayro-syntax](hayro-syntax) 0.10.0 | Limits on decoded stream sizes and image pixels (and hayro-jbig2's memory limit) |
@@ -32,7 +32,7 @@ patched here.
 | [native-tls](native-tls) 0.2.18 | The negotiated TLS version and cipher suite (`negotiated_protocol`, `negotiated_cipher`) |
 | [reqwest](reqwest) 0.13.5 | The negotiated TLS version and cipher suite in `TlsInfo` with native-tls; Extended CONNECT (RFC 8441) and blocking upgrades |
 | [schannel](schannel) 0.1.31 | The negotiated protocol and cipher suite, for native-tls |
-| [stylo_derive](stylo_derive) 0.25.0 | ToCss explicit error type |
+| [stylo_derive](stylo_derive) 0.26.0 | ToCss explicit error type |
 | [wasm_thread](wasm_thread) 0.3.3 | No `eval` (strict content security policies) |
 | [webauthn-authenticator-rs](webauthn-authenticator-rs) 0.6.3 | The `hmac-secret` extension on makeCredential and getAssertion, also through Windows' WebAuthn API; cancellable Windows Hello operations |
 

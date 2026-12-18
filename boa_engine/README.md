@@ -13,7 +13,7 @@ runs proxy auto-configuration (PAC) files with it (`sync/proxy/pac.rs`).
 ### 0001 ICU4X 2.4
 
 `Cargo.toml`: `icu_normalizer` takes 2.4, where upstream pins `~2.3`. parley 0.14
-(Blitz 0.3.0-beta.7) needs ICU4X 2.4, and Cargo allows one 2.x version of
+(Blitz 0.3.0-beta.8) needs ICU4X 2.4, and Cargo allows one 2.x version of
 each ICU4X crate, so the pin kept Blitz back. No code changes: Boa's use of
 the crate is the same in 2.4.
 

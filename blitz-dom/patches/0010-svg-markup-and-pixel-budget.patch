@@ -1,7 +1,7 @@
 svg_source writes HTML raw text elements' text escaped (XML has no raw text, so markup held as text inside an <svg>, through <desc>, became elements for usvg), and parse_svg pays for every picture an SVG holds from one budget of pixels (40 megapixels each, 160 in all), refusing data: pictures over 8 MiB or whose size can't be read.
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 253a22f..4434450 100644
+index dde97d0..63c68a2 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -106,6 +106,7 @@ dependencies = [
@@ -13,7 +13,7 @@ index 253a22f..4434450 100644
   "kurbo",
   "linebender_resource_handle",
 diff --git a/Cargo.toml b/Cargo.toml
-index 86df7f5..7dadf8e 100644
+index 521f8ad..093f182 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -59,6 +59,7 @@ svg = [
@@ -36,10 +36,10 @@ index 86df7f5..7dadf8e 100644
  version = "1"
  
 diff --git a/src/node/serialize.rs b/src/node/serialize.rs
-index 743fef8..296d4bd 100644
+index f95b0ed..1ef79e2 100644
 --- a/src/node/serialize.rs
 +++ b/src/node/serialize.rs
-@@ -207,7 +207,12 @@ impl Node {
+@@ -211,7 +211,12 @@ impl Node {
                                      | "plaintext"
                              )
                      });
@@ -53,7 +53,7 @@ index 743fef8..296d4bd 100644
                      writer.push_str(data.content.as_str());
                  } else {
                      encode_text_to_string(data.content.as_str(), writer);
-@@ -399,4 +404,39 @@ mod tests {
+@@ -401,4 +406,39 @@ mod tests {
              assert!(image.tree.root().children().is_empty(), "{source}");
          }
      }
@@ -94,7 +94,7 @@ index 743fef8..296d4bd 100644
 +    }
  }
 diff --git a/src/util.rs b/src/util.rs
-index efbcbe4..bb567d6 100644
+index 2f29602..e0d5f39 100644
 --- a/src/util.rs
 +++ b/src/util.rs
 @@ -171,17 +171,49 @@ pub(crate) fn parse_svg(

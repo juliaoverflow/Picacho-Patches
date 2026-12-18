@@ -27,7 +27,7 @@
 //!
 //! [`PlatformWindow::a11y_tree_update`]: gpui::PlatformWindow::a11y_tree_update
 
-use accesskit_android::{jni, InjectingAdapter};
+use accesskit_android::{jni as jni21, InjectingAdapter};
 use gpui::accesskit::{ActionHandler, ActionRequest, ActivationHandler, Rect, TreeUpdate};
 use gpui::A11yCallbacks;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -142,38 +142,39 @@ impl ActionHandler for Action {
 /// `gpuiA11yHost` (it does not extend `GpuiInputActivity`). Called from the
 /// GPUI thread when the window opens.
 pub(crate) fn install(callbacks: A11yCallbacks) -> Option<InjectingAdapter> {
-    let result = super::jni::with_env(|env| Ok(install_with(env, callbacks)));
-    match result {
-        Ok(adapter) => adapter,
-        Err(err) => {
-            log::warn!("a11y: no JNI environment ({err}), accessibility stays off");
-            None
-        }
+    let vm_ptr = super::jni::java_vm();
+    let activity_ptr = super::jni::activity_as_ptr();
+    if vm_ptr.is_null() || activity_ptr.is_null() {
+        log::warn!("a11y: no JavaVM or activity, accessibility stays off");
+        return None;
     }
-}
-
-fn install_with(env: &mut jni::Env, callbacks: A11yCallbacks) -> Option<InjectingAdapter> {
-    let activity = match super::jni::activity(env) {
-        Ok(activity) => activity,
+    // SAFETY: both pointers come from android-activity and live as long as
+    // the process (the activity one is a JNI global reference).
+    let vm = match unsafe { jni21::JavaVM::from_raw(vm_ptr as *mut jni21::sys::JavaVM) } {
+        Ok(vm) => vm,
         Err(err) => {
-            log::warn!("a11y: {err}, accessibility stays off");
+            log::warn!("a11y: JavaVM::from_raw failed ({err:?}), accessibility stays off");
+            return None;
+        }
+    };
+    let activity =
+        unsafe { jni21::objects::JObject::from_raw(activity_ptr as jni21::sys::jobject) };
+    let mut env = match vm.attach_current_thread() {
+        Ok(env) => env,
+        Err(err) => {
+            log::warn!("a11y: attach_current_thread failed ({err:?}), accessibility stays off");
             return None;
         }
     };
 
     // GpuiInputActivity#gpuiA11yHost: the leaf view NativeActivity draws into.
     let host = match env
-        .call_method(
-            &activity,
-            jni::jni_str!("gpuiA11yHost"),
-            jni::jni_sig!("()Landroid/view/View;"),
-            &[],
-        )
+        .call_method(&activity, "gpuiA11yHost", "()Landroid/view/View;", &[])
         .and_then(|v| v.l())
     {
         Ok(host) if !host.is_null() => host,
         other => {
-            env.exception_clear();
+            let _ = env.exception_clear();
             log::warn!("a11y: gpuiA11yHost returned no view ({other:?}), accessibility stays off");
             return None;
         }
@@ -197,7 +198,7 @@ fn install_with(env: &mut jni::Env, callbacks: A11yCallbacks) -> Option<Injectin
     // loaded (an `InMemoryDexClassLoader` failure seen on Android 8.1). A
     // panic here would take the whole app down, so keep accessibility off.
     let created = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        InjectingAdapter::new(env, &host, Activation(shared.clone()), Action(action))
+        InjectingAdapter::new(&mut env, &host, Activation(shared.clone()), Action(action))
     }));
     match created {
         Ok(adapter) => {
@@ -208,7 +209,7 @@ fn install_with(env: &mut jni::Env, callbacks: A11yCallbacks) -> Option<Injectin
         Err(_) => {
             *lock(&CURRENT) = None;
             // The `unwrap` that panicked left the Java exception pending.
-            let detail = describe_pending_exception(env);
+            let detail = describe_pending_exception(&mut env);
             log::error!(
                 "a11y: AccessKit adapter failed to start, accessibility stays off: {detail}"
             );
@@ -219,46 +220,42 @@ fn install_with(env: &mut jni::Env, callbacks: A11yCallbacks) -> Option<Injectin
 
 /// `toString()` of the pending Java exception, its cause and its suppressed
 /// exceptions (a failed class load hides the real reason there); clears it.
-fn describe_pending_exception(env: &mut jni::Env) -> String {
-    use jni::objects::JObject;
-    fn text(env: &mut jni::Env, throwable: &JObject) -> String {
-        match env
-            .call_method(
-                throwable,
-                jni::jni_str!("toString"),
-                jni::jni_sig!("()Ljava/lang/String;"),
-                &[],
-            )
+fn describe_pending_exception(env: &mut jni21::JNIEnv) -> String {
+    use jni21::objects::{JObject, JObjectArray};
+    fn text(env: &mut jni21::JNIEnv, throwable: &JObject) -> String {
+        env.call_method(throwable, "toString", "()Ljava/lang/String;", &[])
             .and_then(|v| v.l())
-        {
-            Ok(s) if !s.is_null() => super::jni::get_string(env, &s),
-            _ => {
-                env.exception_clear();
-                "?".into()
-            }
-        }
+            .ok()
+            .and_then(|s| env.get_string(&s.into()).ok().map(String::from))
+            .unwrap_or_else(|| "?".into())
     }
-    let Some(throwable) = env.exception_occurred() else {
+    let Ok(throwable) = env.exception_occurred() else {
         return "no pending exception".into();
     };
-    env.exception_clear();
+    let _ = env.exception_clear();
+    let throwable: JObject = throwable.into();
     let mut out = text(env, &throwable);
-    if let Ok(suppressed) = throwable.get_suppressed(env) {
-        let n = suppressed.len(env).unwrap_or(0);
+    if let Ok(suppressed) = env
+        .call_method(&throwable, "getSuppressed", "()[Ljava/lang/Throwable;", &[])
+        .and_then(|v| v.l())
+    {
+        let suppressed = JObjectArray::from(suppressed);
+        let n = env.get_array_length(&suppressed).unwrap_or(0);
         for i in 0..n {
-            if let Ok(item) = suppressed.get_element(env, i) {
+            if let Ok(item) = env.get_object_array_element(&suppressed, i) {
                 out.push_str(" | suppressed: ");
                 out.push_str(&text(env, &item));
             }
         }
     }
-    env.exception_clear();
-    if let Ok(cause) = throwable.get_cause(env) {
+    if let Ok(cause) = env
+        .call_method(&throwable, "getCause", "()Ljava/lang/Throwable;", &[])
+        .and_then(|v| v.l())
+    {
         if !cause.is_null() {
             out.push_str(" | cause: ");
             out.push_str(&text(env, &cause));
         }
     }
-    env.exception_clear();
     out
 }

@@ -6,7 +6,8 @@ use blitz_traits::node_id::NodeId;
 use markup5ever::{LocalName, ns};
 use std::collections::HashSet;
 use std::mem;
-use std::ops::{Deref, DerefMut, Range};
+use std::ops::{Deref, DerefMut};
+use std::range::Range;
 
 use crate::layout::damage::ALL_DAMAGE;
 use crate::net::{ResourceHandler, StylesheetHandler};
@@ -14,13 +15,14 @@ use crate::node::{CanvasData, NodeFlags, SpecialElementData};
 use crate::stylo::DeviceChanges;
 use crate::util::ImageType;
 use crate::{
-    Attribute, BaseDocument, Document, ElementData, Node, NodeData, QualName, local_name, qual_name,
+    Attribute, BaseDocument, Document, ElementData, Node, NodeData, QualName, local_name, nsname,
+    qual_name,
 };
 use blitz_traits::shell::Viewport;
 use selectors::matching::ElementSelectorFlags;
 use style::Atom;
 use style::invalidation::element::restyle_hints::RestyleHint;
-use style::stylesheets::OriginSet;
+use style::stylesheets::Origin;
 use style_dom::ElementState;
 use thin_vec::ThinVec;
 
@@ -321,7 +323,7 @@ impl DocumentMutator<'_> {
             self.restyle_for_attribute_change(node_id, &name.local);
         }
 
-        if name.ns == ns!() && name.local == local_name!("id") && node_is_in_document {
+        if name.expanded() == nsname!("id") && node_is_in_document {
             if let Some(old_id) = self.doc.nodes[node_id]
                 .element_data()
                 .map(|element| element.id.clone())
@@ -350,7 +352,7 @@ impl DocumentMutator<'_> {
         }
 
         element.attrs.set(name.clone(), value);
-        if name.ns == ns!() && matches!(name.local, local_name!("required") | local_name!("type")) {
+        if matches!(name.expanded(), nsname!("required") | nsname!("type")) {
             element.flush_required_state();
         }
         element.presentational_hints.take();
@@ -386,35 +388,43 @@ impl DocumentMutator<'_> {
         let tag = &element.name.local;
         let attr = &name.local;
 
-        if name.ns == ns!()
-            && *attr == local_name!("media")
-            && matches!(tag.as_ref(), "style" | "link")
-        {
+        if name.expanded() == nsname!("media") && matches!(tag.as_ref(), "style" | "link") {
             self.doc.update_stylesheet_media(node_id, value);
             return;
         }
 
-        if name.ns == ns!() && *attr == local_name!("id") {
+        if name.expanded() == nsname!("id") {
             element.id = Some(Atom::from(value))
         }
 
-        if name.ns == ns!() && *attr == local_name!("class") {
+        if name.expanded() == nsname!("class") {
             element.classes = crate::node::parse_classes(value);
         }
 
         if *attr == local_name!("value") {
             if let Some(input_data) = element.text_input_data_mut() {
                 // Update text input value
-                input_data.set_text(
-                    &mut self.doc.font_ctx.lock().unwrap(),
-                    &mut self.doc.layout_ctx,
-                    value,
-                );
+                if input_data.editor.raw_text() != value {
+                    let previous = input_data.selection_endpoints();
+                    input_data.set_text(
+                        &mut self.doc.font_ctx.lock().unwrap(),
+                        &mut self.doc.layout_ctx,
+                        value,
+                    );
+                    if self.doc.focus_node_id == Some(node_id) {
+                        self.doc.focused_input_committed_value =
+                            Some(input_data.editor.raw_text().to_string());
+                    }
+                    if input_data.selection_endpoints() != previous {
+                        self.doc
+                            .queue_selectionchange(node_id, self.doc.frame_time());
+                    }
+                }
             }
             return;
         }
 
-        if name.ns == ns!() && *attr == local_name!("style") {
+        if name.expanded() == nsname!("style") {
             element.flush_style_attribute(&self.doc.guard, &self.doc.url.url_extra_data());
             node.set_restyle_hint(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
             return;
@@ -447,8 +457,10 @@ impl DocumentMutator<'_> {
             set_input_checked_state(element, value.to_string());
         } else if (tag, attr) == tag_and_attr!("img", "src")
             || (cfg!(feature = "svg")
-                && element.name.ns == ns!(svg)
-                && matches!(&**tag, "image" | "feImage")
+                && matches!(
+                    element.name.expanded(),
+                    nsname!(svg:"image") | nsname!(svg:"feImage")
+                )
                 && *attr == local_name!("href"))
         {
             self.load_image(node_id);
@@ -473,7 +485,7 @@ impl DocumentMutator<'_> {
             self.restyle_for_attribute_change(node_id, &name.local);
         }
 
-        if name.ns == ns!() && name.local == local_name!("id") && node_is_in_document {
+        if name.expanded() == nsname!("id") && node_is_in_document {
             if let Some(old_id) = self.doc.nodes[node_id]
                 .element_data()
                 .and_then(|element| element.id.clone())
@@ -493,7 +505,7 @@ impl DocumentMutator<'_> {
         if !had_attr {
             return;
         }
-        if name.ns == ns!() && matches!(name.local, local_name!("required") | local_name!("type")) {
+        if matches!(name.expanded(), nsname!("required") | nsname!("type")) {
             element.flush_required_state();
         }
         element.presentational_hints.take();
@@ -517,11 +529,11 @@ impl DocumentMutator<'_> {
                 .attribute_changed(&name.local, old_value, None);
         }
 
-        if name.ns == ns!() && name.local == local_name!("id") {
+        if name.expanded() == nsname!("id") {
             element.id = None;
         }
 
-        if name.ns == ns!() && name.local == local_name!("class") {
+        if name.expanded() == nsname!("class") {
             element.classes.clear();
         }
 
@@ -542,24 +554,29 @@ impl DocumentMutator<'_> {
             element.flush_open_state();
         }
 
+        let mut selection_changed = false;
         // Update text input value
         if name.local == local_name!("value") {
             if let Some(input_data) = element.text_input_data_mut() {
-                input_data.set_text(
-                    &mut self.doc.font_ctx.lock().unwrap(),
-                    &mut self.doc.layout_ctx,
-                    "",
-                );
+                if input_data.editor.raw_text() != "" {
+                    let previous = input_data.selection_endpoints();
+                    input_data.set_text(
+                        &mut self.doc.font_ctx.lock().unwrap(),
+                        &mut self.doc.layout_ctx,
+                        "",
+                    );
+                    if self.doc.focus_node_id == Some(node_id) {
+                        self.doc.focused_input_committed_value =
+                            Some(input_data.editor.raw_text().to_string());
+                    }
+                    selection_changed = input_data.selection_endpoints() != previous;
+                }
             }
         }
-
         let tag = &element.name.local;
         let attr = &name.local;
 
-        if name.ns == ns!()
-            && *attr == local_name!("media")
-            && matches!(tag.as_ref(), "style" | "link")
-        {
+        if name.expanded() == nsname!("media") && matches!(tag.as_ref(), "style" | "link") {
             self.doc.update_stylesheet_media(node_id, "");
             return;
         }
@@ -569,7 +586,7 @@ impl DocumentMutator<'_> {
             return;
         }
 
-        if name.ns == ns!() && *attr == local_name!("style") {
+        if name.expanded() == nsname!("style") {
             element.flush_style_attribute(&self.doc.guard, &self.doc.url.url_extra_data());
             node.set_restyle_hint(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
         } else if (tag, attr) == tag_and_attr!("input", "checked") {
@@ -581,6 +598,13 @@ impl DocumentMutator<'_> {
         } else if (tag, attr) == tag_and_attr!("iframe", "srcdoc") && node_is_in_document {
             // Fall back to loading from the `src` attribute (if any)
             self.load_iframe(node_id);
+        } else if (tag, attr) == tag_and_attr!("img", "src") && node_is_in_document {
+            self.doc.remove_pending_image_waiter(node_id);
+            self.doc.nodes[node_id].clear_image_data();
+        }
+        if selection_changed {
+            self.doc
+                .queue_selectionchange(node_id, self.doc.frame_time());
         }
     }
 
@@ -640,7 +664,7 @@ impl DocumentMutator<'_> {
             let index = parent.index_of_child(node_id).unwrap_or(0);
             parent.children.retain(|id| *id != node_id);
             if node_is_in_document {
-                self.restyle_for_child_list_change(parent_id, index..index);
+                self.restyle_for_child_list_change(parent_id, Range::from(index..index));
                 devtools!(
                     self,
                     MutationRecord::NodeRemoved(NodeRemoved { parent_id, node_id })
@@ -676,7 +700,7 @@ impl DocumentMutator<'_> {
             parent.children.retain(|id| *id != node_id);
 
             if parent_is_in_doc {
-                self.restyle_for_child_list_change(parent_id, index..index);
+                self.restyle_for_child_list_change(parent_id, Range::from(index..index));
                 devtools!(
                     self,
                     MutationRecord::NodeRemoved(NodeRemoved { parent_id, node_id })
@@ -696,7 +720,7 @@ impl DocumentMutator<'_> {
         self.mutations_occurred |= parent_is_in_doc && !children.is_empty();
 
         if parent_is_in_doc {
-            self.restyle_for_child_list_change(node_id, 0..0);
+            self.restyle_for_child_list_change(node_id, Range::from(0..0));
         }
 
         for child_id in children {
@@ -919,7 +943,7 @@ impl DocumentMutator<'_> {
             old_parent.children.retain(|id| *id != child_id);
 
             if child_was_in_doc {
-                self.restyle_for_child_list_change(old_parent_id, index..index);
+                self.restyle_for_child_list_change(old_parent_id, Range::from(index..index));
                 devtools!(
                     self,
                     MutationRecord::NodeRemoved(NodeRemoved {
@@ -937,7 +961,10 @@ impl DocumentMutator<'_> {
         let index = insert_children_fn(new_parent, child_ids);
 
         if new_parent_is_in_document {
-            self.restyle_for_child_list_change(parent_id, index..index + child_ids.len());
+            self.restyle_for_child_list_change(
+                parent_id,
+                Range::from(index..index + child_ids.len()),
+            );
         }
 
         for child_id in child_ids.iter().copied() {
@@ -1292,14 +1319,6 @@ impl<'doc> DocumentMutator<'doc> {
 
             let node = &mut doc.nodes[node_id];
 
-            // Clear the text selection if one of its endpoints references this node.
-            // This prevents stale selection endpoint references.
-            if doc.text_selection.anchor.node_or_parent == Some(node_id)
-                || doc.text_selection.focus.node_or_parent == Some(node_id)
-            {
-                doc.text_selection.clear();
-            }
-
             // Remove any snapshot for this node to prevent stale snapshot references
             // during style invalidation.
             if node.has_snapshot() {
@@ -1403,9 +1422,9 @@ impl<'doc> DocumentMutator<'doc> {
             self.doc.tx.clone(),
             self.doc.id(),
             Some(node.id),
+            url.clone(),
             self.doc.shell_provider.clone(),
             StylesheetHandler {
-                source_url: url.clone(),
                 guard: self.doc.guard.clone(),
                 net_provider: self.doc.net_provider.clone(),
                 abort_signal: self.doc.abort_signal.clone(),
@@ -1451,7 +1470,7 @@ impl<'doc> DocumentMutator<'doc> {
         self.doc.stylist.remove_stylesheet(stylesheet, &guard);
         self.doc
             .stylist
-            .force_stylesheet_origins_dirty(OriginSet::all());
+            .force_stylesheet_origins_dirty(Origin::Author.into());
 
         self.doc.nodes_to_stylesheet.remove(&node_id);
         self.doc.stylesheet_generation += 1;
@@ -1460,21 +1479,29 @@ impl<'doc> DocumentMutator<'doc> {
     /// Load the image of an `<img>`, or the href of an SVG `<image>` or `<feImage>`,
     /// which usvg reads from the image cache when parsing the `<svg>`.
     fn load_image(&mut self, target_id: NodeId) {
+        self.doc.remove_pending_image_waiter(target_id);
+
         let Some(element) = self.doc.nodes[target_id].element_data() else {
             return;
         };
-        let raw_src = if element.name.ns == ns!(svg) {
-            // usvg resolves `data:` URLs and `#fragment` references itself
-            element
-                .svg_href()
-                .filter(|href| !href.starts_with('#') && !is_data_url(href))
-        } else {
-            element.attr(local_name!("src"))
-        };
-        let Some(raw_src) = raw_src.filter(|src| !src.is_empty()) else {
-            return;
-        };
-        let Some(src) = self.doc.resolve_url(raw_src) else {
+        let is_html_img = element.is_html_img();
+        let raw_src = element.image_source_attr();
+        let has_src = raw_src.is_some();
+        let Some(src) = raw_src
+            .filter(|src| !src.is_empty())
+            .and_then(|src| self.doc.resolve_url(src))
+        else {
+            if is_html_img {
+                self.doc.nodes[target_id].clear_image_data();
+                if has_src {
+                    let timestamp = self.doc.frame_time();
+                    self.doc.queue_ua_event(
+                        target_id,
+                        blitz_traits::events::DomEventData::Error,
+                        timestamp,
+                    );
+                }
+            }
             return;
         };
 
@@ -1487,6 +1514,14 @@ impl<'doc> DocumentMutator<'doc> {
                 SpecialElementData::Image(Box::new(cached_image.clone()));
             node.clear_layout_cache();
             node.insert_damage(ALL_DAMAGE);
+            if is_html_img {
+                let timestamp = self.doc.frame_time();
+                self.doc.queue_ua_event(
+                    target_id,
+                    blitz_traits::events::DomEventData::Load,
+                    timestamp,
+                );
+            }
             return;
         }
 
@@ -1564,11 +1599,7 @@ impl<'doc> DocumentMutator<'doc> {
             return;
         }
 
-        // Add content of "value" attribute as a text node child if:
-        //   - Tag name is
-        if let ("input", Some("button" | "submit" | "reset"), Some(value)) =
-            (tagname, type_attr, value)
-        {
+        if let Some(value) = value.filter(|_| data.is_button_input()) {
             let value = value.to_string();
             let id = self.create_text_node(&value);
             self.append_children(target_id, &[id]);
@@ -1590,7 +1621,7 @@ impl<'doc> DocumentMutator<'doc> {
                 ],
             );
             let label_id = self.create_element(qual_name!("label", html), vec![]);
-            let text_id = self.create_text_node("No File Selected");
+            let text_id = self.create_text_node(crate::form::EMPTY_FILE_INPUT_LABEL);
             let button_text_id = self.create_text_node("Browse");
             self.append_children(target_id, &[button_id, label_id]);
             self.append_children(label_id, &[text_id]);
@@ -1600,7 +1631,7 @@ impl<'doc> DocumentMutator<'doc> {
 }
 
 /// Set 'checked' state on an input based on given attributevalue
-fn is_data_url(url: &str) -> bool {
+pub(crate) fn is_data_url(url: &str) -> bool {
     url.trim_start()
         .get(..5)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))

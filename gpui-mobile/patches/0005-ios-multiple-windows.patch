@@ -1052,7 +1052,7 @@ index 18a1aa6..31db1f2 100644
  ///
  /// On the main thread such a wait can never end, so `what` fails at once
 diff --git a/src/ios/window.rs b/src/ios/window.rs
-index 216f176..1ae8824 100644
+index 34c9ed6..e97447b 100644
 --- a/src/ios/window.rs
 +++ b/src/ios/window.rs
 @@ -17,10 +17,11 @@ use crate::frame_demand::FrameDemand;

@@ -392,26 +392,43 @@ impl BaseDocument {
                 }
             }
             "grid-template-columns" | "grid-template-rows"
-                if display.inside() == DisplayInside::Grid =>
+                if matches!(
+                    display.inside(),
+                    DisplayInside::Grid | DisplayInside::GridLanes
+                ) =>
             {
-                if let Some(info) =
+                let track_list =
                     node.element_data()
                         .and_then(|data| match &data.detailed_layout_info {
-                            taffy::DetailedLayoutInfo::Grid(info) => Some(info),
-                            _ => None,
-                        })
-                {
-                    return if property_name == "grid-template-columns" {
-                        info.grid_template_columns(zoom)
-                    } else {
-                        info.grid_template_rows(zoom)
-                    };
+                            taffy::DetailedLayoutInfo::Grid(info) => {
+                                Some(if property_name == "grid-template-columns" {
+                                    info.grid_template_columns(zoom)
+                                } else {
+                                    info.grid_template_rows(zoom)
+                                })
+                            }
+                            taffy::DetailedLayoutInfo::GridLanes(info) => {
+                                Some(if property_name == "grid-template-columns" {
+                                    info.grid_template_columns(zoom)
+                                } else {
+                                    info.grid_template_rows(zoom)
+                                })
+                            }
+                            taffy::DetailedLayoutInfo::None => None,
+                        });
+                if let Some(track_list) = track_list {
+                    return track_list;
                 }
             }
             // Browsers serialize the `grid-template` shorthand from the computed
             // track lists, except that a `none` track list on a grid container
             // is replaced by the used (implicit) track sizes.
-            "grid-template" if display.inside() == DisplayInside::Grid => {
+            "grid-template"
+                if matches!(
+                    display.inside(),
+                    DisplayInside::Grid | DisplayInside::GridLanes
+                ) =>
+            {
                 let pos_styles = styles.get_position();
                 let rows_are_none =
                     matches!(pos_styles.grid_template_rows, GridTemplateComponent::None);
@@ -419,27 +436,35 @@ impl BaseDocument {
                     pos_styles.grid_template_columns,
                     GridTemplateComponent::None
                 );
-                let info = node
-                    .element_data()
-                    .and_then(|data| match &data.detailed_layout_info {
-                        taffy::DetailedLayoutInfo::Grid(info) => Some(info),
-                        _ => None,
-                    });
-                if let Some(info) = info
-                    && (rows_are_none || columns_are_none)
+                if (rows_are_none || columns_are_none)
                     && matches!(pos_styles.grid_template_areas, GridTemplateAreas::None)
                 {
-                    let rows = if rows_are_none {
-                        info.grid_template_rows(zoom)
-                    } else {
-                        pos_styles.grid_template_rows.to_css_string()
-                    };
-                    let columns = if columns_are_none {
-                        info.grid_template_columns(zoom)
-                    } else {
-                        pos_styles.grid_template_columns.to_css_string()
-                    };
-                    return format!("{rows} / {columns}");
+                    let used =
+                        node.element_data()
+                            .and_then(|data| match &data.detailed_layout_info {
+                                taffy::DetailedLayoutInfo::Grid(info) => Some((
+                                    info.grid_template_rows(zoom),
+                                    info.grid_template_columns(zoom),
+                                )),
+                                taffy::DetailedLayoutInfo::GridLanes(info) => Some((
+                                    info.grid_template_rows(zoom),
+                                    info.grid_template_columns(zoom),
+                                )),
+                                taffy::DetailedLayoutInfo::None => None,
+                            });
+                    if let Some((used_rows, used_columns)) = used {
+                        let rows = if rows_are_none {
+                            used_rows
+                        } else {
+                            pos_styles.grid_template_rows.to_css_string()
+                        };
+                        let columns = if columns_are_none {
+                            used_columns
+                        } else {
+                            pos_styles.grid_template_columns.to_css_string()
+                        };
+                        return format!("{rows} / {columns}");
+                    }
                 }
             }
             "width" | "height" if has_layout_box => {
@@ -497,16 +522,21 @@ impl BaseDocument {
                 return format_used_px(padding);
             }
             "transform-origin" | "perspective-origin" if has_layout_box => {
-                // Used value: percentages resolved against the border box
+                // Used value: percentages resolved against the transform reference box
+                // (or border box for perspective-origin)
                 let layout = self.physical_unrounded_geometry(node_id).1;
                 let resolve = |value: &LengthPercentage, basis: f32| {
                     format_used_px(value.resolve(CSSPixelLength::new(basis)).px())
                 };
                 let box_styles = styles.get_box();
                 return if property_name == "transform-origin" {
+                    let reference_box = crate::stylo_to_kurbo::css_transform_reference_box(
+                        &layout,
+                        box_styles.transform_box,
+                    );
                     let origin = &box_styles.transform_origin;
-                    let x = resolve(&origin.horizontal, layout.size.width);
-                    let y = resolve(&origin.vertical, layout.size.height);
+                    let x = resolve(&origin.horizontal, reference_box.width().px());
+                    let y = resolve(&origin.vertical, reference_box.height().px());
                     if origin.depth.px() == 0.0 {
                         format!("{x} {y}")
                     } else {
@@ -653,17 +683,14 @@ impl BaseDocument {
                 }
             }
             "transform" if has_layout_box => {
-                let transform = &styles.get_box().transform;
+                let box_styles = styles.get_box();
+                let transform = &box_styles.transform;
                 if !transform.0.is_empty() {
                     // Used value: the transform list resolved to a matrix, with
-                    // percentages resolved against the border box
-                    let layout = node.final_layout();
-                    let reference_box = euclid::Rect::new(
-                        euclid::Point2D::new(CSSPixelLength::new(0.0), CSSPixelLength::new(0.0)),
-                        euclid::Size2D::new(
-                            CSSPixelLength::new(layout.size.width),
-                            CSSPixelLength::new(layout.size.height),
-                        ),
+                    // percentages resolved against the transform reference box
+                    let reference_box = crate::stylo_to_kurbo::css_transform_reference_box(
+                        node.final_layout(),
+                        box_styles.transform_box,
                     );
                     if let Ok((matrix, is_3d)) =
                         transform.to_transform_3d_matrix_f64(Some(&reference_box))
@@ -698,7 +725,10 @@ impl BaseDocument {
                 parent_id = parent.parent;
                 continue;
             }
-            return matches!(display.inside(), DisplayInside::Flex | DisplayInside::Grid);
+            return matches!(
+                display.inside(),
+                DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes
+            );
         }
         false
     }
