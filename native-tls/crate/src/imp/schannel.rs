@@ -51,6 +51,28 @@ impl fmt::Debug for Error {
     }
 }
 
+// Picacho patch 0003: SChannel has no Encrypted ClientHello.
+#[derive(Clone)]
+pub struct Rejection {
+    pub public_name: String,
+    pub certificate: Certificate,
+    pub retry_configs: Option<Vec<u8>>,
+}
+
+pub fn ech_supported() -> bool {
+    false
+}
+
+pub fn ech_usable(_: &[u8]) -> bool {
+    false
+}
+
+impl Error {
+    pub fn ech_rejection(&self) -> Option<&Rejection> {
+        None
+    }
+}
+
 impl From<io::Error> for Error {
     fn from(error: io::Error) -> Error {
         Error(error)
@@ -443,6 +465,17 @@ impl<S: io::Read + io::Write> TlsStream<S> {
                 Protocol::Tls13 => Some(crate::Protocol::Tlsv13),
                 _ => None,
             }))
+    }
+
+    // Picacho patch 0003.
+    pub fn ech_accepted(&self) -> bool {
+        false
+    }
+
+    // Picacho patch 0003: the schannel crate doesn't wrap SChannel's keying material exporter.
+    #[allow(clippy::unnecessary_wraps)]
+    pub fn tls_exporter(&self) -> Result<Option<Vec<u8>>, Error> {
+        Ok(None)
     }
 
     pub fn negotiated_cipher(&self) -> Result<Option<String>, Error> {

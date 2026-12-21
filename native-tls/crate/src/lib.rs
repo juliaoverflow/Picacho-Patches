@@ -99,7 +99,12 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 use std::any::Any;
+use std::sync::Arc;
 use std::{error, fmt, io, result};
+
+// Only OpenSSL 4.0 or later asks which configurations it may use.
+#[cfg_attr(not(have_ech), allow(dead_code))]
+mod ech_configs;
 
 #[cfg_attr(target_vendor = "apple", path = "imp/security_framework.rs")]
 #[cfg_attr(target_os = "windows", path = "imp/schannel.rs")]
@@ -111,6 +116,8 @@ mod imp;
 
 #[cfg(test)]
 mod test;
+#[cfg(all(test, have_ech))]
+mod ech_test;
 
 /// A typedef of the result-type returned by many methods.
 pub type Result<T> = result::Result<T, Error>;
@@ -134,6 +141,103 @@ impl fmt::Debug for Error {
     fn fmt(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
         fmt::Debug::fmt(&self.0, fmt)
     }
+}
+
+impl Error {
+    /// Picacho patch 0003: the server rejected Encrypted ClientHello and
+    /// authenticated itself for the configuration's public name (RFC 9849
+    /// section 6.1.7), so what it says of its configurations can be acted
+    /// on. `None` for every other failure, a rejection by a server that
+    /// didn't authenticate itself included, and always from a connector
+    /// that accepts invalid certificates.
+    #[must_use]
+    pub fn ech_rejection(&self) -> Option<EchRejection> {
+        self.0.ech_rejection().map(|r| EchRejection(r.clone()))
+    }
+}
+
+/// Picacho patch 0003: an authenticated rejection of Encrypted ClientHello.
+#[derive(Clone)]
+pub struct EchRejection(imp::Rejection);
+
+impl EchRejection {
+    /// The public name the server authenticated itself for.
+    #[must_use]
+    pub fn public_name(&self) -> &str {
+        &self.0.public_name
+    }
+
+    /// The certificate it did so with.
+    #[must_use]
+    pub fn certificate(&self) -> Certificate {
+        Certificate(self.0.certificate.clone())
+    }
+
+    /// The `ECHConfigList` to retry with (`retry_configs`), as the server
+    /// sent it; `None` where it sent none.
+    #[must_use]
+    pub fn retry_configs(&self) -> Option<&[u8]> {
+        self.0.retry_configs.as_deref()
+    }
+}
+
+impl fmt::Debug for EchRejection {
+    fn fmt(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
+        fmt.debug_struct("EchRejection")
+            .field("public_name", &self.0.public_name)
+            .field("retry_configs", &self.0.retry_configs.is_some())
+            .finish()
+    }
+}
+
+/// Picacho patch 0003: what a connection's ClientHello says of Encrypted
+/// ClientHello (RFC 9849).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EncryptedHello {
+    /// Nothing.
+    #[default]
+    Off,
+    /// A dummy extension (section 6.2): the connection isn't encrypted, but
+    /// looks like the ones that are.
+    Grease,
+    /// Offered, with the first usable configuration of an `ECHConfigList`;
+    /// `Grease` where none is. The connection then takes TLS 1.3 only, and
+    /// fails where the server rejects it (`Error::ech_rejection`).
+    Configs(Vec<u8>),
+}
+
+/// How a connector chooses, by the name connected to.
+#[derive(Clone)]
+struct EchChoice(Arc<dyn Fn(&str) -> EncryptedHello + Send + Sync>);
+
+impl EchChoice {
+    #[allow(dead_code)]
+    fn choose(&self, domain: &str) -> EncryptedHello {
+        (self.0)(domain)
+    }
+}
+
+/// Picacho patch 0003: whether this build's TLS library has Encrypted
+/// ClientHello (OpenSSL 4.0 or later). Without it, connectors ignore
+/// `TlsConnectorBuilder::encrypted_hello`.
+#[must_use]
+pub fn ech_supported() -> bool {
+    imp::ech_supported()
+}
+
+/// Picacho patch 0003: whether `list` (an `ECHConfigList`) holds a
+/// configuration this build can use.
+#[must_use]
+pub fn ech_usable(list: &[u8]) -> bool {
+    imp::ech_usable(list)
+}
+
+/// Picacho patch 0003: whether `list` reads as an `ECHConfigList` (RFC 9849
+/// section 4), whatever its configurations.
+#[must_use]
+pub fn ech_well_formed(list: &[u8]) -> bool {
+    ech_configs::well_formed(list)
 }
 
 impl From<imp::Error> for Error {
@@ -351,6 +455,8 @@ pub struct TlsConnectorBuilder {
     accept_invalid_hostnames: bool,
     use_sni: bool,
     disable_built_in_roots: bool,
+    #[allow(dead_code)]
+    ech: Option<EchChoice>,
     #[cfg(feature = "alpn")]
     alpn: Vec<Box<str>>,
 }
@@ -447,6 +553,19 @@ impl TlsConnectorBuilder {
         self
     }
 
+    /// Picacho patch 0003: asks `choose`, for each connection and with the
+    /// name connected to, what its ClientHello says of Encrypted ClientHello.
+    /// It runs on the thread calling `connect`, before anything is sent.
+    ///
+    /// Without it, nothing is.
+    pub fn encrypted_hello(
+        &mut self,
+        choose: impl Fn(&str) -> EncryptedHello + Send + Sync + 'static,
+    ) -> &mut TlsConnectorBuilder {
+        self.ech = Some(EchChoice(Arc::new(choose)));
+        self
+    }
+
     /// Creates a new `TlsConnector`.
     pub fn build(&self) -> Result<TlsConnector> {
         let connector = imp::TlsConnector::new(self)?;
@@ -494,6 +613,7 @@ impl TlsConnector {
             accept_invalid_certs: false,
             accept_invalid_hostnames: false,
             disable_built_in_roots: false,
+            ech: None,
             #[cfg(feature = "alpn")]
             alpn: vec![],
         }
@@ -715,6 +835,22 @@ impl<S: io::Read + io::Write> TlsStream<S> {
     #[cfg_attr(docsrs, doc(cfg(feature = "alpn")))]
     pub fn negotiated_alpn(&self) -> Result<Option<Vec<u8>>> {
         Ok(self.0.negotiated_alpn()?)
+    }
+
+    /// Picacho patch 0003: whether the server took the encrypted ClientHello.
+    #[must_use]
+    pub fn ech_accepted(&self) -> bool {
+        self.0.ech_accepted()
+    }
+
+    /// Picacho patch 0003: the tls-exporter channel binding data as defined
+    /// in [RFC 9266]; `None` where it isn't defined for the connection (TLS
+    /// 1.2, whose renegotiation this crate leaves on) or the platform can't
+    /// export it (Windows, Apple platforms).
+    ///
+    /// [RFC 9266]: https://www.rfc-editor.org/rfc/rfc9266
+    pub fn tls_exporter(&self) -> Result<Option<Vec<u8>>> {
+        Ok(self.0.tls_exporter()?)
     }
 
     /// Picacho patch 0001: the protocol version the handshake settled on;

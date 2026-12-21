@@ -1,0 +1,16 @@
+Connector layers can call the inner connector again
+
+diff --git a/src/connect.rs b/src/connect.rs
+index bd41a0c..d8d7a0f 100644
+--- a/src/connect.rs
++++ b/src/connect.rs
+@@ -1310,7 +1310,8 @@ type BoxConn = Box<dyn AsyncConnWithInfo>;
+ 
+ pub(crate) mod sealed {
+     use super::*;
+-    #[derive(Debug)]
++    // Picacho patch 0003: `Clone`, so a layer can connect again.
++    #[derive(Clone, Debug)]
+     pub struct Unnameable(pub(super) Uri);
+ 
+     pin_project! {

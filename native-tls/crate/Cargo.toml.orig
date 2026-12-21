@@ -37,6 +37,7 @@ tempfile = "3.1.0"
 schannel = "0.1.28"
 
 [target.'cfg(not(any(target_os = "windows", target_vendor = "apple")))'.dependencies]
+foreign-types = "0.3.1"
 log = "0.4.27"
 openssl = "0.10.75"
 openssl-sys = "0.9.111"

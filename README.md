@@ -29,8 +29,8 @@ patched here.
 | [imap-next](imap-next) 0.3.4 | Commands encoded by the caller; a literal refused with NO ends its command; each response's bytes as received |
 | [imap-types](imap-types) 2.0.0-alpha.8 | The types for imap-codec's patches: Gmail FETCH items, object ids, PREVIEW, SAVEDATE, ANNOTATION, STATUS APPENDLIMIT, BINARY's origin |
 | [mail-auth](mail-auth) 0.17.2 | Authentication-Results entries for methods the crate doesn't build (Picacho Server's `bimi`), also in ARC seals |
-| [native-tls](native-tls) 0.2.18 | The negotiated TLS version and cipher suite (`negotiated_protocol`, `negotiated_cipher`) |
-| [reqwest](reqwest) 0.13.5 | The negotiated TLS version and cipher suite in `TlsInfo` with native-tls; Extended CONNECT (RFC 8441) and blocking upgrades |
+| [native-tls](native-tls) 0.2.18 | The negotiated TLS version and cipher suite (`negotiated_protocol`, `negotiated_cipher`); the peer's certificate chain; Encrypted ClientHello with OpenSSL 4 (RFC 9849); the tls-exporter channel binding (RFC 9266) |
+| [reqwest](reqwest) 0.13.5 | The negotiated TLS version and cipher suite in `TlsInfo` with native-tls; Extended CONNECT (RFC 8441) and blocking upgrades; connector layers can connect again |
 | [schannel](schannel) 0.1.31 | The negotiated protocol and cipher suite, for native-tls |
 | [stylo_derive](stylo_derive) 0.26.0 | ToCss explicit error type |
 | [wasm_thread](wasm_thread) 0.3.3 | No `eval` (strict content security policies) |

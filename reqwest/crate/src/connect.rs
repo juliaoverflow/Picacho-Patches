@@ -1310,7 +1310,8 @@ type BoxConn = Box<dyn AsyncConnWithInfo>;
 
 pub(crate) mod sealed {
     use super::*;
-    #[derive(Debug)]
+    // Picacho patch 0003: `Clone`, so a layer can connect again.
+    #[derive(Clone, Debug)]
     pub struct Unnameable(pub(super) Uri);
 
     pin_project! {

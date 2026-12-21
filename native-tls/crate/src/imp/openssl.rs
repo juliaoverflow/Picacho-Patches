@@ -13,8 +13,11 @@ use openssl_probe::ProbeResult;
 use std::sync::LazyLock;
 use std::{error, fmt, io};
 
-use crate::{Protocol, TlsAcceptorBuilder, TlsConnectorBuilder};
+use crate::{EchChoice, EncryptedHello, Protocol, TlsAcceptorBuilder, TlsConnectorBuilder};
 use log::debug;
+
+mod ech;
+pub use ech::{supported as ech_supported, usable as ech_usable, Rejection};
 
 static PROBE_RESULT: LazyLock<ProbeResult> = LazyLock::new(openssl_probe::probe);
 
@@ -117,6 +120,7 @@ fn load_android_root_certs(connector: &mut SslContextBuilder) -> Result<(), Erro
 pub enum Error {
     Normal(ErrorStack),
     Ssl(ssl::Error, X509VerifyResult),
+    EchRejected(ssl::Error, Box<Rejection>),
     EmptyChain,
     NotPkcs8,
     AlpnTooLong,
@@ -126,7 +130,7 @@ impl error::Error for Error {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match *self {
             Error::Normal(ref e) => error::Error::source(e),
-            Error::Ssl(ref e, _) => error::Error::source(e),
+            Error::Ssl(ref e, _) | Error::EchRejected(ref e, _) => error::Error::source(e),
             Error::EmptyChain => None,
             Error::NotPkcs8 => None,
             Error::AlpnTooLong => None,
@@ -138,7 +142,9 @@ impl fmt::Display for Error {
     fn fmt(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
         match *self {
             Error::Normal(ref e) => fmt::Display::fmt(e, fmt),
-            Error::Ssl(ref e, X509VerifyResult::OK) => fmt::Display::fmt(e, fmt),
+            Error::Ssl(ref e, X509VerifyResult::OK) | Error::EchRejected(ref e, _) => {
+                fmt::Display::fmt(e, fmt)
+            }
             Error::Ssl(ref e, v) => write!(fmt, "{} ({})", e, v),
             Error::EmptyChain => write!(
                 fmt,
@@ -146,6 +152,16 @@ impl fmt::Display for Error {
             ),
             Error::NotPkcs8 => write!(fmt, "expected PKCS#8 PEM"),
             Error::AlpnTooLong => write!(fmt, "ALPN too long"),
+        }
+    }
+}
+
+impl Error {
+    // Picacho patch 0003.
+    pub fn ech_rejection(&self) -> Option<&Rejection> {
+        match *self {
+            Error::EchRejected(_, ref rejection) => Some(rejection),
+            _ => None,
         }
     }
 }
@@ -259,7 +275,10 @@ impl<S> From<ssl::HandshakeError<S>> for HandshakeError<S> {
             ssl::HandshakeError::SetupFailure(e) => HandshakeError::Failure(e.into()),
             ssl::HandshakeError::Failure(e) => {
                 let v = e.ssl().verify_result();
-                HandshakeError::Failure(Error::Ssl(e.into_error(), v))
+                HandshakeError::Failure(match ech::rejection(e.ssl(), e.error()) {
+                    Some(rejection) => Error::EchRejected(e.into_error(), Box::new(rejection)),
+                    None => Error::Ssl(e.into_error(), v),
+                })
             }
             ssl::HandshakeError::WouldBlock(s) => {
                 HandshakeError::WouldBlock(MidHandshakeTlsStream(s))
@@ -280,6 +299,7 @@ pub struct TlsConnector {
     use_sni: bool,
     accept_invalid_hostnames: bool,
     accept_invalid_certs: bool,
+    ech: Option<EchChoice>,
 }
 
 impl TlsConnector {
@@ -333,6 +353,7 @@ impl TlsConnector {
             use_sni: builder.use_sni,
             accept_invalid_hostnames: builder.accept_invalid_hostnames,
             accept_invalid_certs: builder.accept_invalid_certs,
+            ech: builder.ech.clone(),
         })
     }
 
@@ -347,6 +368,17 @@ impl TlsConnector {
             .verify_hostname(!self.accept_invalid_hostnames);
         if self.accept_invalid_certs {
             ssl.set_verify(SslVerifyMode::NONE);
+        }
+        match self.ech.as_ref().map(|ech| ech.choose(domain)) {
+            None | Some(EncryptedHello::Off) => {}
+            Some(EncryptedHello::Grease) => ech::grease(&mut ssl),
+            Some(EncryptedHello::Configs(list)) => {
+                // RFC 9849 section 6.1: as without configurations where
+                // none can be used.
+                if !ech::offer(&mut ssl, &list)? {
+                    ech::grease(&mut ssl);
+                }
+            }
         }
 
         let s = ssl.connect(domain, stream)?;
@@ -513,6 +545,24 @@ impl<S: io::Read + io::Write> TlsStream<S> {
             .current_cipher()
             .map(|cipher| cipher.name().to_owned())
             .filter(|name| !name.is_empty() && name != "(NONE)"))
+    }
+
+    // Picacho patch 0003.
+    pub fn ech_accepted(&self) -> bool {
+        ech::accepted(self.0.ssl())
+    }
+
+    // Picacho patch 0003: RFC 9266 defines the binding for TLS 1.2 only with
+    // the extended master secret and without renegotiation, which this
+    // crate's connections allow, so only TLS 1.3 has it.
+    pub fn tls_exporter(&self) -> Result<Option<Vec<u8>>, Error> {
+        let ssl = self.0.ssl();
+        if ssl.version_str() != "TLSv1.3" {
+            return Ok(None);
+        }
+        let mut material = vec![0; 32];
+        ssl.export_keying_material(&mut material, "EXPORTER-Channel-Binding", None)?;
+        Ok(Some(material))
     }
 
     pub fn tls_server_end_point(&self) -> Result<Option<Vec<u8>>, Error> {

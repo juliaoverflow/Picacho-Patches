@@ -46,6 +46,18 @@ so they share one connection with the same certificate checks and proxy.
 Remove this patch when upstream reqwest passes `ext::Protocol` through and has
 a blocking upgrade.
 
+### 0003 Cloneable connector request
+
+The request a connector layer gets (`Unnameable`, sealed) is `Clone`, so a
+layer can call the connector it wraps more than once.
+
+Picacho's layer needs a second transport connection where a server refuses
+Encrypted ClientHello and gives new configurations (RFC 9849 section 6.1.6).
+Upstream's request can only be used once, and repeating the whole HTTP request
+instead isn't possible for bodies that are streamed.
+
+Remove this patch when upstream's connector request is `Clone`.
+
 ## Upgrading
 
 ```sh
