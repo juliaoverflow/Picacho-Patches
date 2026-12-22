@@ -37,9 +37,8 @@ with a TSIG signature, which covers the options.
 - `DoqErrorCode::UnspecifiedError` (0x5), which unknown codes too large for
   the enum read back as (§4.3.4).
 
-Two things §4.3.3 lists don't close the connection. A response that can't be
-parsed: its records are a zone's, whose owner would get to end everyone
-else's queries. And one with `edns-tcp-keepalive`: the answer is good.
+A response that can't be parsed doesn't close the connection: its records are
+a zone's, whose owner would get to end everyone else's queries.
 
 ### 0004 DoH authority
 
@@ -62,6 +61,19 @@ hickory-resolver connects again and sends it there.
 - TLS sessions aren't resumed (§5.5.3: not from another address), unless the
   caller's configuration has 0-RTT on. quinn's address validation tokens were
   kept for one connection only already.
+
+### 0006 DoQ servers
+
+- A server that timed out, refused or failed the handshake isn't tried again
+  for 30 seconds, doubled each time up to an hour (RFC 9250 §5.2 suggests an
+  hour, which one lost handshake would cost where nothing else may be asked).
+  It's remembered by its address, name and this computer's own address, and
+  not at all if it answered within the last hour.
+  `quic::forget_servers` has them all tried again.
+- A connection that has idled for three quarters of its timeout isn't used
+  again (§4.4). quinn doesn't tell the server's timeout, so it's taken for the
+  30 seconds offered until a connection is found closed sooner.
+- A response with `edns-tcp-keepalive` is a protocol error (§5.5.2).
 
 Remove a patch when Picacho moves to an upstream release that does the same.
 

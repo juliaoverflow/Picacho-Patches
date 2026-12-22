@@ -11,12 +11,14 @@ mod quic_client_stream;
 mod quic_config;
 mod quic_server;
 mod quic_stream;
+mod servers;
 
 #[cfg(feature = "__h3")]
 pub(crate) use self::quic_client_stream::connect_quic;
 pub use self::quic_client_stream::{QuicClientStream, QuicClientStreamBuilder};
 pub use self::quic_server::{QuicServer, QuicStreams};
 pub use self::quic_stream::{DoqErrorCode, QuicStream};
+pub use self::servers::forget_servers;
 
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 

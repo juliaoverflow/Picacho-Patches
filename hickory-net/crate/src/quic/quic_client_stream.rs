@@ -13,12 +13,16 @@ use core::{
     task::{Context, Poll},
     time::Duration,
 };
-use std::io;
-use std::sync::Arc;
+use std::{
+    io,
+    sync::{Arc, Mutex, PoisonError},
+    time::Instant,
+};
 
 use futures_util::stream::Stream;
 use quinn::{
-    ClientConfig, Connection, Endpoint, TransportConfig, VarInt, crypto::rustls::QuicClientConfig,
+    ClientConfig, Connection, ConnectionError, Endpoint, TransportConfig, VarInt,
+    crypto::rustls::QuicClientConfig,
 };
 use rustls::client::Resumption;
 use tokio::time::timeout;
@@ -40,7 +44,10 @@ use crate::{
     xfer::{CONNECT_TIMEOUT, DnsExchange, DnsRequestSender, DnsResponseStream},
 };
 
-use super::{address_toward, quic_config, quic_stream};
+use super::{
+    address_toward, quic_config, quic_stream,
+    servers::{Attempt, Server},
+};
 
 /// A DNS client connection for DNS-over-QUIC
 #[must_use = "futures do nothing unless polled"]
@@ -53,6 +60,8 @@ pub struct QuicClientStream {
     request_timeout: Option<Duration>,
     /// This computer's address toward the server when the connection was made.
     pub(super) connected_from: Option<IpAddr>,
+    /// When the server was last heard from: its last answer, or the handshake.
+    pub(super) heard: Arc<Mutex<Instant>>,
 }
 
 impl Display for QuicClientStream {
@@ -73,8 +82,26 @@ impl QuicClientStream {
         now.is_some() && self.connected_from.is_some() && now != self.connected_from
     }
 
+    /// Whether the connection idled out, or is about to: RFC 9250 section 4.4 has a query then sent
+    /// over a new one.
+    fn has_idled(&self) -> bool {
+        let heard = *self.heard.lock().unwrap_or_else(PoisonError::into_inner);
+        let idle = heard.elapsed();
+        let server = Server {
+            at: self.name_server,
+            name: self.server_name.clone(),
+            from: self.connected_from,
+        };
+        if let Some(ConnectionError::TimedOut) = self.quic_connection.close_reason() {
+            server.idled_out(idle);
+            return true;
+        }
+        server.may_idle_out(idle)
+    }
+
     async fn inner_send(
         connection: Connection,
+        heard: Arc<Mutex<Instant>>,
         message: DnsRequest,
     ) -> Result<DnsResponse, NetError> {
         let mut message = message.into_parts().0;
@@ -95,18 +122,24 @@ impl QuicClientStream {
         };
 
         let result = transaction.run(message).await;
-        let violated = match &result {
+        if result.is_ok() {
+            *heard.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+        }
+        let violation = match &result {
             // Only a zone transfer has more than one response.
-            Ok(_) => !zone_transfer && transaction.stream.has_more(),
-            Err(error) => is_protocol_error(error),
+            Ok(_) if !zone_transfer && transaction.stream.has_more() => {
+                Some("more than one response to a query")
+            }
+            // Specific to TCP, and forbidden here (RFC 9250 section 5.5.2).
+            Ok(response) if has_keepalive(response) => Some("edns-tcp-keepalive over QUIC"),
+            Ok(_) => None,
+            Err(error) => is_protocol_error(error).then_some(""),
         };
-        if violated {
-            connection.close(DoqErrorCode::ProtocolError.into(), b"");
-        }
-        match result {
-            Ok(_) if violated => Err(NetError::from("more than one response to a query")),
-            result => result,
-        }
+        let Some(violation) = violation else {
+            return result;
+        };
+        connection.close(DoqErrorCode::ProtocolError.into(), b"");
+        result.and(Err(NetError::from(violation)))
     }
 }
 
@@ -141,6 +174,11 @@ impl Drop for Transaction {
         let _ = self.stream.reset(DoqErrorCode::RequestCancelled);
         let _ = self.stream.stop(DoqErrorCode::RequestCancelled);
     }
+}
+
+fn has_keepalive(response: &DnsResponse) -> bool {
+    let edns = response.edns.as_ref();
+    edns.is_some_and(|edns| edns.option(EdnsCode::Keepalive).is_some())
 }
 
 /// Whether the server broke the protocol, for which RFC 9250 section 4.3.3 has the connection
@@ -281,14 +319,14 @@ impl DnsRequestSender for QuicClientStream {
             panic!("can not send messages after stream is shutdown")
         }
 
-        // The error has the resolver connect again: where the connection is over (idle, most
-        // often; RFC 9250 section 4.4), and where this computer has moved, as the server isn't to
-        // follow it from one address to another (section 5.5.4).
-        if self.quic_connection.close_reason().is_some() || self.has_moved() {
+        // The error has the resolver connect again: where the connection is over or soon will be,
+        // and where this computer has moved, as the server isn't to follow it from one address to
+        // another (section 5.5.4).
+        if self.has_idled() || self.quic_connection.close_reason().is_some() || self.has_moved() {
             return NetError::ConnectionClosed.into();
         }
 
-        let send_fut = Self::inner_send(self.quic_connection.clone(), request);
+        let send_fut = Self::inner_send(self.quic_connection.clone(), self.heard.clone(), request);
 
         let Some(request_timeout) = self.request_timeout else {
             return Box::pin(send_fut).into();
@@ -456,7 +494,19 @@ impl QuicClientStreamBuilder {
         }
 
         let connected_from = address_toward(name_server).map(|address| address.ip());
-        let quic_connection = connect_quic(
+        let server = Server {
+            at: name_server,
+            name: server_name.clone(),
+            from: connected_from,
+        };
+        if server.is_left_alone() {
+            return Err(NetError::from(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "the server didn't answer over QUIC lately",
+            )));
+        }
+        let attempt = Attempt::new(server);
+        let connected = connect_quic(
             name_server,
             server_name.clone(),
             quic_stream::DOQ_ALPN,
@@ -464,7 +514,21 @@ impl QuicClientStreamBuilder {
             self.transport_config,
             endpoint,
         )
-        .await?;
+        .await;
+        let quic_connection = match connected {
+            Ok(connection) => {
+                attempt.succeeded();
+                connection
+            }
+            Err(error) => {
+                // What `connect_with_timeout` fails with; the rest never got to the server.
+                match error {
+                    NetError::Io(_) => attempt.failed(),
+                    _ => attempt.never_made(),
+                }
+                return Err(error);
+            }
+        };
 
         Ok(QuicClientStream {
             quic_connection,
@@ -473,6 +537,7 @@ impl QuicClientStreamBuilder {
             is_shutdown: false,
             request_timeout: self.request_timeout,
             connected_from,
+            heard: Arc::new(Mutex::new(Instant::now())),
         })
     }
 }

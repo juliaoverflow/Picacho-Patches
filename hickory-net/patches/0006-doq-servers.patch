@@ -1,0 +1,596 @@
+DoQ servers: one that does not answer is left alone, connections about to idle out are not used, edns-tcp-keepalive is a protocol error
+
+diff --git a/src/quic/client_tests.rs b/src/quic/client_tests.rs
+index 40227b5..ccebefe 100644
+--- a/src/quic/client_tests.rs
++++ b/src/quic/client_tests.rs
+@@ -5,10 +5,11 @@ use core::{
+     sync::atomic::{AtomicUsize, Ordering},
+     time::Duration,
+ };
+-use std::sync::Arc;
++use std::{sync::Arc, time::Instant};
+ 
+ use quinn::{
+-    Connection, ConnectionError, Endpoint, ServerConfig, VarInt, crypto::rustls::QuicServerConfig,
++    Connection, ConnectionError, Endpoint, ServerConfig, TransportConfig, VarInt,
++    crypto::rustls::QuicServerConfig,
+ };
+ use rustls::{
+     ClientConfig, NamedGroup, RootCertStore, ServerConfig as TlsServerConfig,
+@@ -39,11 +40,16 @@ const NAME: &str = "ns.example.com";
+ /// A server, and what a client needs to trust it.
+ struct Server {
+     endpoint: Endpoint,
++    config: ServerConfig,
+     trusted: CertificateDer<'static>,
+ }
+ 
+ impl Server {
+     fn new() -> Self {
++        Self::speaking(b"doq")
++    }
++
++    fn speaking(protocol: &[u8]) -> Self {
+         let made = rcgen::generate_simple_self_signed([NAME.to_owned()]).unwrap();
+         let trusted = made.cert.der().clone();
+         let key = PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
+@@ -53,11 +59,24 @@ impl Server {
+             .with_no_client_auth()
+             .with_single_cert(vec![trusted.clone()], key.into())
+             .unwrap();
+-        tls.alpn_protocols = vec![b"doq".to_vec()];
++        tls.alpn_protocols = vec![protocol.to_vec()];
+         let crypto = QuicServerConfig::try_from(tls).unwrap();
+         let config = ServerConfig::with_crypto(Arc::new(crypto));
+-        let endpoint = Endpoint::server(config, SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+-        Self { endpoint, trusted }
++        let endpoint =
++            Endpoint::server(config.clone(), SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
++        Self {
++            endpoint,
++            config,
++            trusted,
++        }
++    }
++
++    /// How long the connections made from now on may idle.
++    fn idle_timeout(&mut self, timeout: Duration) {
++        let mut transport = TransportConfig::default();
++        transport.max_idle_timeout(Some(timeout.try_into().unwrap()));
++        self.config.transport_config(Arc::new(transport));
++        self.endpoint.set_server_config(Some(self.config.clone()));
+     }
+ 
+     fn trusting(&self) -> ClientConfig {
+@@ -205,8 +224,26 @@ async fn protocol_errors_close_the_connection() {
+     let no_header = |_| framed(&[0; 5]);
+     let twice = |query: Message| [answer(query.clone()), answer(query)].concat();
+ 
+-    let replies: [fn(Message) -> Vec<u8>; 6] =
+-        [numbered, cut, none, half_a_length, no_header, twice];
++    let kept_alive = |query: Message| {
++        let mut reply = query.into_response();
++        let mut edns = Edns::new();
++        edns.options_mut().insert(EdnsOption::Unknown(
++            EdnsCode::Keepalive.into(),
++            vec![0, 100],
++        ));
++        reply.edns = Some(edns);
++        framed(&reply.to_vec().unwrap())
++    };
++
++    let replies: [fn(Message) -> Vec<u8>; 7] = [
++        numbered,
++        cut,
++        none,
++        half_a_length,
++        no_header,
++        twice,
++        kept_alive,
++    ];
+     for (index, reply) in replies.into_iter().enumerate() {
+         let server = Server::new();
+         let (mut client, connection) = server.connect(server.builder()).await;
+@@ -373,3 +410,68 @@ async fn sessions_are_kept_only_for_early_data() {
+         assert_eq!(kept.0.load(Ordering::Relaxed) > 0, early_data);
+     }
+ }
++
++#[tokio::test]
++async fn a_connection_about_to_idle_out_is_not_used() {
++    let server = Server::new();
++    let (mut client, connection) = server.connect(server.builder()).await;
++    let idle_for = |client: &QuicClientStream, seconds| {
++        let since = Instant::now().checked_sub(Duration::from_secs(seconds));
++        *client.heard.lock().unwrap() = since.unwrap();
++    };
++    idle_for(&client, 20);
++    let asked = query("a.example.com.");
++    let (response, _) = exchange(&mut client, &connection, asked.clone(), answer).await;
++    response.unwrap();
++    // The answer counts.
++    assert!(client.heard.lock().unwrap().elapsed() < Duration::from_secs(5));
++
++    idle_for(&client, 25);
++    assert!(matches!(
++        ask(&mut client, asked).await,
++        Err(NetError::ConnectionClosed)
++    ));
++    assert!(connection.close_reason().is_none());
++}
++
++#[tokio::test]
++async fn how_long_a_server_waits_is_learned() {
++    let mut server = Server::new();
++    server.idle_timeout(Duration::from_millis(200));
++    let (mut client, connection) = server.connect(server.builder()).await;
++    connection.closed().await;
++    tokio::time::sleep(Duration::from_millis(300)).await;
++    let asked = query("a.example.com.");
++    let over = ask(&mut client, asked.clone()).await;
++    assert!(matches!(over, Err(NetError::ConnectionClosed)));
++
++    // The next is given up while it's still open.
++    server.idle_timeout(Duration::from_secs(20));
++    let (mut client, connection) = server.connect(server.builder()).await;
++    *client.heard.lock().unwrap() = Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
++    let over = ask(&mut client, asked).await;
++    assert!(matches!(over, Err(NetError::ConnectionClosed)));
++    assert!(connection.close_reason().is_none());
++}
++
++#[tokio::test]
++async fn a_server_without_doq_is_left_alone() {
++    let server = Server::speaking(b"h3");
++    let at = server.endpoint.local_addr().unwrap();
++    let refused = server.builder().build(at, Arc::from(NAME));
++    let accept = async { server.endpoint.accept().await.unwrap().await.is_err() };
++    let (client, failed) = tokio::join!(refused, accept);
++    assert!(client.is_err() && failed);
++
++    // Not even asked.
++    let again = server.builder().build(at, Arc::from(NAME)).await;
++    assert!(again.err().unwrap().to_string().contains("lately"));
++    let asked = timeout(Duration::from_millis(100), server.endpoint.accept()).await;
++    assert!(asked.is_err());
++
++    // The same address under another name is another server.
++    let other = server.builder().build(at, Arc::from("other.example.com"));
++    let accept = async { server.endpoint.accept().await.unwrap().await.is_err() };
++    let (client, failed) = tokio::join!(other, accept);
++    assert!(client.is_err() && failed);
++}
+diff --git a/src/quic/mod.rs b/src/quic/mod.rs
+index 57d7355..b79fe14 100644
+--- a/src/quic/mod.rs
++++ b/src/quic/mod.rs
+@@ -11,12 +11,14 @@ mod quic_client_stream;
+ mod quic_config;
+ mod quic_server;
+ mod quic_stream;
++mod servers;
+ 
+ #[cfg(feature = "__h3")]
+ pub(crate) use self::quic_client_stream::connect_quic;
+ pub use self::quic_client_stream::{QuicClientStream, QuicClientStreamBuilder};
+ pub use self::quic_server::{QuicServer, QuicStreams};
+ pub use self::quic_stream::{DoqErrorCode, QuicStream};
++pub use self::servers::forget_servers;
+ 
+ use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+ 
+diff --git a/src/quic/quic_client_stream.rs b/src/quic/quic_client_stream.rs
+index c41ba32..eca8bc4 100644
+--- a/src/quic/quic_client_stream.rs
++++ b/src/quic/quic_client_stream.rs
+@@ -13,12 +13,16 @@ use core::{
+     task::{Context, Poll},
+     time::Duration,
+ };
+-use std::io;
+-use std::sync::Arc;
++use std::{
++    io,
++    sync::{Arc, Mutex, PoisonError},
++    time::Instant,
++};
+ 
+ use futures_util::stream::Stream;
+ use quinn::{
+-    ClientConfig, Connection, Endpoint, TransportConfig, VarInt, crypto::rustls::QuicClientConfig,
++    ClientConfig, Connection, ConnectionError, Endpoint, TransportConfig, VarInt,
++    crypto::rustls::QuicClientConfig,
+ };
+ use rustls::client::Resumption;
+ use tokio::time::timeout;
+@@ -40,7 +44,10 @@ use crate::{
+     xfer::{CONNECT_TIMEOUT, DnsExchange, DnsRequestSender, DnsResponseStream},
+ };
+ 
+-use super::{address_toward, quic_config, quic_stream};
++use super::{
++    address_toward, quic_config, quic_stream,
++    servers::{Attempt, Server},
++};
+ 
+ /// A DNS client connection for DNS-over-QUIC
+ #[must_use = "futures do nothing unless polled"]
+@@ -53,6 +60,8 @@ pub struct QuicClientStream {
+     request_timeout: Option<Duration>,
+     /// This computer's address toward the server when the connection was made.
+     pub(super) connected_from: Option<IpAddr>,
++    /// When the server was last heard from: its last answer, or the handshake.
++    pub(super) heard: Arc<Mutex<Instant>>,
+ }
+ 
+ impl Display for QuicClientStream {
+@@ -73,8 +82,26 @@ impl QuicClientStream {
+         now.is_some() && self.connected_from.is_some() && now != self.connected_from
+     }
+ 
++    /// Whether the connection idled out, or is about to: RFC 9250 section 4.4 has a query then sent
++    /// over a new one.
++    fn has_idled(&self) -> bool {
++        let heard = *self.heard.lock().unwrap_or_else(PoisonError::into_inner);
++        let idle = heard.elapsed();
++        let server = Server {
++            at: self.name_server,
++            name: self.server_name.clone(),
++            from: self.connected_from,
++        };
++        if let Some(ConnectionError::TimedOut) = self.quic_connection.close_reason() {
++            server.idled_out(idle);
++            return true;
++        }
++        server.may_idle_out(idle)
++    }
++
+     async fn inner_send(
+         connection: Connection,
++        heard: Arc<Mutex<Instant>>,
+         message: DnsRequest,
+     ) -> Result<DnsResponse, NetError> {
+         let mut message = message.into_parts().0;
+@@ -95,18 +122,24 @@ impl QuicClientStream {
+         };
+ 
+         let result = transaction.run(message).await;
+-        let violated = match &result {
++        if result.is_ok() {
++            *heard.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
++        }
++        let violation = match &result {
+             // Only a zone transfer has more than one response.
+-            Ok(_) => !zone_transfer && transaction.stream.has_more(),
+-            Err(error) => is_protocol_error(error),
++            Ok(_) if !zone_transfer && transaction.stream.has_more() => {
++                Some("more than one response to a query")
++            }
++            // Specific to TCP, and forbidden here (RFC 9250 section 5.5.2).
++            Ok(response) if has_keepalive(response) => Some("edns-tcp-keepalive over QUIC"),
++            Ok(_) => None,
++            Err(error) => is_protocol_error(error).then_some(""),
+         };
+-        if violated {
+-            connection.close(DoqErrorCode::ProtocolError.into(), b"");
+-        }
+-        match result {
+-            Ok(_) if violated => Err(NetError::from("more than one response to a query")),
+-            result => result,
+-        }
++        let Some(violation) = violation else {
++            return result;
++        };
++        connection.close(DoqErrorCode::ProtocolError.into(), b"");
++        result.and(Err(NetError::from(violation)))
+     }
+ }
+ 
+@@ -143,6 +176,11 @@ impl Drop for Transaction {
+     }
+ }
+ 
++fn has_keepalive(response: &DnsResponse) -> bool {
++    let edns = response.edns.as_ref();
++    edns.is_some_and(|edns| edns.option(EdnsCode::Keepalive).is_some())
++}
++
+ /// Whether the server broke the protocol, for which RFC 9250 section 4.3.3 has the connection
+ /// closed.
+ ///
+@@ -281,14 +319,14 @@ impl DnsRequestSender for QuicClientStream {
+             panic!("can not send messages after stream is shutdown")
+         }
+ 
+-        // The error has the resolver connect again: where the connection is over (idle, most
+-        // often; RFC 9250 section 4.4), and where this computer has moved, as the server isn't to
+-        // follow it from one address to another (section 5.5.4).
+-        if self.quic_connection.close_reason().is_some() || self.has_moved() {
++        // The error has the resolver connect again: where the connection is over or soon will be,
++        // and where this computer has moved, as the server isn't to follow it from one address to
++        // another (section 5.5.4).
++        if self.has_idled() || self.quic_connection.close_reason().is_some() || self.has_moved() {
+             return NetError::ConnectionClosed.into();
+         }
+ 
+-        let send_fut = Self::inner_send(self.quic_connection.clone(), request);
++        let send_fut = Self::inner_send(self.quic_connection.clone(), self.heard.clone(), request);
+ 
+         let Some(request_timeout) = self.request_timeout else {
+             return Box::pin(send_fut).into();
+@@ -456,7 +494,19 @@ impl QuicClientStreamBuilder {
+         }
+ 
+         let connected_from = address_toward(name_server).map(|address| address.ip());
+-        let quic_connection = connect_quic(
++        let server = Server {
++            at: name_server,
++            name: server_name.clone(),
++            from: connected_from,
++        };
++        if server.is_left_alone() {
++            return Err(NetError::from(io::Error::new(
++                io::ErrorKind::ConnectionRefused,
++                "the server didn't answer over QUIC lately",
++            )));
++        }
++        let attempt = Attempt::new(server);
++        let connected = connect_quic(
+             name_server,
+             server_name.clone(),
+             quic_stream::DOQ_ALPN,
+@@ -464,7 +514,21 @@ impl QuicClientStreamBuilder {
+             self.transport_config,
+             endpoint,
+         )
+-        .await?;
++        .await;
++        let quic_connection = match connected {
++            Ok(connection) => {
++                attempt.succeeded();
++                connection
++            }
++            Err(error) => {
++                // What `connect_with_timeout` fails with; the rest never got to the server.
++                match error {
++                    NetError::Io(_) => attempt.failed(),
++                    _ => attempt.never_made(),
++                }
++                return Err(error);
++            }
++        };
+ 
+         Ok(QuicClientStream {
+             quic_connection,
+@@ -473,6 +537,7 @@ impl QuicClientStreamBuilder {
+             is_shutdown: false,
+             request_timeout: self.request_timeout,
+             connected_from,
++            heard: Arc::new(Mutex::new(Instant::now())),
+         })
+     }
+ }
+diff --git b/src/quic/servers.rs b/src/quic/servers.rs
+new file mode 100644
+index 0000000..080a7ca
+--- /dev/null
++++ b/src/quic/servers.rs
+@@ -0,0 +1,217 @@
++//! What is known of the servers asked over QUIC: which don't answer (RFC 9250 section 5.2), and
++//! how long they leave an idle connection open (section 4.4).
++
++use core::{
++    net::{IpAddr, SocketAddr},
++    time::Duration,
++};
++use std::{
++    sync::{Arc, Mutex, MutexGuard, PoisonError},
++    time::Instant,
++};
++
++/// How long a server that didn't answer is left alone, doubled each time it doesn't again.
++///
++/// The RFC's hour would have one lost handshake end every lookup for as long where nothing else
++/// may be asked, so it's what this grows to.
++const FIRST_WAIT: Duration = Duration::from_secs(30);
++const LONGEST_WAIT: Duration = Duration::from_secs(3600);
++
++/// A server that answered this lately supports DoQ: when it can't be reached, the network is why.
++const SUPPORTED_FOR: Duration = Duration::from_secs(3600);
++
++/// An attempt given up on before this says nothing of the server.
++const FAIR_CHANCE: Duration = Duration::from_secs(2);
++
++/// The idle timeout this side offers, quinn's default. The connection's is the lower of the two
++/// sides', which quinn doesn't tell.
++const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
++
++/// The least it's taken to be, so that a new connection lasts for a query.
++const LEAST_IDLE: Duration = Duration::from_secs(1);
++
++const MAX_SERVERS: usize = 64;
++
++/// A server under the name its certificate is for, asked from one of this computer's addresses:
++/// another network may let through what this one doesn't.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(super) struct Server {
++    pub(super) at: SocketAddr,
++    pub(super) name: Arc<str>,
++    pub(super) from: Option<IpAddr>,
++}
++
++struct Known {
++    server: Server,
++    answered: Option<Instant>,
++    /// How long to leave it alone, and since when.
++    unanswered: Option<(Instant, Duration)>,
++    /// The shortest an idle connection was found to have been closed after.
++    idled_out: Duration,
++}
++
++impl Known {
++    fn is_left_alone(&self, now: Instant) -> bool {
++        self.unanswered
++            .is_some_and(|(since, wait)| now.saturating_duration_since(since) < wait)
++    }
++
++    fn failed(&mut self, now: Instant) {
++        let supported = self
++            .answered
++            .is_some_and(|at| now.saturating_duration_since(at) < SUPPORTED_FOR);
++        // Attempts made at once count as one.
++        if supported || self.is_left_alone(now) {
++            return;
++        }
++        let wait = self
++            .unanswered
++            .map_or(FIRST_WAIT, |(_, wait)| (wait * 2).min(LONGEST_WAIT));
++        self.unanswered = Some((now, wait));
++    }
++}
++
++/// The servers known, the one that changed last at the end.
++static KNOWN: Mutex<Vec<Known>> = Mutex::new(Vec::new());
++
++fn known() -> MutexGuard<'static, Vec<Known>> {
++    KNOWN.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++/// Forgets which servers didn't answer over QUIC, so the next query tries them again: for when
++/// someone chose one anew.
++pub fn forget_servers() {
++    known().clear();
++}
++
++impl Server {
++    fn read<T>(&self, read: impl FnOnce(&Known) -> T) -> Option<T> {
++        known().iter().find(|k| k.server == *self).map(read)
++    }
++
++    fn change(&self, change: impl FnOnce(&mut Known)) {
++        let mut all = known();
++        let mut this = match all.iter().position(|k| k.server == *self) {
++            Some(at) => all.remove(at),
++            None => Known {
++                server: self.clone(),
++                answered: None,
++                unanswered: None,
++                idled_out: IDLE_TIMEOUT,
++            },
++        };
++        change(&mut this);
++        if all.len() >= MAX_SERVERS {
++            all.remove(0);
++        }
++        all.push(this);
++    }
++
++    /// Whether it didn't answer lately, and isn't to be tried yet.
++    pub(super) fn is_left_alone(&self) -> bool {
++        self.read(|k| k.is_left_alone(Instant::now()))
++            .unwrap_or_default()
++    }
++
++    /// Whether a connection that has idled for `idle` may be over before a query gets there.
++    pub(super) fn may_idle_out(&self, idle: Duration) -> bool {
++        idle >= self.read(|k| k.idled_out).unwrap_or(IDLE_TIMEOUT) * 3 / 4
++    }
++
++    /// A connection was closed for having idled, no more than `idle` after its last answer.
++    pub(super) fn idled_out(&self, idle: Duration) {
++        self.change(|k| k.idled_out = k.idled_out.min(idle).max(LEAST_IDLE));
++    }
++}
++
++/// A connection being made. Dropped, it counts as one that failed, if it had a fair chance.
++pub(super) struct Attempt {
++    server: Server,
++    since: Instant,
++    over: bool,
++}
++
++impl Attempt {
++    pub(super) fn new(server: Server) -> Self {
++        Self {
++            server,
++            since: Instant::now(),
++            over: false,
++        }
++    }
++
++    pub(super) fn succeeded(mut self) {
++        self.over = true;
++        self.server.change(|k| {
++            k.answered = Some(Instant::now());
++            k.unanswered = None;
++        });
++    }
++
++    /// The server timed out, refused or failed the handshake.
++    pub(super) fn failed(mut self) {
++        self.over = true;
++        self.count();
++    }
++
++    /// Something on this side failed, which says nothing of the server.
++    pub(super) fn never_made(mut self) {
++        self.over = true;
++    }
++
++    fn count(&self) {
++        // Without an address of its own, this computer isn't on a network.
++        if self.server.from.is_some() {
++            self.server.change(|k| k.failed(Instant::now()));
++        }
++    }
++}
++
++impl Drop for Attempt {
++    fn drop(&mut self) {
++        if !self.over && self.since.elapsed() >= FAIR_CHANCE {
++            self.count();
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_silent_server_is_left_alone_ever_longer() {
++        let mut now = Instant::now();
++        let mut server = Known {
++            server: Server {
++                at: SocketAddr::from(([192, 0, 2, 1], 853)),
++                name: Arc::from("dns.example"),
++                from: None,
++            },
++            answered: None,
++            unanswered: None,
++            idled_out: IDLE_TIMEOUT,
++        };
++        assert!(!server.is_left_alone(now));
++        let mut wait = FIRST_WAIT;
++        for _ in 0..10 {
++            server.failed(now);
++            // Another attempt made at the same time.
++            server.failed(now);
++            assert!(server.is_left_alone(now + wait - Duration::from_secs(1)));
++            now += wait;
++            assert!(!server.is_left_alone(now));
++            wait = (wait * 2).min(LONGEST_WAIT);
++        }
++        assert_eq!(wait, LONGEST_WAIT);
++
++        // It answered: failing now is the network's doing, until that's long ago.
++        server.answered = Some(now);
++        server.unanswered = None;
++        server.failed(now + Duration::from_secs(60));
++        assert!(server.unanswered.is_none());
++        now += SUPPORTED_FOR;
++        server.failed(now);
++        assert!(server.is_left_alone(now));
++    }
++}

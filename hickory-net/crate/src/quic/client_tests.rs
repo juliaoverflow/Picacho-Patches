@@ -5,10 +5,11 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use quinn::{
-    Connection, ConnectionError, Endpoint, ServerConfig, VarInt, crypto::rustls::QuicServerConfig,
+    Connection, ConnectionError, Endpoint, ServerConfig, TransportConfig, VarInt,
+    crypto::rustls::QuicServerConfig,
 };
 use rustls::{
     ClientConfig, NamedGroup, RootCertStore, ServerConfig as TlsServerConfig,
@@ -39,11 +40,16 @@ const NAME: &str = "ns.example.com";
 /// A server, and what a client needs to trust it.
 struct Server {
     endpoint: Endpoint,
+    config: ServerConfig,
     trusted: CertificateDer<'static>,
 }
 
 impl Server {
     fn new() -> Self {
+        Self::speaking(b"doq")
+    }
+
+    fn speaking(protocol: &[u8]) -> Self {
         let made = rcgen::generate_simple_self_signed([NAME.to_owned()]).unwrap();
         let trusted = made.cert.der().clone();
         let key = PrivatePkcs8KeyDer::from(made.signing_key.serialize_der());
@@ -53,11 +59,24 @@ impl Server {
             .with_no_client_auth()
             .with_single_cert(vec![trusted.clone()], key.into())
             .unwrap();
-        tls.alpn_protocols = vec![b"doq".to_vec()];
+        tls.alpn_protocols = vec![protocol.to_vec()];
         let crypto = QuicServerConfig::try_from(tls).unwrap();
         let config = ServerConfig::with_crypto(Arc::new(crypto));
-        let endpoint = Endpoint::server(config, SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
-        Self { endpoint, trusted }
+        let endpoint =
+            Endpoint::server(config.clone(), SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        Self {
+            endpoint,
+            config,
+            trusted,
+        }
+    }
+
+    /// How long the connections made from now on may idle.
+    fn idle_timeout(&mut self, timeout: Duration) {
+        let mut transport = TransportConfig::default();
+        transport.max_idle_timeout(Some(timeout.try_into().unwrap()));
+        self.config.transport_config(Arc::new(transport));
+        self.endpoint.set_server_config(Some(self.config.clone()));
     }
 
     fn trusting(&self) -> ClientConfig {
@@ -205,8 +224,26 @@ async fn protocol_errors_close_the_connection() {
     let no_header = |_| framed(&[0; 5]);
     let twice = |query: Message| [answer(query.clone()), answer(query)].concat();
 
-    let replies: [fn(Message) -> Vec<u8>; 6] =
-        [numbered, cut, none, half_a_length, no_header, twice];
+    let kept_alive = |query: Message| {
+        let mut reply = query.into_response();
+        let mut edns = Edns::new();
+        edns.options_mut().insert(EdnsOption::Unknown(
+            EdnsCode::Keepalive.into(),
+            vec![0, 100],
+        ));
+        reply.edns = Some(edns);
+        framed(&reply.to_vec().unwrap())
+    };
+
+    let replies: [fn(Message) -> Vec<u8>; 7] = [
+        numbered,
+        cut,
+        none,
+        half_a_length,
+        no_header,
+        twice,
+        kept_alive,
+    ];
     for (index, reply) in replies.into_iter().enumerate() {
         let server = Server::new();
         let (mut client, connection) = server.connect(server.builder()).await;
@@ -372,4 +409,69 @@ async fn sessions_are_kept_only_for_early_data() {
         response.unwrap();
         assert_eq!(kept.0.load(Ordering::Relaxed) > 0, early_data);
     }
+}
+
+#[tokio::test]
+async fn a_connection_about_to_idle_out_is_not_used() {
+    let server = Server::new();
+    let (mut client, connection) = server.connect(server.builder()).await;
+    let idle_for = |client: &QuicClientStream, seconds| {
+        let since = Instant::now().checked_sub(Duration::from_secs(seconds));
+        *client.heard.lock().unwrap() = since.unwrap();
+    };
+    idle_for(&client, 20);
+    let asked = query("a.example.com.");
+    let (response, _) = exchange(&mut client, &connection, asked.clone(), answer).await;
+    response.unwrap();
+    // The answer counts.
+    assert!(client.heard.lock().unwrap().elapsed() < Duration::from_secs(5));
+
+    idle_for(&client, 25);
+    assert!(matches!(
+        ask(&mut client, asked).await,
+        Err(NetError::ConnectionClosed)
+    ));
+    assert!(connection.close_reason().is_none());
+}
+
+#[tokio::test]
+async fn how_long_a_server_waits_is_learned() {
+    let mut server = Server::new();
+    server.idle_timeout(Duration::from_millis(200));
+    let (mut client, connection) = server.connect(server.builder()).await;
+    connection.closed().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let asked = query("a.example.com.");
+    let over = ask(&mut client, asked.clone()).await;
+    assert!(matches!(over, Err(NetError::ConnectionClosed)));
+
+    // The next is given up while it's still open.
+    server.idle_timeout(Duration::from_secs(20));
+    let (mut client, connection) = server.connect(server.builder()).await;
+    *client.heard.lock().unwrap() = Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
+    let over = ask(&mut client, asked).await;
+    assert!(matches!(over, Err(NetError::ConnectionClosed)));
+    assert!(connection.close_reason().is_none());
+}
+
+#[tokio::test]
+async fn a_server_without_doq_is_left_alone() {
+    let server = Server::speaking(b"h3");
+    let at = server.endpoint.local_addr().unwrap();
+    let refused = server.builder().build(at, Arc::from(NAME));
+    let accept = async { server.endpoint.accept().await.unwrap().await.is_err() };
+    let (client, failed) = tokio::join!(refused, accept);
+    assert!(client.is_err() && failed);
+
+    // Not even asked.
+    let again = server.builder().build(at, Arc::from(NAME)).await;
+    assert!(again.err().unwrap().to_string().contains("lately"));
+    let asked = timeout(Duration::from_millis(100), server.endpoint.accept()).await;
+    assert!(asked.is_err());
+
+    // The same address under another name is another server.
+    let other = server.builder().build(at, Arc::from("other.example.com"));
+    let accept = async { server.endpoint.accept().await.unwrap().await.is_err() };
+    let (client, failed) = tokio::join!(other, accept);
+    assert!(client.is_err() && failed);
 }
