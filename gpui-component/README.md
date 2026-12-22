@@ -1,6 +1,6 @@
 # gpui-component
 
-Upstream: [`gpui-component`](https://crates.io/crates/gpui-component) 1.0.0,
+Upstream: [`gpui-component`](https://crates.io/crates/gpui-component) 1.1.0,
 from [longbridge/gpui-kit](https://github.com/longbridge/gpui-kit).
 License: Apache-2.0 (`LICENSE-APACHE`). Copyright belongs to Longbridge and the
 gpui-component authors.

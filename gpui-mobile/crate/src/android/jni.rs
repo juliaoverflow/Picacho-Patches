@@ -222,6 +222,7 @@ pub fn find_app_class<'local>(
             env.exception_clear();
             let msg = format!("getClassLoader failed: {e}");
             log::error!("find_app_class({class_name}): {msg}");
+            report_jni_error(&format!("find_app_class({class_name}): {msg}"));
             msg
         })?;
 
@@ -241,6 +242,7 @@ pub fn find_app_class<'local>(
             env.exception_clear();
             let msg = format!("loadClass({class_name}) failed: {e}");
             log::error!("{msg}");
+            report_jni_error(&msg);
             msg
         })?;
 
@@ -1300,6 +1302,25 @@ pub fn poll_events(timeout_ms: i32) -> bool {
 
 // ── public init / run helpers ─────────────────────────────────────────────────
 
+/// The app's JNI error reporter, see [`set_error_reporter`].
+static ERROR_REPORTER: OnceLock<fn(&str)> = OnceLock::new();
+
+/// Sets the function that receives the text of every JNI exception this crate
+/// clears and logs (the class lookup, the IME and the accessibility setup), so
+/// the app can report it. Set once: a later call is ignored. Until it is set,
+/// nothing is reported.
+pub fn set_error_reporter(report: fn(&str)) {
+    let _ = ERROR_REPORTER.set(report);
+}
+
+/// Hands `message` to the error reporter, if the app set one. Called where a
+/// JNI exception is cleared and logged.
+pub(crate) fn report_jni_error(message: &str) {
+    if let Some(report) = ERROR_REPORTER.get() {
+        report(message);
+    }
+}
+
 /// Install a panic hook that routes panic messages to logcat.
 ///
 /// Call this early in `android_main` so that any subsequent panic is
@@ -1771,6 +1792,7 @@ pub fn show_keyboard_android(keyboard_type: crate::KeyboardType) {
         Ok(())
     }) {
         log::warn!("IME requires GpuiInputActivity: {error}");
+        report_jni_error(&format!("IME requires GpuiInputActivity: {error}"));
         let _ = with_env(|env| {
             env.exception_clear();
             Ok(())
@@ -1857,6 +1879,21 @@ pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiInputActivity_nativeA11yClient
     connected: u8,
 ) {
     super::a11y::clients_changed(connected != 0);
+}
+
+/// `GpuiInputActivity`'s layout listener on the accessibility host view: where
+/// that view sits in the window, in physical pixels (see `a11y::set_host_offset`).
+///
+/// # Safety
+/// Called by JNI on the UI thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiInputActivity_nativeA11yHostOffset(
+    _env: *mut c_void,
+    _class: *mut c_void,
+    x: i32,
+    y: i32,
+) {
+    super::a11y::set_host_offset(f64::from(x), f64::from(y));
 }
 
 // ── tests ─────────────────────────────────────────────────────────────────────

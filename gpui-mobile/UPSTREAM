@@ -2,5 +2,5 @@
 # reserves the name. To upgrade, change `commit` and run
 # `scripts/vendor.sh rebuild gpui-mobile`.
 url=https://github.com/itsbalamurali/gpui-mobile
-commit=391d8b5bf9803020cf6eba09c5d0758d21fd17f5
+commit=a6d4262a4d2b5cb75faf609b9e325e4df08f78c4
 paths=Cargo.toml src LICENSE-APACHE LICENSE-GPL LICENSE-AGPL README.md

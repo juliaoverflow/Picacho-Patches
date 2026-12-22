@@ -1,0 +1,16 @@
+iOS: gpui_ios_did_finish_launching runs the main-thread work of the launch callback before it returns, as run_app does (upstream #124): since gpui 0.3.0 the window opens in a task, so hosts that call it found no window.
+
+diff --git a/src/ios/ffi.rs b/src/ios/ffi.rs
+index d2790ea..94b5890 100644
+--- a/src/ios/ffi.rs
++++ b/src/ios/ffi.rs
+@@ -459,7 +459,8 @@ pub extern "C" fn gpui_ios_did_finish_launching(_app_ptr: *mut c_void) {
+         let callback = unsafe { (*state.finish_launching.get()).take() };
+         if let Some(callback) = callback {
+             log::info!("GPUI iOS: Invoking finish launching callback");
+-            callback();
++            // As `run_app`: hosts call `gpui_ios_get_window()` next.
++            super::dispatcher::run_with_main_thread_work(callback);
+         } else {
+             log::warn!("GPUI iOS: No finish launching callback registered");
+         }

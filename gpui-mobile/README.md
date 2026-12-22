@@ -1,7 +1,7 @@
 # gpui-mobile
 
 Upstream: [itsbalamurali/gpui-mobile](https://github.com/itsbalamurali/gpui-mobile)
-at commit `391d8b5` (see `UPSTREAM`); its crates.io release only reserves
+at commit `a6d4262` (see `UPSTREAM`); its crates.io release only reserves
 the name. GPUI's platform for Android (wgpu over Vulkan, or GL ES) and iOS.
 License: Apache-2.0 (`LICENSE-APACHE`; upstream also offers GPL-3.0 and
 AGPL-3.0, in `crate/`). Copyright belongs to Balamurali Pandranki and the
@@ -11,31 +11,6 @@ gpui-mobile authors.
 `patches/` applied in order. Picacho uses it on Android and iOS.
 
 ## Patches
-
-### 0001 gpui 0.3.0
-
-`Cargo.toml`, `src/android/window.rs`, `src/ios/window.rs`, `src/ios/ffi.rs`
-and `src/ios/text_system.rs`. Upstream builds against gpui-pre 0.3.12 and
-wgpu 29; Picacho uses gpui 0.3.0, the release gpui-component 1.0.0 needs,
-and its renderer `gpui_renderer_wgpu` (in place of `gpui-pre-wgpu`), on
-wgpu 31, the version the renderer builds its context from (its instance and
-surface are this crate's). Since gpui-pre 0.3.12: the fallback atlases
-implement `remove_where`, `texture_bytes` (none: they keep no pixels) and
-`take_glyphs_invalidated` (set when a glyph's tile is removed); the default
-window iOS opens without an app callback is opened by the task
-`App::open_window` now returns, its error logged; iOS runs collect their
-glyphs in `ShapedGlyphs`. gpui 0.3.0 is on accesskit 0.24, as upstream's
-accesskit_android 0.7.5 is.
-
-Remove when upstream builds against the gpui release Picacho uses.
-
-### 0002 iOS refresh interval
-
-`src/ios/display.rs`. Displays report the screen's refresh interval
-(`maximumFramesPerSecond`, 120 on ProMotion screens) rather than none;
-frames follow CADisplayLink either way.
-
-Remove when upstream reports the refresh interval.
 
 ### 0003 Password keyboard
 
@@ -47,7 +22,7 @@ and with `IME_FLAG_NO_PERSONALIZED_LEARNING`, so the keyboard doesn't learn
 (or sync) what is typed. On iOS the text view gets secure text entry, no
 spell checking and the password content type, so QuickType keeps nothing
 and AutoFill may offer a saved password. Other keyboard types turn those
-off again.
+off again. Upstream's own secure entry (`set_keyboard_input`) gets the same.
 
 Remove when upstream has a password keyboard type.
 
@@ -97,13 +72,26 @@ that keeps the scenes (Picacho's `packaging/ios/main.m`):
   style goes to every window. Keyboard and safe-area calls that name no
   window go to the window in front; `show_keyboard_in`, `hide_keyboard_in`
   and `set_automatic_keyboard` (GPUI's text focus raising the keyboard, for
-  windows the app doesn't manage it in) take one. Text arriving forces a
+  windows the app doesn't manage it in) take one. Upstream raises it in
+  every window, with the traits `set_keyboard_input` last gave; here it is
+  off unless asked for, and raises the default keyboard. Text arriving forces a
   render in each window, not only the first to draw.
 
 The app-wide lifecycle functions (`gpui_ios_did_become_active` and the
 rest) still work for a host with one window.
 
 Remove when upstream supports several windows on iOS.
+
+### 0006 iOS launch window
+
+`gpui_ios_did_finish_launching` in `src/ios/ffi.rs`. Since gpui 0.3.0
+`App::open_window` opens the window in a task, which ran only after the
+launch callback had returned: a host asking for its window next
+(`gpui_ios_get_window`, as Picacho's does to tell whether it started) found
+none. Upstream runs that task before `run_app` returns; this does the same
+for hosts that make their own `Application` and call this function.
+
+Remove when upstream does so here too.
 
 ## Upgrading
 

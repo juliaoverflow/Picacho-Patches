@@ -1,7 +1,7 @@
 iOS: several windows, each in a scene of its own (iPad multitasking, Stage Manager). A host registers a window host (gpui_ios_set_window_host) told as GPUI opens and closes windows and asks one forward (activate_window); each window gets its own visibility and activity (gpui_ios_window_set_visible/_active), id, minimum size and title (its scene's), safe area and keyboard overlap (Window::insets, the keyboard's frame converted into each window), screen scale and display; the host closes one whose scene was closed (gpui_ios_close_window, asking GPUI first). active_window and window_stack report the window in front. Windows share one GPU context. GPUI owns an IosPlatformWindow sharing the window (Rc) with whatever runs in it, so a window GPUI closes from its own callback (a close button tapped) isn't freed under it; every entry point taking a window pointer checks it is still open. viewDidLayoutSubviews lays out its own window only; the status bar style goes to every window; keyboard and safe-area calls without a window go to the window in front; show_keyboard_in, hide_keyboard_in and set_automatic_keyboard take the window; text arriving forces a render in each window rather than the first to draw. Windows release their UIKit objects as they close.
 
 diff --git a/src/ios/display.rs b/src/ios/display.rs
-index 1a6c252..d9002e5 100644
+index ca9c7a3..7c8aaad 100644
 --- a/src/ios/display.rs
 +++ b/src/ios/display.rs
 @@ -14,10 +14,21 @@ use uuid::Uuid;
@@ -79,7 +79,7 @@ index 0a11540..e6896e6 100644
          return Err(anyhow!("No active iOS window to present a document picker"));
      }
 diff --git a/src/ios/ffi.rs b/src/ios/ffi.rs
-index 8f48e84..7063099 100644
+index 8ce00a3..d2790ea 100644
 --- a/src/ios/ffi.rs
 +++ b/src/ios/ffi.rs
 @@ -12,12 +12,30 @@
@@ -100,13 +100,13 @@ index 8f48e84..7063099 100644
 +//! Every function taking a window pointer checks that it is one of the
 +//! windows still open: a stale pointer is ignored rather than followed.
  
- use gpui::{App, AppContext, Application, RequestFrameOptions, WindowOptions};
+ use gpui::{App, AppContext, Application, RequestFrameOptions, TaskExt as _, WindowOptions};
 +use std::cell::Cell;
  use std::ffi::c_void;
  use std::rc::Rc;
 +use std::rc::Weak;
 +use std::sync::atomic::Ordering;
- use std::sync::OnceLock;
+ use std::sync::{Mutex, OnceLock};
  
 +use super::window::IosWindow;
 +
@@ -400,10 +400,8 @@ index 8f48e84..7063099 100644
 +        None => {
 +            log::warn!("GPUI iOS: No windows registered");
 +            std::ptr::null_mut()
-         }
-     }
--    log::warn!("GPUI iOS: No windows registered");
--    std::ptr::null_mut()
++        }
++    }
 +}
 +
 +/// The window's id: never 0, and never given to another window for as long
@@ -480,8 +478,10 @@ index 8f48e84..7063099 100644
 +        }
 +        if !height.is_null() {
 +            *height = f64::from(f32::from(min.height));
-+        }
-+    }
+         }
+     }
+-    log::warn!("GPUI iOS: No windows registered");
+-    std::ptr::null_mut()
 +    true
  }
  
@@ -612,7 +612,7 @@ index 8f48e84..7063099 100644
      window.handle_touch(
          touch_ptr as *mut objc2::runtime::AnyObject,
          event_ptr as *mut objc2::runtime::AnyObject,
-@@ -304,43 +557,49 @@ pub extern "C" fn gpui_ios_handle_touch(
+@@ -304,8 +557,9 @@ pub extern "C" fn gpui_ios_handle_touch(
  /// input is waiting). A host that registered a waker with
  /// [`gpui_ios_set_frame_waker`] can pause its display link on `false` and
  /// resume it from the waker; a host that ticks unconditionally may ignore
@@ -622,6 +622,9 @@ index 8f48e84..7063099 100644
 +/// closed meanwhile) returns `false`: there is no window to draw, so a
 +/// pausing host stays paused until it registers a real one.
  ///
+ /// The host owns the frame rate. To render at 120 Hz on ProMotion iPhones,
+ /// set `preferredFrameRateRange` on the display link (for example
+@@ -317,37 +571,42 @@ pub extern "C" fn gpui_ios_handle_touch(
  /// The window_ptr should be the value returned by gpui_ios_get_window().
  #[unsafe(no_mangle)]
  pub extern "C" fn gpui_ios_request_frame(window_ptr: *mut c_void) -> bool {
@@ -680,7 +683,7 @@ index 8f48e84..7063099 100644
  }
  
  /// Register the host callback that resumes frame delivery.
-@@ -349,35 +608,25 @@ pub extern "C" fn gpui_ios_request_frame(window_ptr: *mut c_void) -> bool {
+@@ -356,35 +615,25 @@ pub extern "C" fn gpui_ios_request_frame(window_ptr: *mut c_void) -> bool {
  /// and the host may have stopped ticking: after `gpui_ios_request_frame`
  /// returned `false`, a notified view, an animation, arriving text input.
  /// Typically the callback un-pauses the `CADisplayLink`. Pass a null `waker`
@@ -723,7 +726,7 @@ index 8f48e84..7063099 100644
  }
  
  /// Show the software keyboard.
-@@ -386,14 +635,10 @@ pub(crate) fn wake_windows() {
+@@ -393,14 +642,10 @@ pub(crate) fn wake_windows() {
  /// The window_ptr should be the value returned by gpui_ios_get_window().
  #[unsafe(no_mangle)]
  pub extern "C" fn gpui_ios_show_keyboard(window_ptr: *mut c_void) {
@@ -741,7 +744,7 @@ index 8f48e84..7063099 100644
  }
  
  /// Hide the software keyboard.
-@@ -402,14 +647,10 @@ pub extern "C" fn gpui_ios_show_keyboard(window_ptr: *mut c_void) {
+@@ -409,14 +654,10 @@ pub extern "C" fn gpui_ios_show_keyboard(window_ptr: *mut c_void) {
  /// The window_ptr should be the value returned by gpui_ios_get_window().
  #[unsafe(no_mangle)]
  pub extern "C" fn gpui_ios_hide_keyboard(window_ptr: *mut c_void) {
@@ -759,7 +762,7 @@ index 8f48e84..7063099 100644
  }
  
  /// Handle text input from the software keyboard.
-@@ -420,14 +661,12 @@ pub extern "C" fn gpui_ios_hide_keyboard(window_ptr: *mut c_void) {
+@@ -427,14 +668,12 @@ pub extern "C" fn gpui_ios_hide_keyboard(window_ptr: *mut c_void) {
  /// - `text_ptr`: Pointer to NSString with the entered text
  #[unsafe(no_mangle)]
  pub extern "C" fn gpui_ios_handle_text_input(window_ptr: *mut c_void, text_ptr: *mut c_void) {
@@ -778,7 +781,7 @@ index 8f48e84..7063099 100644
  }
  
  /// Handle a key event from an external keyboard.
-@@ -444,19 +683,9 @@ pub extern "C" fn gpui_ios_handle_key_event(
+@@ -451,19 +690,9 @@ pub extern "C" fn gpui_ios_handle_key_event(
      modifiers: u32,
      is_key_down: bool,
  ) {
@@ -800,7 +803,7 @@ index 8f48e84..7063099 100644
  }
  
  /// Called from ObjC when the app receives a URL to open.
-@@ -560,7 +789,7 @@ pub fn run_app() {
+@@ -598,7 +827,7 @@ pub fn run_app() {
              finish_launching: std::cell::UnsafeCell::new(None),
          };
          let _ = IOS_APP_STATE.set(state);
@@ -809,7 +812,7 @@ index 8f48e84..7063099 100644
      }
  
      let platform = Rc::new(super::IosPlatform::new());
-@@ -614,31 +843,30 @@ pub extern "C" fn gpui_ios_set_embedded() {
+@@ -663,31 +892,30 @@ pub extern "C" fn gpui_ios_set_embedded() {
  
  /// Borrow the GPUI controller for UIKit child-controller containment.
  /// The application must remain alive while the host uses this controller.
@@ -954,7 +957,7 @@ index 5fdfd8c..bce43bd 100644
              }
          }
 diff --git a/src/ios/text_input.rs b/src/ios/text_input.rs
-index ab45f64..5fdda17 100644
+index 3418407..89a71df 100644
 --- a/src/ios/text_input.rs
 +++ b/src/ios/text_input.rs
 @@ -38,8 +38,16 @@ pub(super) unsafe fn configure_keyboard_traits(
@@ -1052,7 +1055,7 @@ index 18a1aa6..31db1f2 100644
  ///
  /// On the main thread such a wait can never end, so `what` fails at once
 diff --git a/src/ios/window.rs b/src/ios/window.rs
-index 34c9ed6..e97447b 100644
+index e1fb0ff..9e2cf8a 100644
 --- a/src/ios/window.rs
 +++ b/src/ios/window.rs
 @@ -17,10 +17,11 @@ use crate::frame_demand::FrameDemand;
@@ -1739,7 +1742,7 @@ index 34c9ed6..e97447b 100644
              }
  
              Ok(ios_window)
-@@ -859,94 +1167,246 @@ impl IosWindow {
+@@ -859,92 +1167,244 @@ impl IosWindow {
          self.view
      }
  
@@ -2008,10 +2011,7 @@ index 34c9ed6..e97447b 100644
 +    pub fn set_automatic_keyboard(&self, on: bool) {
 +        self.automatic_keyboard.set(on);
 +    }
- 
--            // Leak the blocks so they live for the app lifetime.
--            std::mem::forget(show_block);
--            std::mem::forget(hide_block);
++
 +    /// Sends `event` to GPUI, unless the window was closed (an earlier
 +    /// event in the same batch may have closed it).
 +    pub(crate) fn dispatch_input(&self, event: PlatformInput) {
@@ -2031,15 +2031,18 @@ index 34c9ed6..e97447b 100644
 +        if self.sample_insets() {
 +            self.force_render.set(true);
 +            self.frame_demand.wake();
-         }
-     }
++        }
++    }
  
+-            // Leak the blocks so they live for the app lifetime.
+-            std::mem::forget(show_block);
+-            std::mem::forget(hide_block);
 +    /// Reads the window's safe area and keyboard overlap again; returns
 +    /// whether either changed.
 +    fn sample_insets(&self) -> bool {
 +        if self.closed.get() || self.view.is_null() {
 +            return false;
-+        }
+         }
 +        // Safety: main thread; the view is this window's.
 +        let (safe_area, overlap) = unsafe {
 +            (
@@ -2052,11 +2055,9 @@ index 34c9ed6..e97447b 100644
 +        let safe_area_moved = self.safe_area.replace(safe_area) != safe_area;
 +        let keyboard_moved = (self.keyboard_overlap.replace(overlap) - overlap).abs() > 0.5;
 +        safe_area_moved || keyboard_moved
-+    }
-+
+     }
+ 
      /// The next of the stable, non-reused GPUI contact IDs.
-     fn next_touch_id(&self) -> gpui::TouchId {
-         let id = gpui::TouchId(self.next_touch_id.get());
 @@ -986,7 +1446,13 @@ impl IosWindow {
          };
  
@@ -2137,8 +2138,26 @@ index 34c9ed6..e97447b 100644
 +        }
          log::info!("GPUI iOS: Showing keyboard (type={:?})", keyboard_type);
          unsafe {
-             use crate::KeyboardType;
-@@ -1103,6 +1540,9 @@ impl IosWindow {
+             let kb_type = super::text_input::ui_keyboard_type(keyboard_type);
+@@ -1094,7 +1531,7 @@ impl IosWindow {
+     ///
+     /// Deferred like `show_keyboard_with_type`.
+     pub fn show_keyboard_as_configured(&self) {
+-        if self.text_input_view.is_null() {
++        if self.closed.get() || self.text_input_view.is_null() {
+             return;
+         }
+         unsafe {
+@@ -1114,7 +1551,7 @@ impl IosWindow {
+         secure: bool,
+         action: gpui::TextInputAction,
+     ) {
+-        if self.text_input_view.is_null() {
++        if self.closed.get() || self.text_input_view.is_null() {
+             return;
+         }
+         unsafe {
+@@ -1132,6 +1569,9 @@ impl IosWindow {
      /// Deferred to the next run-loop iteration (like `show_keyboard_with_type`)
      /// to avoid re-entering GPUI event dispatch.
      pub fn hide_keyboard(&self) {
@@ -2148,7 +2167,7 @@ index 34c9ed6..e97447b 100644
          log::info!("GPUI iOS: Hiding keyboard");
          unsafe {
              let _: () = msg_send![self.text_input_view, gpuiResetComposition];
-@@ -1114,6 +1554,33 @@ impl IosWindow {
+@@ -1143,6 +1583,33 @@ impl IosWindow {
          }
      }
  
@@ -2182,7 +2201,7 @@ index 34c9ed6..e97447b 100644
      /// Handle text input from the software keyboard
      pub fn handle_text_input(&self, text: *mut AnyObject) {
          if text.is_null() {
-@@ -1163,9 +1630,7 @@ impl IosWindow {
+@@ -1192,9 +1659,7 @@ impl IosWindow {
                      prefer_character_input: true,
                  });
  
@@ -2193,7 +2212,7 @@ index 34c9ed6..e97447b 100644
              }
          }
      }
-@@ -1194,9 +1659,7 @@ impl IosWindow {
+@@ -1223,9 +1688,7 @@ impl IosWindow {
              is_held: false,
              prefer_character_input: false,
          });
@@ -2204,7 +2223,7 @@ index 34c9ed6..e97447b 100644
      }
  
      /// Whether the focused GPUI document has nothing before its caret, so a
-@@ -1259,28 +1722,7 @@ impl IosWindow {
+@@ -1288,28 +1751,7 @@ impl IosWindow {
              key_code_to_key_up(key_code, modifier_flags)
          };
  
@@ -2234,7 +2253,7 @@ index 34c9ed6..e97447b 100644
      }
  
      /// Handle a layout change (e.g. rotation, split-screen resize).
-@@ -1289,10 +1731,16 @@ impl IosWindow {
+@@ -1318,10 +1760,16 @@ impl IosWindow {
      /// Queries the current UIView bounds, updates the stored bounds/scale,
      /// reconfigures the Metal layer + wgpu surface, and fires the resize callback.
      pub fn handle_layout_change(&self) {
@@ -2253,7 +2272,7 @@ index 34c9ed6..e97447b 100644
  
              let new_w = view_bounds.width as f32;
              let new_h = view_bounds.height as f32;
-@@ -1300,6 +1748,9 @@ impl IosWindow {
+@@ -1329,6 +1777,9 @@ impl IosWindow {
                  return;
              }
              let new_scale = scale as f32;
@@ -2263,7 +2282,7 @@ index 34c9ed6..e97447b 100644
  
              let old_bounds = self.bounds.get();
              let old_scale = self.scale_factor.get();
-@@ -1348,11 +1799,55 @@ impl IosWindow {
+@@ -1377,11 +1828,55 @@ impl IosWindow {
              if let Some(mut cb) = cb {
                  cb(new_size, new_scale);
                  // Restore the callback for future resize events.
@@ -2288,8 +2307,8 @@ index 34c9ed6..e97447b 100644
 +                let scale: f64 = msg_send![traits, displayScale];
 +                if scale.is_finite() && scale > 0.0 {
 +                    return scale;
-+                }
-+            }
+                 }
+             }
 +            let screen = self.screen();
 +            let scale: f64 = msg_send![screen, scale];
 +            if scale.is_finite() && scale > 0.0 {
@@ -2316,13 +2335,13 @@ index 34c9ed6..e97447b 100644
 +                            return screen;
 +                        }
 +                    }
-                 }
-             }
++                }
++            }
 +            msg_send![class!(UIScreen), mainScreen]
          }
      }
  }
-@@ -1379,7 +1874,25 @@ impl HasDisplayHandle for IosWindow {
+@@ -1408,7 +1903,25 @@ impl HasDisplayHandle for IosWindow {
      }
  }
  
@@ -2349,7 +2368,7 @@ index 34c9ed6..e97447b 100644
      fn on_display_changed(&self, _: Box<dyn FnMut() + 'static>) {
          // No-op: display configuration changes are managed by iOS.
      }
-@@ -1420,7 +1933,10 @@ impl PlatformWindow for IosWindow {
+@@ -1449,7 +1962,10 @@ impl PlatformWindow for IosWindow {
      }
  
      fn display(&self) -> Option<Rc<dyn PlatformDisplay>> {
@@ -2361,7 +2380,22 @@ index 34c9ed6..e97447b 100644
      }
  
      fn mouse_position(&self) -> Point<Pixels> {
-@@ -1502,24 +2018,26 @@ impl PlatformWindow for IosWindow {
+@@ -1469,14 +1985,6 @@ impl PlatformWindow for IosWindow {
+         *self.input_handler.borrow_mut() = Some(input_handler);
+     }
+ 
+-    fn text_input_state_changed(&self, change: gpui::TextInputStateChange) {
+-        match change {
+-            gpui::TextInputStateChange::FocusGained => self.show_keyboard_as_configured(),
+-            gpui::TextInputStateChange::FocusLost => self.hide_keyboard(),
+-            _ => {}
+-        }
+-    }
+-
+     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
+         self.input_handler.borrow_mut().take()
+     }
+@@ -1539,24 +2047,26 @@ impl PlatformWindow for IosWindow {
      }
  
      fn activate(&self) {
@@ -2397,7 +2431,7 @@ index 34c9ed6..e97447b 100644
              WindowVisibility::Visible
          } else {
              WindowVisibility::Hidden
-@@ -1531,8 +2049,53 @@ impl PlatformWindow for IosWindow {
+@@ -1568,8 +2078,53 @@ impl PlatformWindow for IosWindow {
          false
      }
  
@@ -2454,10 +2488,10 @@ index 34c9ed6..e97447b 100644
  
      fn background_appearance(&self) -> WindowBackgroundAppearance {
 diff --git a/src/lib.rs b/src/lib.rs
-index 6183674..8b898b5 100644
+index 2622a72..ce068e7 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -161,7 +161,7 @@ fn apply_system_chrome(
+@@ -164,7 +164,7 @@ fn apply_system_chrome(
  // ── Text input callback ──────────────────────────────────────────────────────
  
  use std::cell::RefCell;
@@ -2466,7 +2500,7 @@ index 6183674..8b898b5 100644
  
  type TextInputCallbackFn = Box<dyn FnMut(&str)>;
  
-@@ -174,11 +174,17 @@ type TextInputCallbackFn = Box<dyn FnMut(&str)>;
+@@ -177,11 +177,17 @@ type TextInputCallbackFn = Box<dyn FnMut(&str)>;
  /// which in turn calls `drain_pending_text()` and updates the UI.
  pub static TEXT_INPUT_DIRTY: AtomicBool = AtomicBool::new(false);
  
@@ -2484,7 +2518,7 @@ index 6183674..8b898b5 100644
      #[cfg(target_os = "ios")]
      ios::ffi::wake_windows();
      #[cfg(target_os = "android")]
-@@ -266,15 +272,11 @@ pub fn show_keyboard() {
+@@ -269,15 +275,11 @@ pub fn show_keyboard() {
  /// appropriate input type.
  /// On unsupported platforms this is a no-op.
  pub fn show_keyboard_with_type(keyboard_type: KeyboardType) {
@@ -2503,7 +2537,53 @@ index 6183674..8b898b5 100644
          }
      }
      #[cfg(target_os = "android")]
-@@ -295,13 +297,8 @@ pub fn show_keyboard_with_type(keyboard_type: KeyboardType) {
+@@ -293,9 +295,10 @@ pub fn show_keyboard_with_type(keyboard_type: KeyboardType) {
+ /// Set what the focused text field asks of the soft keyboard: its layout,
+ /// whether the entry is secure and the action of the return key.
+ ///
+-/// On iOS this configures the text input view; call it before the field takes
+-/// focus (GPUI then opens the keyboard itself), or while the keyboard is up to
+-/// change it in place. On other platforms this is a no-op.
++/// On iOS this configures the text input view; call it before
++/// [`show_keyboard_as_configured`], or while the keyboard is up to change it in
++/// place. A keyboard GPUI's focus raises ([`set_automatic_keyboard`]) is the
++/// default one. On other platforms this is a no-op.
+ pub fn set_keyboard_input(
+     keyboard_type: KeyboardType,
+     secure: bool,
+@@ -303,13 +306,8 @@ pub fn set_keyboard_input(
+ ) {
+     #[cfg(target_os = "ios")]
+     {
+-        if let Some(wrapper) = ios::ffi::IOS_WINDOW_LIST.get() {
+-            unsafe {
+-                let windows = &*wrapper.0.get();
+-                if let Some(&window) = windows.last() {
+-                    (*window).set_keyboard_input(keyboard_type, secure, action);
+-                }
+-            }
++        if let Some(window) = ios::ffi::focused_window() {
++            window.set_keyboard_input(keyboard_type, secure, action);
+         }
+     }
+     #[cfg(not(target_os = "ios"))]
+@@ -326,13 +324,8 @@ pub fn set_keyboard_input(
+ pub fn show_keyboard_as_configured() {
+     #[cfg(target_os = "ios")]
+     {
+-        if let Some(wrapper) = ios::ffi::IOS_WINDOW_LIST.get() {
+-            unsafe {
+-                let windows = &*wrapper.0.get();
+-                if let Some(&window) = windows.last() {
+-                    (*window).show_keyboard_as_configured();
+-                }
+-            }
++        if let Some(window) = ios::ffi::focused_window() {
++            window.show_keyboard_as_configured();
+         }
+     }
+     #[cfg(not(target_os = "ios"))]
+@@ -347,13 +340,8 @@ pub fn show_keyboard_as_configured() {
  pub fn hide_keyboard() {
      #[cfg(target_os = "ios")]
      {
@@ -2519,7 +2599,7 @@ index 6183674..8b898b5 100644
          }
      }
      #[cfg(target_os = "android")]
-@@ -312,6 +309,59 @@ pub fn hide_keyboard() {
+@@ -364,6 +352,59 @@ pub fn hide_keyboard() {
      {}
  }
  
@@ -2579,7 +2659,7 @@ index 6183674..8b898b5 100644
  // ── Keyboard height ─────────────────────────────────────────────────────────
  
  use std::sync::atomic::AtomicU32;
-@@ -347,15 +397,12 @@ pub fn set_keyboard_height(height: f32) {
+@@ -399,15 +440,12 @@ pub fn set_keyboard_height(height: f32) {
  /// On Android use the `AndroidWindow::safe_area_insets_logical()` method instead.
  /// On unsupported platforms returns zeros.
  pub fn safe_area_insets() -> (f32, f32, f32, f32) {

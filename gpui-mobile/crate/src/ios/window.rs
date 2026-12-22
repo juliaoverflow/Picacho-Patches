@@ -1499,16 +1499,7 @@ impl IosWindow {
         }
         log::info!("GPUI iOS: Showing keyboard (type={:?})", keyboard_type);
         unsafe {
-            use crate::KeyboardType;
-            let kb_type: isize = match keyboard_type {
-                KeyboardType::Default => 0,      // UIKeyboardTypeDefault
-                KeyboardType::EmailAddress => 7, // UIKeyboardTypeEmailAddress
-                KeyboardType::Phone => 5,        // UIKeyboardTypePhonePad
-                KeyboardType::NumberPad => 4,    // UIKeyboardTypeNumberPad
-                KeyboardType::URL => 3,          // UIKeyboardTypeURL
-                KeyboardType::Decimal => 8,      // UIKeyboardTypeDecimalPad
-                KeyboardType::Password => 0,     // UIKeyboardTypeDefault, secure (below)
-            };
+            let kb_type = super::text_input::ui_keyboard_type(keyboard_type);
             log::info!(
                 "GPUI iOS: text_input_view={:p}, setKeyboardType: {}",
                 self.text_input_view,
@@ -1521,7 +1512,7 @@ impl IosWindow {
             super::text_input::configure_keyboard_traits(
                 self.text_input_view,
                 kb_type,
-                keyboard_type == KeyboardType::Password,
+                keyboard_type == crate::KeyboardType::Password,
             );
             log::info!("GPUI iOS: scheduling becomeFirstResponder");
 
@@ -1532,6 +1523,44 @@ impl IosWindow {
                 afterDelay: 0.0_f64
             ];
             log::info!("GPUI iOS: show_keyboard_with_type done");
+        }
+    }
+
+    /// Show the software keyboard with the traits the text input view already
+    /// has (see [`set_keyboard_input`](Self::set_keyboard_input)).
+    ///
+    /// Deferred like `show_keyboard_with_type`.
+    pub fn show_keyboard_as_configured(&self) {
+        if self.closed.get() || self.text_input_view.is_null() {
+            return;
+        }
+        unsafe {
+            let _: () = msg_send![self.text_input_view,
+                performSelector: sel!(becomeFirstResponder),
+                withObject: ptr::null::<AnyObject>(),
+                afterDelay: 0.0_f64
+            ];
+        }
+    }
+
+    /// Set what the focused field asks of the keyboard: its type, secure entry
+    /// and return key. A keyboard that is already up is reloaded in place.
+    pub fn set_keyboard_input(
+        &self,
+        keyboard_type: crate::KeyboardType,
+        secure: bool,
+        action: gpui::TextInputAction,
+    ) {
+        if self.closed.get() || self.text_input_view.is_null() {
+            return;
+        }
+        unsafe {
+            super::text_input::configure_field_traits(
+                self.text_input_view,
+                keyboard_type,
+                secure,
+                action,
+            );
         }
     }
 
@@ -2231,6 +2260,8 @@ struct FallbackAtlas {
 struct FallbackAtlasState {
     next_id: u32,
     tiles: HashMap<AtlasKey, AtlasTile>,
+    /// Set when a glyph tile is dropped, so GPUI clears its glyph cache
+    /// (mirrors the real wgpu atlas; see `PlatformAtlas::take_glyphs_invalidated`).
     glyphs_invalidated: bool,
 }
 
@@ -2296,20 +2327,25 @@ impl PlatformAtlas for FallbackAtlas {
         let mut state = self.state.lock();
         let mut removed_glyph = false;
         state.tiles.retain(|key, _| {
-            let remove = predicate(key);
-            removed_glyph |= remove && matches!(key, AtlasKey::Glyph(_));
-            !remove
+            if predicate(key) {
+                removed_glyph |= matches!(key, AtlasKey::Glyph(_));
+                false
+            } else {
+                true
+            }
         });
-        state.glyphs_invalidated |= removed_glyph;
+        if removed_glyph {
+            state.glyphs_invalidated = true;
+        }
+    }
+
+    fn texture_bytes(&self, _texture_id: AtlasTextureId) -> usize {
+        // The fallback only records tile metadata and never keeps pixel data.
+        0
     }
 
     fn take_glyphs_invalidated(&self) -> bool {
         std::mem::take(&mut self.state.lock().glyphs_invalidated)
-    }
-
-    // It keeps no pixels; GPUI then counts its tiles' sizes.
-    fn texture_bytes(&self, _texture_id: gpui::AtlasTextureId) -> usize {
-        0
     }
 }
 

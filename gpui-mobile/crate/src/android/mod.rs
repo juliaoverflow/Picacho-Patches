@@ -159,6 +159,7 @@ pub mod jni;
 pub mod keyboard;
 pub mod platform;
 pub mod platform_view;
+mod system_font_fallback;
 mod text_input;
 pub mod window;
 
@@ -167,7 +168,7 @@ pub mod window;
 pub use dispatcher::AndroidDispatcher;
 pub use display::AndroidDisplay;
 pub use keyboard::*;
-pub use platform::{AndroidPlatform, SharedPlatform};
+pub use platform::{map_system_font, AndroidPlatform, SharedPlatform};
 pub use window::{AndroidPlatformWindow, AndroidWindow, SafeAreaInsets};
 
 // ── platform entry-point (mirrors gpui_linux::current_platform) ───────────────

@@ -17,11 +17,11 @@ patched here.
 | [boa_parser](boa_parser) 0.22.0 | ICU4X 2.4 accepted |
 | [fcm_receiver_rs](fcm_receiver_rs) `fc43098` | Android messaging tokens use the Firebase installation ID and auth token; received messages are acknowledged, so they aren't delivered again; no unused audio dependency |
 | [gpui](gpui) 0.3.0 | Backdrop blur primitive; right-to-left layouts and bidirectional text; nested synthetic accessibility nodes, and test windows that act as a screen reader; live regions (`aria_live`, `aria_atomic`, `aria_busy`); Roboto in the fallback stack (Android) |
-| [gpui-base](gpui-base) 1.0.0 | Arrow keys follow the text's direction; monospace defaults on iOS and Android |
-| [gpui-component](gpui-component) 1.0.0 | Window resize edges over the content; inputs in right-to-left windows |
+| [gpui-base](gpui-base) 1.1.0 | Arrow keys follow the text's direction; monospace defaults on iOS and Android |
+| [gpui-component](gpui-component) 1.1.0 | Window resize edges over the content; inputs in right-to-left windows |
 | [gpui_renderer_wgpu](gpui_renderer_wgpu) 0.3.0 | Backdrop blur in the wgpu renderer |
 | [gpui_platform_windows](gpui_platform_windows) 0.3.0 | Right-to-left paragraphs laid out from the right |
-| [gpui-mobile](gpui-mobile) `391d8b5` | Builds against gpui 0.3.0 and wgpu 31; iOS refresh interval; password keyboard; iOS strings; iOS multiple windows (iPad scenes) |
+| [gpui-mobile](gpui-mobile) `a6d4262` | Password keyboard; iOS strings; iOS multiple windows (iPad scenes); iOS launch window |
 | [hayro](hayro) 0.10.0 | Soft mask, glyph and outline caches kept to a number of entries (soft masks also to 64 MiB) |
 | [hayro-interpret](hayro-interpret) 0.10.0 | Images over the pixel limit aren't decoded |
 | [hayro-syntax](hayro-syntax) 0.10.0 | Limits on decoded stream sizes and image pixels (and hayro-jbig2's memory limit) |
@@ -29,7 +29,7 @@ patched here.
 | [imap-codec](imap-codec) 2.0.0-alpha.10 | Gmail FETCH items; OBJECTID's EMAILID, THREADID and STATUS MAILBOXID; PREVIEW and SAVEDATE; FETCH ANNOTATION; STATUS APPENDLIMIT; LIST-EXTENDED data after the name; UIDONLY's UIDFETCH; BINARY's origin |
 | [imap-next](imap-next) 0.3.4 | Commands encoded by the caller; a literal refused with NO ends its command; each response's bytes as received |
 | [imap-types](imap-types) 2.0.0-alpha.8 | The types for imap-codec's patches: Gmail FETCH items, object ids, PREVIEW, SAVEDATE, ANNOTATION, STATUS APPENDLIMIT, BINARY's origin |
-| [mail-auth](mail-auth) 0.17.2 | Authentication-Results entries for methods the crate doesn't build (Picacho Server's `bimi`), also in ARC seals |
+| [mail-auth](mail-auth) 0.17.3 | Authentication-Results entries for methods the crate doesn't build (Picacho Server's `bimi`), also in ARC seals |
 | [native-tls](native-tls) 0.2.18 | The negotiated TLS version and cipher suite (`negotiated_protocol`, `negotiated_cipher`); the peer's certificate chain; Encrypted ClientHello with OpenSSL 4 (RFC 9849); the tls-exporter channel binding (RFC 9266) |
 | [reqwest](reqwest) 0.13.5 | The negotiated TLS version and cipher suite in `TlsInfo` with native-tls; Extended CONNECT (RFC 8441) and blocking upgrades; connector layers can connect again |
 | [schannel](schannel) 0.1.31 | The negotiated protocol and cipher suite, for native-tls |

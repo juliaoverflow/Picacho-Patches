@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2020 Stalwart Labs LLC <hello@stalw.art>
+ * SPDX-FileCopyrightText: 2020 Stalwart Labs <hello@stalw.art>
  *
  * SPDX-License-Identifier: Apache-2.0 OR MIT
  */
@@ -65,8 +65,6 @@ impl std::fmt::Display for CryptoError {
 
 #[cfg(feature = "aws-lc-rs")]
 mod aws_lc;
-#[cfg(feature = "aws-lc-rs")]
-mod aws_lc_mldsa;
 #[cfg(feature = "aws-lc-rs")]
 pub use aws_lc::{Ed25519Key, MlDsa44Key, RsaKey};
 #[cfg(feature = "aws-lc-rs")]
