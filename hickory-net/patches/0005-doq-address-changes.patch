@@ -1,0 +1,306 @@
+DNS over QUIC starts a new session when the last one is over or this computer's address changed (RFC 9250 sections 4.4 and 5.5)
+
+diff --git a/src/quic/client_tests.rs b/src/quic/client_tests.rs
+index 0282c85..40227b5 100644
+--- a/src/quic/client_tests.rs
++++ b/src/quic/client_tests.rs
+@@ -1,14 +1,19 @@
+ //! The client against a quinn server, which shows what the wire had.
+ 
+-use core::{net::SocketAddr, time::Duration};
++use core::{
++    net::{IpAddr, SocketAddr},
++    sync::atomic::{AtomicUsize, Ordering},
++    time::Duration,
++};
+ use std::sync::Arc;
+ 
+ use quinn::{
+     Connection, ConnectionError, Endpoint, ServerConfig, VarInt, crypto::rustls::QuicServerConfig,
+ };
+ use rustls::{
+-    ClientConfig, RootCertStore, ServerConfig as TlsServerConfig,
+-    pki_types::{CertificateDer, PrivatePkcs8KeyDer},
++    ClientConfig, NamedGroup, RootCertStore, ServerConfig as TlsServerConfig,
++    client::{ClientSessionStore, Resumption, Tls12ClientSessionValue, Tls13ClientSessionValue},
++    pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName},
+     version::TLS13,
+ };
+ 
+@@ -24,6 +29,7 @@ use crate::{
+             rdata::opt::{EdnsCode, EdnsOption},
+         },
+     },
++    runtime::{RuntimeProvider, TokioRuntimeProvider},
+     tls::default_provider,
+     xfer::{DnsRequestSender, FirstAnswer},
+ };
+@@ -54,16 +60,19 @@ impl Server {
+         Self { endpoint, trusted }
+     }
+ 
+-    fn builder(&self) -> QuicClientStreamBuilder {
++    fn trusting(&self) -> ClientConfig {
+         let mut roots = RootCertStore::empty();
+         roots.add(self.trusted.clone()).unwrap();
+-        let config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
++        ClientConfig::builder_with_provider(Arc::new(default_provider()))
+             .with_safe_default_protocol_versions()
+             .unwrap()
+             .with_root_certificates(roots)
+-            .with_no_client_auth();
++            .with_no_client_auth()
++    }
++
++    fn builder(&self) -> QuicClientStreamBuilder {
+         QuicClientStream::builder()
+-            .crypto_config(config)
++            .crypto_config(self.trusting())
+             .request_timeout(Duration::from_secs(5))
+     }
+ 
+@@ -280,3 +289,87 @@ fn unknown_error_codes_are_unspecified_errors() {
+         ));
+     }
+ }
++
++#[tokio::test]
++async fn another_address_ends_the_connection() {
++    let server = Server::new();
++    let (mut client, connection) = server.connect(server.builder()).await;
++    let here = client.connected_from;
++    assert_eq!(here, Some(connection.remote_address().ip()));
++
++    client.connected_from = Some(IpAddr::from([192, 0, 2, 1]));
++    let moved = ask(&mut client, query("a.example.com.")).await;
++    assert!(matches!(moved, Err(NetError::ConnectionClosed)));
++
++    // Not known, or the same.
++    for from in [None, here] {
++        client.connected_from = from;
++        let asked = query("a.example.com.");
++        let (response, _) = exchange(&mut client, &connection, asked, answer).await;
++        response.unwrap();
++    }
++}
++
++#[tokio::test]
++async fn nothing_is_sent_on_a_connection_that_is_over() {
++    let server = Server::new();
++    let (mut client, connection) = server.connect(server.builder()).await;
++    connection.close(VarInt::from_u32(0), b"");
++    server.endpoint.wait_idle().await;
++    let asked = ask(&mut client, query("a.example.com.")).await;
++    assert!(matches!(asked, Err(NetError::ConnectionClosed)));
++}
++
++#[tokio::test]
++async fn sockets_are_bound_to_the_address_they_send_from() {
++    let provider = TokioRuntimeProvider::new();
++    let binder = provider.quic_binder().unwrap();
++    let any = SocketAddr::from(([0, 0, 0, 0], 0));
++    let server = SocketAddr::from(([127, 0, 0, 1], 853));
++    let bound = binder.bind_quic(any, server).unwrap();
++    assert_eq!(bound.local_addr().unwrap().ip(), server.ip());
++    // The caller's own choice stands.
++    let chosen = SocketAddr::from(([127, 0, 0, 2], 0));
++    if let Ok(bound) = binder.bind_quic(chosen, server) {
++        assert_eq!(bound.local_addr().unwrap().ip(), chosen.ip());
++    }
++}
++
++/// Counts the sessions a client keeps.
++#[derive(Debug, Default)]
++struct Sessions(AtomicUsize);
++
++impl ClientSessionStore for Sessions {
++    fn set_kx_hint(&self, _: ServerName<'static>, _: NamedGroup) {}
++    fn kx_hint(&self, _: &ServerName<'_>) -> Option<NamedGroup> {
++        None
++    }
++    fn set_tls12_session(&self, _: ServerName<'static>, _: Tls12ClientSessionValue) {}
++    fn tls12_session(&self, _: &ServerName<'_>) -> Option<Tls12ClientSessionValue> {
++        None
++    }
++    fn remove_tls12_session(&self, _: &ServerName<'static>) {}
++    fn insert_tls13_ticket(&self, _: ServerName<'static>, _: Tls13ClientSessionValue) {
++        self.0.fetch_add(1, Ordering::Relaxed);
++    }
++    fn take_tls13_ticket(&self, _: &ServerName<'static>) -> Option<Tls13ClientSessionValue> {
++        None
++    }
++}
++
++#[tokio::test]
++async fn sessions_are_kept_only_for_early_data() {
++    let server = Server::new();
++    for early_data in [false, true] {
++        let kept = Arc::new(Sessions::default());
++        let mut config = server.trusting();
++        config.enable_early_data = early_data;
++        config.resumption = Resumption::store(kept.clone());
++        let builder = server.builder().crypto_config(config);
++        let (mut client, connection) = server.connect(builder).await;
++        let asked = query("a.example.com.");
++        let (response, _) = exchange(&mut client, &connection, asked, answer).await;
++        response.unwrap();
++        assert_eq!(kept.0.load(Ordering::Relaxed) > 0, early_data);
++    }
++}
+diff --git a/src/quic/mod.rs b/src/quic/mod.rs
+index b33391b..57d7355 100644
+--- a/src/quic/mod.rs
++++ b/src/quic/mod.rs
+@@ -18,6 +18,21 @@ pub use self::quic_client_stream::{QuicClientStream, QuicClientStreamBuilder};
+ pub use self::quic_server::{QuicServer, QuicStreams};
+ pub use self::quic_stream::{DoqErrorCode, QuicStream};
+ 
++use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
++
++/// This computer's address toward `server`, where it has one, with a port nothing listens on.
++///
++/// Sends nothing: connecting a UDP socket only picks the way.
++pub(crate) fn address_toward(server: SocketAddr) -> Option<SocketAddr> {
++    let any: IpAddr = match server {
++        SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
++        SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
++    };
++    let socket = std::net::UdpSocket::bind((any, 0)).ok()?;
++    socket.connect(server).ok()?;
++    socket.local_addr().ok()
++}
++
+ #[cfg(test)]
+ mod client_tests;
+ #[cfg(test)]
+diff --git a/src/quic/quic_client_stream.rs b/src/quic/quic_client_stream.rs
+index 200e2af..c41ba32 100644
+--- a/src/quic/quic_client_stream.rs
++++ b/src/quic/quic_client_stream.rs
+@@ -8,7 +8,7 @@
+ use core::{
+     fmt::{self, Display},
+     future::Future,
+-    net::SocketAddr,
++    net::{IpAddr, SocketAddr},
+     pin::Pin,
+     task::{Context, Poll},
+     time::Duration,
+@@ -20,6 +20,7 @@ use futures_util::stream::Stream;
+ use quinn::{
+     ClientConfig, Connection, Endpoint, TransportConfig, VarInt, crypto::rustls::QuicClientConfig,
+ };
++use rustls::client::Resumption;
+ use tokio::time::timeout;
+ 
+ use crate::{
+@@ -39,7 +40,7 @@ use crate::{
+     xfer::{CONNECT_TIMEOUT, DnsExchange, DnsRequestSender, DnsResponseStream},
+ };
+ 
+-use super::{quic_config, quic_stream};
++use super::{address_toward, quic_config, quic_stream};
+ 
+ /// A DNS client connection for DNS-over-QUIC
+ #[must_use = "futures do nothing unless polled"]
+@@ -50,6 +51,8 @@ pub struct QuicClientStream {
+     name_server: SocketAddr,
+     is_shutdown: bool,
+     request_timeout: Option<Duration>,
++    /// This computer's address toward the server when the connection was made.
++    pub(super) connected_from: Option<IpAddr>,
+ }
+ 
+ impl Display for QuicClientStream {
+@@ -64,6 +67,12 @@ impl QuicClientStream {
+         QuicClientStreamBuilder::default()
+     }
+ 
++    /// Whether this computer has another address toward the server than when it connected.
++    fn has_moved(&self) -> bool {
++        let now = address_toward(self.name_server).map(|address| address.ip());
++        now.is_some() && self.connected_from.is_some() && now != self.connected_from
++    }
++
+     async fn inner_send(
+         connection: Connection,
+         message: DnsRequest,
+@@ -272,6 +281,13 @@ impl DnsRequestSender for QuicClientStream {
+             panic!("can not send messages after stream is shutdown")
+         }
+ 
++        // The error has the resolver connect again: where the connection is over (idle, most
++        // often; RFC 9250 section 4.4), and where this computer has moved, as the server isn't to
++        // follow it from one address to another (section 5.5.4).
++        if self.quic_connection.close_reason().is_some() || self.has_moved() {
++            return NetError::ConnectionClosed.into();
++        }
++
+         let send_fut = Self::inner_send(self.quic_connection.clone(), request);
+ 
+         let Some(request_timeout) = self.request_timeout else {
+@@ -421,7 +437,7 @@ impl QuicClientStreamBuilder {
+         server_name: Arc<str>,
+     ) -> Result<QuicClientStream, NetError> {
+         // ensure the ALPN protocol is set correctly
+-        let crypto_config = if let Some(crypto_config) = self.crypto_config {
++        let mut crypto_config = if let Some(crypto_config) = self.crypto_config {
+             crypto_config
+         } else {
+             client_config().map_err(|e| {
+@@ -432,6 +448,14 @@ impl QuicClientStreamBuilder {
+             })?
+         };
+ 
++        // RFC 9250 section 5.5.3: sessions aren't to be resumed from another address, and the
++        // store doesn't say which address one is from. 0-RTT, which needs them, is off unless the
++        // caller asked for it.
++        if !crypto_config.enable_early_data {
++            crypto_config.resumption = Resumption::disabled();
++        }
++
++        let connected_from = address_toward(name_server).map(|address| address.ip());
+         let quic_connection = connect_quic(
+             name_server,
+             server_name.clone(),
+@@ -448,6 +472,7 @@ impl QuicClientStreamBuilder {
+             name_server,
+             is_shutdown: false,
+             request_timeout: self.request_timeout,
++            connected_from,
+         })
+     }
+ }
+diff --git a/src/runtime.rs b/src/runtime.rs
+index c55880c..0fd6e64 100644
+--- a/src/runtime.rs
++++ b/src/runtime.rs
+@@ -124,6 +124,8 @@ mod tokio_runtime {
+     use std::sync::Arc;
+     use std::sync::Mutex;
+ 
++    #[cfg(feature = "__quic")]
++    use crate::quic::address_toward;
+     #[cfg(feature = "__quic")]
+     use quinn::Runtime;
+     use tokio::net::{TcpSocket, TcpStream, UdpSocket as TokioUdpSocket};
+@@ -229,9 +231,17 @@ mod tokio_runtime {
+     impl QuicSocketBinder for TokioQuicSocketBinder {
+         fn bind_quic(
+             &self,
+-            local_addr: SocketAddr,
+-            _server_addr: SocketAddr,
++            mut local_addr: SocketAddr,
++            server_addr: SocketAddr,
+         ) -> Result<Arc<dyn quinn::AsyncUdpSocket>, io::Error> {
++            // Bound to one address, so that nothing of the connection is ever sent from another
++            // (RFC 9250 section 5.5.4).
++            if local_addr.ip().is_unspecified() {
++                if let Some(mut toward) = address_toward(server_addr) {
++                    toward.set_port(local_addr.port());
++                    local_addr = toward;
++                }
++            }
+             let socket = std::net::UdpSocket::bind(local_addr)?;
+             quinn::TokioRuntime.wrap_udp_socket(socket)
+         }

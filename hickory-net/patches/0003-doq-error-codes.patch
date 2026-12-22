@@ -1,0 +1,335 @@
+Protocol errors over QUIC close the connection with DOQ_PROTOCOL_ERROR, and queries given up on are cancelled with DOQ_REQUEST_CANCELLED (RFC 9250 section 4.3)
+
+diff --git a/src/quic/client_tests.rs b/src/quic/client_tests.rs
+index 79d5a1f..0282c85 100644
+--- a/src/quic/client_tests.rs
++++ b/src/quic/client_tests.rs
+@@ -3,14 +3,18 @@
+ use core::{net::SocketAddr, time::Duration};
+ use std::sync::Arc;
+ 
+-use quinn::{Connection, Endpoint, ServerConfig, crypto::rustls::QuicServerConfig};
++use quinn::{
++    Connection, ConnectionError, Endpoint, ServerConfig, VarInt, crypto::rustls::QuicServerConfig,
++};
+ use rustls::{
+     ClientConfig, RootCertStore, ServerConfig as TlsServerConfig,
+     pki_types::{CertificateDer, PrivatePkcs8KeyDer},
+     version::TLS13,
+ };
+ 
+-use super::{QuicClientStream, QuicClientStreamBuilder};
++use tokio::time::timeout;
++
++use super::{DoqErrorCode, QuicClientStream, QuicClientStreamBuilder};
+ use crate::{
+     error::NetError,
+     proto::{
+@@ -163,3 +167,116 @@ async fn a_padded_query_is_left_as_it_is() {
+     response.unwrap();
+     assert_eq!(sent, message.to_vec().unwrap());
+ }
++
++/// The code the client closed `connection` with.
++async fn closed_with(connection: &Connection) -> VarInt {
++    match connection.closed().await {
++        ConnectionError::ApplicationClosed(closed) => closed.error_code,
++        other => panic!("{other}"),
++    }
++}
++
++const PROTOCOL_ERROR: VarInt = VarInt::from_u32(2);
++const REQUEST_CANCELLED: VarInt = VarInt::from_u32(3);
++
++#[tokio::test]
++async fn protocol_errors_close_the_connection() {
++    let numbered = |query: Message| {
++        let mut reply = query.into_response();
++        reply.metadata.id = 7;
++        framed(&reply.to_vec().unwrap())
++    };
++    let cut = |query| {
++        let mut reply = answer(query);
++        reply.truncate(reply.len() - 3);
++        reply
++    };
++    let none = |_| Vec::new();
++    let half_a_length = |_| vec![0];
++    let no_header = |_| framed(&[0; 5]);
++    let twice = |query: Message| [answer(query.clone()), answer(query)].concat();
++
++    let replies: [fn(Message) -> Vec<u8>; 6] =
++        [numbered, cut, none, half_a_length, no_header, twice];
++    for (index, reply) in replies.into_iter().enumerate() {
++        let server = Server::new();
++        let (mut client, connection) = server.connect(server.builder()).await;
++        let asked = query("a.example.com.");
++        let (response, _) = exchange(&mut client, &connection, asked, reply).await;
++        assert!(response.is_err(), "{index}");
++        assert_eq!(closed_with(&connection).await, PROTOCOL_ERROR, "{index}");
++    }
++}
++
++#[tokio::test]
++async fn a_response_that_cannot_be_parsed_leaves_the_connection_open() {
++    let server = Server::new();
++    let (mut client, connection) = server.connect(server.builder()).await;
++    // One question announced, and none there.
++    let bad = |_| framed(&[0, 0, 0x80, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
++    let asked = query("a.example.com.");
++    let (response, _) = exchange(&mut client, &connection, asked.clone(), bad).await;
++    assert!(response.is_err());
++    let (response, _) = exchange(&mut client, &connection, asked, answer).await;
++    response.unwrap();
++    assert!(connection.close_reason().is_none());
++}
++
++#[tokio::test]
++async fn a_query_given_up_on_is_cancelled() {
++    let server = Server::new();
++    for abandon in [false, true] {
++        let wait = if abandon { 5000 } else { 100 };
++        let builder = server
++            .builder()
++            .request_timeout(Duration::from_millis(wait));
++        let (mut client, connection) = server.connect(builder).await;
++
++        let given_up = async {
++            let asked = ask(&mut client, query("a.example.com."));
++            if abandon {
++                assert!(timeout(Duration::from_millis(100), asked).await.is_err());
++            } else {
++                assert!(matches!(asked.await, Err(NetError::Timeout)));
++            }
++        };
++        let ((), streams) = tokio::join!(given_up, connection.accept_bi());
++        let (send, _receive) = streams.unwrap();
++        assert_eq!(send.stopped().await.unwrap(), Some(REQUEST_CANCELLED));
++
++        // The connection is still good.
++        let asked = query("b.example.com.");
++        let (response, _) = exchange(&mut client, &connection, asked, answer).await;
++        response.unwrap();
++    }
++}
++
++#[tokio::test]
++async fn an_answered_query_is_not_cancelled() {
++    let server = Server::new();
++    let (mut client, connection) = server.connect(server.builder()).await;
++    let serve = async {
++        let (mut send, mut receive) = connection.accept_bi().await.unwrap();
++        let bytes = receive.read_to_end(70_000).await.unwrap();
++        let reply = answer(Message::from_vec(&bytes[2..]).unwrap());
++        // Without a FIN.
++        send.write_all(&reply).await.unwrap();
++        send.stopped().await.unwrap()
++    };
++    let (response, stopped) = tokio::join!(ask(&mut client, query("a.example.com.")), serve);
++    response.unwrap();
++    assert_ne!(stopped, Some(REQUEST_CANCELLED));
++    assert!(connection.close_reason().is_none());
++}
++
++#[test]
++fn unknown_error_codes_are_unspecified_errors() {
++    let unspecified = VarInt::from(DoqErrorCode::UnspecifiedError);
++    assert_eq!(unspecified, VarInt::from_u32(5));
++    for code in [unspecified, VarInt::from_u64(1 << 40).unwrap()] {
++        assert!(matches!(
++            DoqErrorCode::from(code),
++            DoqErrorCode::UnspecifiedError
++        ));
++    }
++}
+diff --git a/src/quic/quic_client_stream.rs b/src/quic/quic_client_stream.rs
+index 6b20104..200e2af 100644
+--- a/src/quic/quic_client_stream.rs
++++ b/src/quic/quic_client_stream.rs
+@@ -27,7 +27,10 @@ use crate::{
+     proto::{
+         ProtoError,
+         op::{DnsRequest, DnsResponse, Edns, Message},
+-        rr::rdata::opt::{EdnsCode, EdnsOption},
++        rr::{
++            RecordType,
++            rdata::opt::{EdnsCode, EdnsOption},
++        },
+     },
+     quic::quic_stream::{DoqErrorCode, QuicStream},
+     runtime::{RuntimeProvider, Spawn},
+@@ -68,22 +71,83 @@ impl QuicClientStream {
+         let mut message = message.into_parts().0;
+         pad(&mut message)?;
+ 
++        let zone_transfer = message
++            .queries
++            .iter()
++            .any(|query| matches!(query.query_type(), RecordType::AXFR | RecordType::IXFR));
++
+         let (send_stream, recv_stream) = connection.open_bi().await.map_err(NetError::from)?;
+ 
+         // RFC: The mapping specified here requires that the client selects a separate
+         //  QUIC stream for each query. The server then uses the same stream to provide all the response messages for that query.
+-        let mut stream = QuicStream::new(send_stream, recv_stream);
++        let mut transaction = Transaction {
++            stream: QuicStream::new(send_stream, recv_stream),
++            done: false,
++        };
+ 
+-        stream.send(message).await?;
++        let result = transaction.run(message).await;
++        let violated = match &result {
++            // Only a zone transfer has more than one response.
++            Ok(_) => !zone_transfer && transaction.stream.has_more(),
++            Err(error) => is_protocol_error(error),
++        };
++        if violated {
++            connection.close(DoqErrorCode::ProtocolError.into(), b"");
++        }
++        match result {
++            Ok(_) if violated => Err(NetError::from("more than one response to a query")),
++            result => result,
++        }
++    }
++}
++
++/// A query on its stream, which is cancelled when dropped before it's answered.
++struct Transaction {
++    stream: QuicStream,
++    done: bool,
++}
++
++impl Transaction {
++    async fn run(&mut self, message: Message) -> Result<DnsResponse, NetError> {
++        self.stream.send(message).await?;
+ 
+         // The client MUST send the DNS query over the selected stream,
+         // and MUST indicate through the STREAM FIN mechanism that no further data will be sent on that stream.
+-        stream.finish().await?;
++        self.stream.finish().await?;
++
++        let response = self.stream.receive().await?;
++        self.done = true;
++        Ok(response)
++    }
++}
+ 
+-        stream.receive().await
++impl Drop for Transaction {
++    /// RFC 9250 section 4.3.1. quinn would stop the stream with DOQ_NO_ERROR, and end a query
++    /// written in part as if it were whole.
++    fn drop(&mut self) {
++        if self.done {
++            return;
++        }
++        // Either side may be over already.
++        let _ = self.stream.reset(DoqErrorCode::RequestCancelled);
++        let _ = self.stream.stop(DoqErrorCode::RequestCancelled);
+     }
+ }
+ 
++/// Whether the server broke the protocol, for which RFC 9250 section 4.3.3 has the connection
++/// closed.
++///
++/// A response that can't be parsed isn't counted: its records are a zone's, whose owner would
++/// get to end the connection for every other query.
++fn is_protocol_error(error: &NetError) -> bool {
++    matches!(
++        error,
++        NetError::QuicMessageIdNot0(_)
++            | NetError::QuinnReadError(quinn::ReadExactError::FinishedEarly(_))
++            | NetError::QuinnWriteError(quinn::WriteError::Stopped(_))
++    )
++}
++
+ /// What RFC 8467 section 4.1 recommends the lengths of queries be brought to a multiple of.
+ const PADDING_BLOCK: usize = 128;
+ 
+diff --git a/src/quic/quic_stream.rs b/src/quic/quic_stream.rs
+index 5a1d810..7e2a877 100644
+--- a/src/quic/quic_stream.rs
++++ b/src/quic/quic_stream.rs
+@@ -6,6 +6,7 @@
+ // copied, modified, or distributed except according to those terms.
+ 
+ use bytes::{BufMut, Bytes, BytesMut};
++use futures_util::FutureExt;
+ use quinn::{RecvStream, SendStream, VarInt};
+ use tracing::debug;
+ 
+@@ -69,6 +70,8 @@ pub enum DoqErrorCode {
+     RequestCancelled,
+     /// A DoQ implementation uses this to signal when closing a connection due to excessive load.
+     ExcessiveLoad,
++    /// A DoQ implementation uses this in the absence of a more specific error code.
++    UnspecifiedError,
+     /// An alternative error code used for tests.
+     ErrorReserved,
+     /// Unknown Error code
+@@ -81,6 +84,7 @@ const INTERNAL_ERROR: u32 = 0x1;
+ const PROTOCOL_ERROR: u32 = 0x2;
+ const REQUEST_CANCELLED: u32 = 0x3;
+ const EXCESSIVE_LOAD: u32 = 0x4;
++const UNSPECIFIED_ERROR: u32 = 0x5;
+ const ERROR_RESERVED: u32 = 0xd098ea5e;
+ 
+ impl From<DoqErrorCode> for VarInt {
+@@ -93,6 +97,7 @@ impl From<DoqErrorCode> for VarInt {
+             ProtocolError => Self::from_u32(PROTOCOL_ERROR),
+             RequestCancelled => Self::from_u32(REQUEST_CANCELLED),
+             ExcessiveLoad => Self::from_u32(EXCESSIVE_LOAD),
++            UnspecifiedError => Self::from_u32(UNSPECIFIED_ERROR),
+             ErrorReserved => Self::from_u32(ERROR_RESERVED),
+             Unknown(code) => Self::from_u32(code),
+         }
+@@ -104,7 +109,8 @@ impl From<VarInt> for DoqErrorCode {
+         let code: u32 = if let Ok(code) = doq_error.into_inner().try_into() {
+             code
+         } else {
+-            return Self::ProtocolError;
++            // RFC 9250 section 4.3.4: an unknown code is an unspecified error.
++            return Self::UnspecifiedError;
+         };
+ 
+         match code {
+@@ -113,12 +119,16 @@ impl From<VarInt> for DoqErrorCode {
+             PROTOCOL_ERROR => Self::ProtocolError,
+             REQUEST_CANCELLED => Self::RequestCancelled,
+             EXCESSIVE_LOAD => Self::ExcessiveLoad,
++            UNSPECIFIED_ERROR => Self::UnspecifiedError,
+             ERROR_RESERVED => Self::ErrorReserved,
+             _ => Self::Unknown(code),
+         }
+     }
+ }
+ 
++/// The length of a DNS message's header.
++const HEADER_LEN: usize = 12;
++
+ /// A single bi-directional stream
+ pub struct QuicStream {
+     send_stream: SendStream,
+@@ -174,6 +184,9 @@ impl QuicStream {
+     /// Receive a single packet
+     pub async fn receive(&mut self) -> Result<DnsResponse, NetError> {
+         let bytes = self.receive_bytes().await?;
++        if bytes.len() < HEADER_LEN {
++            return Err(quinn::ReadExactError::FinishedEarly(bytes.len()).into());
++        }
+         let message = Message::from_vec(&bytes)?;
+ 
+         // assert that the message id is 0, this is a bad dns-over-quic packet if not
+@@ -220,6 +233,12 @@ impl QuicStream {
+         Ok(bytes)
+     }
+ 
++    /// Whether bytes have arrived after those received, without waiting for any.
++    pub(crate) fn has_more(&mut self) -> bool {
++        let next = self.receive_stream.read_chunk(1, true).now_or_never();
++        matches!(next, Some(Ok(Some(_))))
++    }
++
+     /// Reset the sending stream due to some error
+     pub fn reset(&mut self, code: DoqErrorCode) -> Result<(), NetError> {
+         self.send_stream

@@ -1,0 +1,167 @@
+The URIs of DNS over HTTPS requests: an IPv6 address in brackets, and a port other than 443 in the authority
+
+diff --git a/src/h2.rs b/src/h2.rs
+index 9ecdd0b..15bad35 100644
+--- a/src/h2.rs
++++ b/src/h2.rs
+@@ -261,6 +261,7 @@ pub fn connect(
+     let context = Arc::new(RequestContext {
+         version: Version::Http2,
+         server_name,
++        port: name_server.port(),
+         query_path,
+         set_headers,
+     });
+@@ -663,6 +664,7 @@ mod tests {
+         let cx = RequestContext {
+             version: Version::Http2,
+             server_name: Arc::from("ns.example.com"),
++            port: 443,
+             query_path: Arc::from("/dns-query"),
+             set_headers: None,
+         };
+@@ -762,6 +764,7 @@ mod tests {
+         let context = Arc::new(RequestContext {
+             version: Version::Http2,
+             server_name: Arc::from("test.example"),
++            port: 443,
+             query_path: Arc::from("/dns-query"),
+             set_headers: None,
+         });
+diff --git a/src/h3/h3_client_stream.rs b/src/h3/h3_client_stream.rs
+index 97d7004..ffa5cb1 100644
+--- a/src/h3/h3_client_stream.rs
++++ b/src/h3/h3_client_stream.rs
+@@ -422,6 +422,7 @@ impl H3ClientStreamBuilder {
+             context: Arc::new(RequestContext {
+                 version: Version::Http3,
+                 server_name,
++                port: name_server.port(),
+                 query_path: path,
+                 set_headers: self.set_headers,
+             }),
+diff --git a/src/http.rs b/src/http.rs
+index 934b341..2b077bb 100644
+--- a/src/http.rs
++++ b/src/http.rs
+@@ -7,6 +7,7 @@
+ 
+ //! HTTP protocol related components for DNS over HTTP/2 (DoH) and HTTP/3 (DoH3)
+ 
++use core::net::Ipv6Addr;
+ use core::str::FromStr;
+ use std::sync::Arc;
+ 
+@@ -21,6 +22,7 @@ use crate::error::NetError;
+ pub(crate) struct RequestContext {
+     pub(crate) version: Version,
+     pub(crate) server_name: Arc<str>,
++    pub(crate) port: u16,
+     pub(crate) query_path: Arc<str>,
+     pub(crate) set_headers: Option<Arc<dyn SetHeaders>>,
+ }
+@@ -44,10 +46,7 @@ impl RequestContext {
+                 .map_err(|e| NetError::from(format!("invalid DoH path: {e}")))?,
+         );
+         parts.scheme = Some(uri::Scheme::HTTPS);
+-        parts.authority = Some(
+-            uri::Authority::from_str(&self.server_name)
+-                .map_err(|e| NetError::from(format!("invalid authority: {e}")))?,
+-        );
++        parts.authority = Some(self.authority()?);
+ 
+         let url =
+             Uri::from_parts(parts).map_err(|e| NetError::from(format!("uri parse error: {e}")))?;
+@@ -71,8 +70,24 @@ impl RequestContext {
+             .body(())
+             .map_err(|e| NetError::from(format!("http stream errored: {e}")))
+     }
++
++    /// The server's name, an IPv6 address in brackets, and its port unless it's HTTPS's own (RFC
++    /// 3986 section 3.2).
++    fn authority(&self) -> Result<uri::Authority, NetError> {
++        let mut authority = match self.server_name.parse::<Ipv6Addr>() {
++            Ok(address) => format!("[{address}]"),
++            Err(_) => self.server_name.to_string(),
++        };
++        if self.port != HTTPS_PORT {
++            authority = format!("{authority}:{}", self.port);
++        }
++        uri::Authority::from_str(&authority)
++            .map_err(|e| NetError::from(format!("invalid authority: {e}")))
++    }
+ }
+ 
++const HTTPS_PORT: u16 = 443;
++
+ /// Verifies the request is well-formed for the name-server and supported protocols
+ pub fn verify<T>(
+     version: Version,
+@@ -96,7 +111,10 @@ pub fn verify<T>(
+     // the authority must match our nameserver name
+     if let Some(name_server) = name_server {
+         if let Some(authority) = uri.authority() {
+-            if authority.host() != name_server {
++            // An IPv6 address is in brackets there.
++            let host = authority.host();
++            let address = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
++            if address.unwrap_or(host) != name_server {
+                 return Err("incorrect authority".into());
+             }
+         } else {
+@@ -310,6 +328,7 @@ mod tests {
+         let cx = RequestContext {
+             version: Version::Http2,
+             server_name: Arc::from("ns.example.com"),
++            port: 443,
+             query_path: Arc::from("/dns-query"),
+             set_headers: None,
+         };
+@@ -332,6 +351,7 @@ mod tests {
+         let cx = RequestContext {
+             version: Version::Http2,
+             server_name: Arc::from("ns.example.com"),
++            port: 443,
+             query_path: Arc::from("/dns-query"),
+             set_headers: Some(Arc::new(vec![(
+                 HeaderName::from_static("test-header"),
+@@ -365,6 +385,7 @@ mod tests {
+         let cx = RequestContext {
+             version: Version::Http3,
+             server_name: Arc::from("ns.example.com"),
++            port: 443,
+             query_path: Arc::from("/dns-query"),
+             set_headers: None,
+         };
+@@ -381,6 +402,31 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    #[cfg(feature = "__https")]
++    fn test_authority() {
++        for (server_name, port, expected) in [
++            ("ns.example.com", 443, "ns.example.com"),
++            ("ns.example.com", 8443, "ns.example.com:8443"),
++            ("192.0.2.1", 443, "192.0.2.1"),
++            ("192.0.2.1", 8443, "192.0.2.1:8443"),
++            ("2001:db8::1", 443, "[2001:db8::1]"),
++            ("2001:db8::1", 8443, "[2001:db8::1]:8443"),
++        ] {
++            let cx = RequestContext {
++                version: Version::Http2,
++                server_name: Arc::from(server_name),
++                port,
++                query_path: Arc::from("/dns-query"),
++                set_headers: None,
++            };
++            let request = cx.build(512).unwrap();
++            let expected = format!("https://{expected}/dns-query");
++            assert_eq!(request.uri().to_string(), expected);
++            verify(Version::Http2, Some(server_name), "/dns-query", &request).unwrap();
++        }
++    }
++
+     impl SetHeaders for Vec<(HeaderName, HeaderValue)> {
+         fn set_headers(&self, map: &mut HeaderMap<HeaderValue>) -> Result<(), NetError> {
+             for (name, value) in self.iter() {
