@@ -15866,11 +15866,54 @@ mod tests {
         });
         assert_eq!(selection(&mut cx).2, text.find(' ').unwrap());
 
-        // Left to right keeps the logical meaning.
+        // A left-to-right layout draws the paragraph right to left all the
+        // same, so the arrows still move the way they point. (Upstream
+        // expects 6 here, the logical move: its arrows follow the layout.)
         cx.update(|_, cx| crate::LayoutDirection::Ltr.set_global(cx));
         place(&mut cx, 4);
         cx.update(|window, cx| input.update(cx, |s, cx| s.right(&MoveRight, window, cx)));
-        assert_eq!(selection(&mut cx).2, 6);
+        assert_eq!(selection(&mut cx).2, 2);
+    }
+
+    /// An empty line has nothing to point along: the arrows cross it the way
+    /// the layout reads, so Left walks down a right-to-left text through it.
+    #[gpui::test]
+    fn test_arrows_cross_empty_lines_in_the_layouts_direction(cx: &mut TestAppContext) {
+        let view = multi_line(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let input = view.input;
+        let text = "אב\n\nגד";
+        let walk = |cx: &mut VisualTestContext, from: usize, left: bool| {
+            cx.update(|window, cx| {
+                input.update(cx, |state, cx| {
+                    state.set_value(text, window, cx);
+                    let id = state.selections.generate_id();
+                    state
+                        .selections
+                        .replace_all(vec![CursorSelection::new(id, from, from)]);
+                    for _ in 0..2 {
+                        if left {
+                            state.left(&MoveLeft, window, cx);
+                        } else {
+                            state.right(&MoveRight, window, cx);
+                        }
+                    }
+                })
+            });
+            input.read_with(cx, |state, _| state.active_selection().cursor_offset())
+        };
+        let (end_of_first, start_of_last) = (4, 6);
+
+        cx.update(|_, cx| crate::LayoutDirection::Rtl.set_global(cx));
+        assert_eq!(walk(&mut cx, end_of_first, true), start_of_last);
+        assert_eq!(walk(&mut cx, start_of_last, false), end_of_first);
+
+        // The window's direction (GPUI's) counts as this crate's does.
+        cx.update(|_, cx| {
+            crate::LayoutDirection::Ltr.set_global(cx);
+            cx.set_layout_direction(gpui::LayoutDirection::RightToLeft);
+        });
+        assert_eq!(walk(&mut cx, end_of_first, true), start_of_last);
     }
 
     #[gpui::test]

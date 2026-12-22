@@ -17,9 +17,18 @@ to right (GPUI mirrors its windows, `gpui` 0002). They now follow the
 direction of the line the active caret is on, by its first strong character (its
 first 4,096 characters read), so they move the way they point in Hebrew
 text in a left-to-right window and in English text in a right-to-left one;
-a line without letters takes the layout's direction (the global one, or the
-window's: `App::layout_direction`, from `gpui` 0002, which this patch
-needs). Code editors stay left to right.
+a line of digits or punctuation alone is laid out left to right, so its arrows
+are too. Only an empty line takes the layout's direction (the global one, or
+the window's: `App::layout_direction`, from `gpui` 0002, which this patch
+needs), so the arrows cross it the way the text around it reads. Code editors
+stay left to right.
+
+Two of upstream's tests change with it: `test_rtl_arrow_keys_move_visually`
+expected the arrows to turn around in Arabic text when only the layout becomes
+left to right, though the text is drawn the same; and a layout in
+`src/text_selection.rs` is filled in field by field, as `gpui` 0002 gives it a
+private one. To run the crate's tests, point `gpui` at its folder here (a
+`[patch.crates-io]` in a copy) and use `--features test-support`.
 
 Remove when upstream follows the text's direction.
 

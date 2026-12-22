@@ -323,8 +323,10 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// The paragraph's direction is its text's: that of its first letter
     /// (skipping isolated runs), as the text is laid out, so the arrows move
     /// the way they point in Hebrew text in a left-to-right window and in
-    /// English text in a right-to-left one. A line without letters takes
-    /// the layout's direction: this crate's, or the window's (GPUI's).
+    /// English text in a right-to-left one. A line without letters (digits,
+    /// punctuation) is laid out left to right; only an empty one, which has
+    /// nothing to point along, takes the layout's direction: this crate's,
+    /// or the window's (GPUI's).
     pub(super) fn arrows_mirrored(&self, cx: &App) -> bool {
         if self.is_code_editor() {
             return false;
@@ -343,7 +345,9 @@ impl<M: InputModeKind> InputBaseState<M> {
             unicode_bidi::Direction::Rtl => true,
             unicode_bidi::Direction::Ltr => false,
             unicode_bidi::Direction::Mixed => {
-                crate::LayoutDirection::global(cx).is_rtl() || cx.layout_direction().is_rtl()
+                line.trim_end_matches('\r').is_empty()
+                    && (crate::LayoutDirection::global(cx).is_rtl()
+                        || cx.layout_direction().is_rtl())
             }
         }
     }
