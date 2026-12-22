@@ -1,13 +1,15 @@
-use crate::error::Result;
+use crate::error::{Error, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use rand::rngs::OsRng;
-use rand::RngCore;
+use rand::rngs::SysRng;
+use rand::TryRng;
 use regex::Regex;
 
 pub fn generate_firebase_fid() -> Result<String> {
     let mut fid = [0u8; 17];
-    OsRng.fill_bytes(&mut fid);
+    SysRng
+        .try_fill_bytes(&mut fid)
+        .map_err(|err| Error::Crypto(format!("no randomness from the system: {err}")))?;
     fid[0] = 0b0111_0000 | (fid[0] & 0b0000_1111);
     let mut encoded = URL_SAFE_NO_PAD.encode(fid);
     encoded.truncate(22);

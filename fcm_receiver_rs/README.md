@@ -49,6 +49,24 @@ dependency built an audio stack (cpal, ALSA) into every app that receives
 pushes, and its ALSA link (`links = "alsa"`) kept those apps on rodio 0.21
 and cpal 0.16.
 
+### 0004 Current reqwest and crypto crates
+
+Upstream (its last commit is the one here) builds on reqwest 0.11, whose
+h2 0.3 has RUSTSEC-2026-0258, and on p256 0.13, whose crypto-bigint 0.5 has
+RUSTSEC-2026-0387. This moves it to reqwest 0.13, p256 0.14 and the RustCrypto
+crates that go with it, thiserror 2, base64 0.23 and rand 0.10, and drops the
+dependencies nothing in the crate uses (prost, simplelog, time and others).
+
+- The API is the same, but for the versions of the types it takes from reqwest
+  (`with_http_client`, `Error::Http`) and p256 (`crypto`, `encryption`).
+- The default web client is told what 0.11 did on its own: the system's
+  certificates (native-tls) over HTTP/1.1, whatever other crates turn on.
+- It no longer asks for compressed answers: `gzip` would be turned on for every
+  reqwest client of the app.
+- Keys saved by earlier versions load unchanged.
+- Tests: the example of draft-ietf-webpush-encryption-04 decrypted with such a
+  key, and `register` against a loopback HTTPS server (`tests/register.rs`).
+
 ## Upgrading
 
 Change `commit` in `UPSTREAM`, then run `scripts/vendor.sh rebuild fcm_receiver_rs`.

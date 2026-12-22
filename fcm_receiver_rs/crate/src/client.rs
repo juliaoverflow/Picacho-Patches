@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
-use rand::Rng;
+use rand::RngExt;
 use reqwest::blocking::Client as HttpClient;
 
 use crate::crypto::{create_keys, decode_private_key, encode_private_key, public_key_bytes};
@@ -662,8 +662,8 @@ impl FcmClient {
     }
 
     fn generate_kid() -> String {
-        let mut rng = rand::thread_rng();
-        let value: u32 = rng.gen_range(1..1_000_000);
+        let mut rng = rand::rng();
+        let value: u32 = rng.random_range(1..1_000_000);
         format!("|ID|{}|", value)
     }
 }
@@ -872,5 +872,67 @@ mod tests {
         assert!(ids.contains(&"0:9".to_string()) && ids.contains(&"0:8".to_string()));
         first.remove_persistent_id("0:9");
         assert_eq!(second.persistent_ids(), vec!["0:8".to_string()]);
+    }
+
+    /// The example of draft-ietf-webpush-encryption-04, section 5 ("aesgcm",
+    /// what FCM delivers web pushes in), with the receiver's key as p256
+    /// 0.13 wrote it, so keys saved by earlier versions keep working.
+    #[test]
+    fn a_web_push_is_decrypted_with_saved_keys() {
+        let mut client = FcmClient::with_http_client(
+            "key".into(),
+            "app".into(),
+            "project".into(),
+            HttpClient::new(),
+        );
+        let saved_key = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg9FWl15/QUQAWDaD3k3l50ZBZQJ4au27F1V4F0uLSD/OhRANCAAQhJAY8y/GdwvqItkO6BObdjafqe6LIxi4Pd6lD9ML6kU9tRBFsn9HEA0HGpEDKs+IUCmDkN4pdpzWXLeB4AFEF";
+        client.load_keys(saved_key, "R29vIGdvbyBnJyBqb29iIQ==").unwrap();
+        assert_eq!(
+            URL_SAFE_NO_PAD.encode(public_key_bytes(client.public_key.as_ref().unwrap())),
+            "BCEkBjzL8Z3C-oi2Q7oE5t2Np-p7osjGLg93qUP0wvqRT21EEWyf0cQDQcakQMqz4hQKYOQ3il2nNZct4HgAUQU"
+        );
+        let written = encode_private_key(client.private_key.as_ref().unwrap()).unwrap();
+        assert_eq!(BASE64_STANDARD.encode(written), saved_key);
+
+        let push = |body: &str| ManualDataMessageStanza {
+            persistent_id: Some("0:7".into()),
+            raw_data: Some(URL_SAFE_NO_PAD.decode(body).unwrap()),
+            app_data: vec![
+                ManualAppData {
+                    key: "crypto-key".into(),
+                    value: "p256ecdsa=AAAA;dh=BNoRDbb84JGm8g5Z5CFxurSqsXWJ11ItfXEWYVLE85Y7CYkDjXsIEc4aqxYaQ1G8BqkXCJ6DPpDrWtdWj_mugHU".into(),
+                },
+                ManualAppData {
+                    key: "encryption".into(),
+                    value: "salt=lngarbyKfMoi9Z75xYXmkg".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let opened: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+        let heard = opened.clone();
+        let on_data: Option<Arc<dyn Fn(Vec<u8>) + Send + Sync>> =
+            Some(Arc::new(move |plain| heard.lock().unwrap().push(plain)));
+        let deliver = |message| {
+            FcmClient::deliver(message, &on_data, &None, &client.auth_secret, &client.private_key)
+        };
+        deliver(push("6nqAQUME8hNqw5J3kl8cpVVJylXKYqZOeseZG8UueKpA")).unwrap();
+        assert_eq!(*opened.lock().unwrap(), vec![b"I am the walrus".to_vec()]);
+        // Changed on the way: refused.
+        assert!(deliver(push("6nqAQUME8hNqw5J3kl8cpVVJylXKYqZOeseZG8UueKpB")).is_err());
+        assert_eq!(opened.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn new_keys_load_again() {
+        let new = || {
+            FcmClient::with_http_client("k".into(), "a".into(), "p".into(), HttpClient::new())
+        };
+        let mut made = new();
+        let (key, auth) = made.create_new_keys().unwrap();
+        let mut loaded = new();
+        loaded.load_keys(&key, &auth).unwrap();
+        assert_eq!(made.public_key, loaded.public_key);
+        assert_eq!(loaded.auth_secret.as_ref().map(Vec::len), Some(16));
     }
 }
