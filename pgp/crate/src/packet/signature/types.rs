@@ -21,8 +21,8 @@ use crate::{
     line_writer::LineBreak,
     normalize_lines::NormalizedReader,
     packet::{
-        PacketHeader, PacketTrait, SignatureVersionSpecific, Subpacket, SubpacketData,
-        signature::SignatureConfig,
+        LiteralDataHeader, PacketHeader, PacketTrait, SignatureVersionSpecific, Subpacket,
+        SubpacketData, signature::SignatureConfig,
     },
     parsing::BufParsing,
     parsing_reader::BufReadParsing,
@@ -203,7 +203,9 @@ impl Signature {
                     hash_alg,
                     hashed_subpackets,
                     unhashed_subpackets,
-                    version_specific: SignatureVersionSpecific::V5,
+                    version_specific: SignatureVersionSpecific::V5 {
+                        literal: Bytes::from_static(&[0; 6]),
+                    },
                 },
                 signed_hash_value,
                 signature,
@@ -249,6 +251,17 @@ impl Signature {
             packet_header,
             inner: InnerSignature::Unknown { version, data },
         }
+    }
+
+    /// Tells a v5 signature the document it is over: `header`, from the Literal Data packet it
+    /// signs, which it covers too.
+    pub(crate) fn for_literal(mut self, header: &LiteralDataHeader) -> Result<Self> {
+        if let InnerSignature::Known { config, .. } = &mut self.inner
+            && let SignatureVersionSpecific::V5 { literal } = &mut config.version_specific
+        {
+            *literal = header.to_bytes()?.into();
+        }
+        Ok(self)
     }
 
     /// Marks this signature as unknown, so it never verifies.

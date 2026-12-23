@@ -88,6 +88,17 @@ signature but version 5's, and no other key does.
 how), compares fingerprints, writes them back octet for octet, and damages
 every octet of them.
 
+### 0005 LibrePGP: version 5 signatures over documents
+
+A version 5 signature covers the Literal Data packet's format, name and date
+besides its data; six zero octets where there is none (detached), and "t"
+with five for cleartext. `SignatureVersionSpecific::V5` holds what applies,
+set where the signature is read, so `verify` needs nothing more.
+
+`tests/librepgp.rs` checks what GnuPG signed (detached, cleartext, in a
+message, beside a version 4 signature), and the same changed, cut, taken from
+one place to another, or checked with another key.
+
 ## Tests
 
 ```sh

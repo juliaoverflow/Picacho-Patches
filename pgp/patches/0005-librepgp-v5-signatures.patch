@@ -1,0 +1,776 @@
+LibrePGP: version 5 signatures over documents, detached, cleartext and in messages (draft-koch-librepgp-05, section 5.2.4)
+
+diff --git a/src/composed/cleartext.rs b/src/composed/cleartext.rs
+index c6a6d0b..ddd62e4 100644
+--- a/src/composed/cleartext.rs
++++ b/src/composed/cleartext.rs
+@@ -16,8 +16,8 @@ use crate::{
+     line_writer::LineBreak,
+     normalize_lines::{NormalizedReader, normalize_lines},
+     packet::{
+-        Packet, PacketParser, PacketTrait, Signature, SignatureConfig, SignatureType, Subpacket,
+-        SubpacketData,
++        DataMode, LiteralDataHeader, Packet, PacketParser, PacketTrait, Signature, SignatureConfig,
++        SignatureType, Subpacket, SubpacketData,
+     },
+     ser::Serialize,
+     types::{KeyVersion, Password, SigningKey, Timestamp, VerifyingKey},
+@@ -218,7 +218,9 @@ where {
+         let pp = PacketParser::new(BufReader::new(&mut dearmor));
+         for res in pp {
+             match res {
+-                Ok(Packet::Signature(sig)) => signatures.push(sig),
++                Ok(Packet::Signature(sig)) => {
++                    signatures.push(sig.for_literal(&LiteralDataHeader::new(DataMode::Text))?)
++                }
+                 Ok(p) => bail!("unexpected packet {:?}", p),
+                 Err(e) => return Err(e),
+             }
+diff --git a/src/composed/message/reader/signed_many.rs b/src/composed/message/reader/signed_many.rs
+index bd9a987..d9c7ff1 100644
+--- a/src/composed/message/reader/signed_many.rs
++++ b/src/composed/message/reader/signed_many.rs
+@@ -10,7 +10,7 @@ use crate::{
+     errors::{Error, Result, bail, ensure_eq},
+     packet::{
+         OpsVersionSpecific, Packet, PacketTrait, Signature, SignatureConfig, SignatureType,
+-        SignatureVersionSpecific,
++        SignatureVersion, SignatureVersionSpecific,
+     },
+     util::{NormalizingHasher, fill_buffer_bytes},
+ };
+@@ -381,6 +381,15 @@ impl<'a> SignatureManyReader<'a> {
+                                 SignaturePacket::Signature { signature } => (None, signature),
+                             };
+ 
++                            // A v5 signature covers the literal data's metadata as well.
++                            let literal = parts.literal_header();
++                            let signature = match literal {
++                                Some(header) => {
++                                    signature.for_literal(header).map_err(io::Error::other)?
++                                }
++                                None => signature,
++                            };
++
+                             // If Ops and Signature don't match, we consider the signature invalid.
+                             // Return an empty hash to model this.
+                             let is_matching =
+@@ -389,7 +398,11 @@ impl<'a> SignatureManyReader<'a> {
+                                 debug!("Ops and Signature don't match, rejecting this signature");
+                             }
+                             let hash = match (hasher, signature.config()) {
+-                                (Some(hasher), Some(config)) if is_matching => {
++                                (Some(hasher), Some(config))
++                                    if is_matching
++                                        && (literal.is_some()
++                                            || config.version() != SignatureVersion::V5) =>
++                                {
+                                     Some(finalize_hash(hasher, config)?)
+                                 }
+                                 _ => None,
+diff --git a/src/composed/message/types.rs b/src/composed/message/types.rs
+index 5aab113..d99d86e 100644
+--- a/src/composed/message/types.rs
++++ b/src/composed/message/types.rs
+@@ -354,6 +354,15 @@ impl<'a> Message<'a> {
+ }
+ 
+ impl MessageParts {
++    /// The metadata of the literal data in it, where nothing else is around that.
++    pub(crate) fn literal_header(&self) -> Option<&LiteralDataHeader> {
++        match self {
++            MessageParts::Literal { header, .. } => Some(header),
++            MessageParts::SignedOnePass { parts, .. } => parts.literal_header(),
++            MessageParts::Compressed { .. } | MessageParts::Encrypted { .. } => None,
++        }
++    }
++
+     pub(crate) fn into_message(self, reader: MessageReader<'_>) -> Message<'_> {
+         match self {
+             MessageParts::Literal {
+diff --git a/src/packet/one_pass_signature.rs b/src/packet/one_pass_signature.rs
+index 676b2f9..6f2b32d 100644
+--- a/src/packet/one_pass_signature.rs
++++ b/src/packet/one_pass_signature.rs
+@@ -173,7 +173,10 @@ impl OnePassSignature {
+         }
+ 
+         match (&self.version_specific, &sig_config.version_specific) {
+-            (OpsVersionSpecific::V3 { .. }, SignatureVersionSpecific::V4) => {}
++            (
++                OpsVersionSpecific::V3 { .. },
++                SignatureVersionSpecific::V4 | SignatureVersionSpecific::V5 { .. },
++            ) => {}
+             (
+                 OpsVersionSpecific::V6 { salt: ops_salt, .. },
+                 SignatureVersionSpecific::V6 { salt: sig_salt, .. },
+diff --git a/src/packet/signature/config.rs b/src/packet/signature/config.rs
+index 824fc64..189a5b6 100644
+--- a/src/packet/signature/config.rs
++++ b/src/packet/signature/config.rs
+@@ -1,6 +1,7 @@
+ use std::io::Read;
+ 
+ use byteorder::{BigEndian, ByteOrder};
++use bytes::Bytes;
+ use digest::DynDigest;
+ use log::debug;
+ use rand::CryptoRng;
+@@ -76,7 +77,13 @@ pub enum SignatureVersionSpecific {
+     },
+     V4,
+     /// LibrePGP's, made by version 5 keys
+-    V5,
++    V5 {
++        /// What a signature over a document covers of its Literal Data packet besides the data: the
++        /// format, the name and the date, as they are there. Not part of the signature packet, but
++        /// where it was found: six zero octets for a detached one (see [`Signature::for_literal`]).
++        #[debug("{}", hex::encode(literal))]
++        literal: Bytes,
++    },
+     V6 {
+         #[debug("{}", hex::encode(salt))]
+         salt: Vec<u8>,
+@@ -89,7 +96,7 @@ impl From<&SignatureVersionSpecific> for SignatureVersion {
+             SignatureVersionSpecific::V2 { .. } => SignatureVersion::V2,
+             SignatureVersionSpecific::V3 { .. } => SignatureVersion::V3,
+             SignatureVersionSpecific::V4 => SignatureVersion::V4,
+-            SignatureVersionSpecific::V5 => SignatureVersion::V5,
++            SignatureVersionSpecific::V5 { .. } => SignatureVersion::V5,
+             SignatureVersionSpecific::V6 { .. } => SignatureVersion::V6,
+         }
+     }
+@@ -542,6 +549,14 @@ impl SignatureConfig {
+                         bail!("Unknown critical subpacket {:?}", packet);
+                     }
+ 
++                    // LibrePGP's "Literal Data Meta Hash" is for v4 signatures: in a v5 one, which
++                    // covers that data itself, it "MUST be deemed as invalid".
++                    if self.version() == SignatureVersion::V5
++                        && packet.typ() == SubpacketType::Other(40)
++                    {
++                        bail!("Literal Data Meta Hash in a v5 signature");
++                    }
++
+                     // If the version octet does not match the signature version, the receiving
+                     // implementation MUST treat it as a malformed signature
+                     //
+@@ -573,6 +588,12 @@ impl SignatureConfig {
+ 
+                 hasher.update(&res);
+ 
++                if let SignatureVersionSpecific::V5 { literal } = &self.version_specific
++                    && matches!(self.typ, SignatureType::Binary | SignatureType::Text)
++                {
++                    hasher.update(literal);
++                }
++
+                 Ok(res.len())
+             }
+             SignatureVersion::Other(version) => {
+@@ -635,10 +656,6 @@ impl SignatureConfig {
+                 Ok(trailer)
+             }
+             SignatureVersion::V5 => {
+-                ensure!(
+-                    !matches!(self.typ, SignatureType::Binary | SignatureType::Text),
+-                    "v5 signature over a document"
+-                );
+                 let mut trailer = vec![self.version().into(), 0xFF];
+                 trailer.extend_from_slice(&u64::try_from(len)?.to_be_bytes());
+                 Ok(trailer)
+diff --git a/src/packet/signature/types.rs b/src/packet/signature/types.rs
+index a06933d..6068e57 100644
+--- a/src/packet/signature/types.rs
++++ b/src/packet/signature/types.rs
+@@ -21,8 +21,8 @@ use crate::{
+     line_writer::LineBreak,
+     normalize_lines::NormalizedReader,
+     packet::{
+-        PacketHeader, PacketTrait, SignatureVersionSpecific, Subpacket, SubpacketData,
+-        signature::SignatureConfig,
++        LiteralDataHeader, PacketHeader, PacketTrait, SignatureVersionSpecific, Subpacket,
++        SubpacketData, signature::SignatureConfig,
+     },
+     parsing::BufParsing,
+     parsing_reader::BufReadParsing,
+@@ -203,7 +203,9 @@ impl Signature {
+                     hash_alg,
+                     hashed_subpackets,
+                     unhashed_subpackets,
+-                    version_specific: SignatureVersionSpecific::V5,
++                    version_specific: SignatureVersionSpecific::V5 {
++                        literal: Bytes::from_static(&[0; 6]),
++                    },
+                 },
+                 signed_hash_value,
+                 signature,
+@@ -251,6 +253,17 @@ impl Signature {
+         }
+     }
+ 
++    /// Tells a v5 signature the document it is over: `header`, from the Literal Data packet it
++    /// signs, which it covers too.
++    pub(crate) fn for_literal(mut self, header: &LiteralDataHeader) -> Result<Self> {
++        if let InnerSignature::Known { config, .. } = &mut self.inner
++            && let SignatureVersionSpecific::V5 { literal } = &mut config.version_specific
++        {
++            *literal = header.to_bytes()?.into();
++        }
++        Ok(self)
++    }
++
+     /// Marks this signature as unknown, so it never verifies.
+     pub(crate) fn into_unknown(self) -> Self {
+         let version = self.version();
+diff --git b/tests/librepgp/plan.txt b/tests/librepgp/plan.txt
+new file mode 100644
+index 0000000..5123162
+--- /dev/null
++++ b/tests/librepgp/plan.txt
+@@ -0,0 +1,3 @@
++Meet at noon.
++Bring the plans -- all of them.
++- Vera 
+diff --git b/tests/librepgp/two.inline.asc b/tests/librepgp/two.inline.asc
+new file mode 100644
+index 0000000..b478870
+--- /dev/null
++++ b/tests/librepgp/two.inline.asc
+@@ -0,0 +1,12 @@
++-----BEGIN PGP MESSAGE-----
++
++owGbwMvMwCF8I5xt7Y7UczcZJvAyM3CJxV+uTI/scg5mXOOSxFGQk5inV1JRkhm9
++/IBvamqJQmKJQl5+fp4el1NRZl66QklGqgJITbGCrq5CYk6OQn4aSCxXj0tXISy1
++KFGBq2MxC4MYF4O3mCKLVjvb+6zKB9tE3wpNh9nCygQyWlqkgYGBgYGFgS83Ma/U
++SMdIz1TbUM/QSMdIx0hQprK0KNMhtSIxtyAnVS+/KJ2Bi1MApn9+PyPDrDsO1TX5
++7BPcz3hYqmtmsuhtSQtI/8PUuNJw74m3E859YmRYPvuo3W+FVnuzmD3ZaauP5yw8
++69Jk3Fu1fgFTxCt2XnmejqWsDMIcDOFKiqyw0FB6ukO/QV11SvC8G9t3F70NPBB7
++xe5dyLa9xDi4IjUvEcXBDJbVjAwL+ye8bP7kLah4wOvfrRZdo/dMvPvdX1Rsmzhd
++tIaZ/8tiRoa/G77KXb9kl7rc9FhUUlcR25oj/all/paFSx8dcFd09FsMAA==
++=poND
++-----END PGP MESSAGE-----
+diff --git b/tests/librepgp/vera.binary.sig.asc b/tests/librepgp/vera.binary.sig.asc
+new file mode 100644
+index 0000000..10907fd
+--- /dev/null
++++ b/tests/librepgp/vera.binary.sig.asc
+@@ -0,0 +1,7 @@
++-----BEGIN PGP SIGNATURE-----
++
++iIkFABYKADsiIQUdnp1zqtD5vEjJHnwHoG1PsGUphCYvC4bhR25/8QODygUCaVun
++wBEcdmVyYUBleGFtcGxlLm9yZwAAr5UBAO+bOuoz9qqeuSTTIL3JEHy5DazBJnTu
++wGwPhQDvOZJBAP4oLQAdl1gKeXfGX3lUPFMjIXa9RSKvF/URKA7xoYZfDA==
++=+M7N
++-----END PGP SIGNATURE-----
+diff --git b/tests/librepgp/vera.clear.asc b/tests/librepgp/vera.clear.asc
+new file mode 100644
+index 0000000..629fc88
+--- /dev/null
++++ b/tests/librepgp/vera.clear.asc
+@@ -0,0 +1,14 @@
++-----BEGIN PGP SIGNED MESSAGE-----
++Hash: SHA512
++
++Meet at noon.
++Bring the plans -- all of them.
++- - Vera 
++
++-----BEGIN PGP SIGNATURE-----
++
++iIkFARYKADsiIQUdnp1zqtD5vEjJHnwHoG1PsGUphCYvC4bhR25/8QODygUCaVun
++wBEcdmVyYUBleGFtcGxlLm9yZwAAFfkBALqI4YdE2BjoRVV24xTUTayEAJRyWFDT
++q6ttZAaaOoU2AQClJDuZPw0ga4VSPm7SHAth08eOXbL2rISSu93B8bnaDA==
++=uSa9
++-----END PGP SIGNATURE-----
+diff --git b/tests/librepgp/vera.inline-text.asc b/tests/librepgp/vera.inline-text.asc
+new file mode 100644
+index 0000000..be334d9
+--- /dev/null
++++ b/tests/librepgp/vera.inline-text.asc
+@@ -0,0 +1,9 @@
++-----BEGIN PGP MESSAGE-----
++
++owGbwMvMyCUmO29u8aoLP/cwnnYv4SjISczTK6koyYxefsA3NbVEIbFEIS8/P0+P
++l8upKDMvXaEkI1UBpKhYQVdXITEnRyE/DSSWq8fLpasQllqUqMDL1dHJyijGxWCt
++pMgKM9zjpFwN+4Jc/w2pmi1q+txtD93z6j8yN59iZQLZJChTllqU6JBakZhbkJOq
++l1+UzsDgps7w3ysgN8Lz9L8NKvtqiw7mFfLGLCm678+ru1P2bH8wZ+ZSHUaGzhiv
++DvtIvaRL0/WTmN8rTBbqbtn+sIWXp8r5g3uwRAwrAA==
++=9+yl
++-----END PGP MESSAGE-----
+diff --git b/tests/librepgp/vera.inline.asc b/tests/librepgp/vera.inline.asc
+new file mode 100644
+index 0000000..22cfd92
+--- /dev/null
++++ b/tests/librepgp/vera.inline.asc
+@@ -0,0 +1,9 @@
++-----BEGIN PGP MESSAGE-----
++
++kA0DAAoWHZ6dc6rQ+bwBrERiCHBsYW4udHh0aVunwE1lZXQgYXQgbm9vbi4KQnJp
++bmcgdGhlIHBsYW5zIC0tIGFsbCBvZiB0aGVtLgotIFZlcmEgCoiJBQAWCgA7IiEF
++HZ6dc6rQ+bxIyR58B6BtT7BlKYQmLwuG4Uduf/EDg8oFAmlbp8ARHHZlcmFAZXhh
++bXBsZS5vcmcAAJaOAQC4PikByz+prYXkJF75J44/SVaJ5ueIKvh+fs01ZxwslgEA
++wt7AYhkeMT/xOdDjFDRuJfzfKdDh+dBA2NyMTlN+4w4=
++=z7js
++-----END PGP MESSAGE-----
+diff --git b/tests/librepgp/vera.text.sig.asc b/tests/librepgp/vera.text.sig.asc
+new file mode 100644
+index 0000000..4138fec
+--- /dev/null
++++ b/tests/librepgp/vera.text.sig.asc
+@@ -0,0 +1,7 @@
++-----BEGIN PGP SIGNATURE-----
++
++iIkFARYKADsiIQUdnp1zqtD5vEjJHnwHoG1PsGUphCYvC4bhR25/8QODygUCaVun
++wBEcdmVyYUBleGFtcGxlLm9yZwAAmd4A/iSTL0tujjJmUvi6T8jq7q7EAaB9Toae
++192FUrxNagRbAQCk6LOpFHN5fZRFQoCUzZwRXh43vwToEvQm06GBAsh8Dg==
++=gfvN
++-----END PGP SIGNATURE-----
+diff --git b/tests/librepgp/walt.binary.sig.asc b/tests/librepgp/walt.binary.sig.asc
+new file mode 100644
+index 0000000..8948ef5
+--- /dev/null
++++ b/tests/librepgp/walt.binary.sig.asc
+@@ -0,0 +1,9 @@
++-----BEGIN PGP SIGNATURE-----
++
++iNcFABYKAFciIQWsJuxmRxB5EUef5JszblAHehaoZSEr5sZeejLG/FtPMQUCaVun
++wBsUgAAAAAAEAA5tYW51MiwyLjUrMS4xMiwyLDIRHHdhbHRAZXhhbXBsZS5vcmcA
++AISPAcdPqXOK+pASzKw6ZMoi7lYLJeGFRns4Ft+dKX3pmtjnKaLlFv1NBXwN7YcB
++gWrEVVpSoTVA/Lk6W4ABx39Mtf9CkCt5RrHWohlhkf68JolUQ+e0GkASY0aD5R9S
++CXCxPTp6fv/Gx5slmP2mObq6l/so4CAXAA==
++=s/LL
++-----END PGP SIGNATURE-----
+diff --git b/tests/librepgp/walt.clear.asc b/tests/librepgp/walt.clear.asc
+new file mode 100644
+index 0000000..2575503
+--- /dev/null
++++ b/tests/librepgp/walt.clear.asc
+@@ -0,0 +1,15 @@
++-----BEGIN PGP SIGNED MESSAGE-----
++Hash: SHA512
++
++Meet at noon.
++Bring the plans -- all of them.
++- - Vera 
++-----BEGIN PGP SIGNATURE-----
++
++iNcFARYKAFciIQWsJuxmRxB5EUef5JszblAHehaoZSEr5sZeejLG/FtPMQUCaVun
++wBsUgAAAAAAEAA5tYW51MiwyLjUrMS4xMiwyLDIRHHdhbHRAZXhhbXBsZS5vcmcA
++ACtJAcQLkOirGibI5/gc90PMQ//wOT9efO7A6lZm74RUe2QWCcMXDjdpRlLqWMqq
++8TnpLKwgoKG3G9H4ToAByOmsuAxRUKSNk/1VFZPN1wVIQ+MYXWS8bVvWNnJ9vRvf
++cvs0prUHBiEOb2zIxP1M99ocO8XBvEorAA==
++=lpiI
++-----END PGP SIGNATURE-----
+diff --git b/tests/librepgp/walt.inline-text.asc b/tests/librepgp/walt.inline-text.asc
+new file mode 100644
+index 0000000..bb225ed
+--- /dev/null
++++ b/tests/librepgp/walt.inline-text.asc
+@@ -0,0 +1,11 @@
++-----BEGIN PGP MESSAGE-----
++
++owGbwMvMyCW2Ru1NmrtApSDjafcSjoKcxDy9koqSzOjlB3xTU0sUEksU8vLz8/R4
++uZyKMvPSFUoyUhVAiooVdHUVEnNyFPLTQGK5erxcugphqUWJCrxcHddZGcW4GMKV
++FFlhhrvPfzLbOC+AvUpsRaqi9rNjcVVGx/5E+xuyMoFskhZpYGBgYGBh4MtNzCs1
++0jHSM9U21DM00jHSMRKUKU/MKXFIrUjMLchJ1csvSmdgyJzBeFSyzkWtipsp9Pgl
++rRNLN2yfFJB8QO3ydJVDwn2uS3qsG526xT9MfmIk57rqYeqF+rMaNUf9H3NqiVV/
++aGA8sYHnfX9pmKp6XXSYr35uz4l1XY6ZfnbnTC53+yb5zREseT2Z63DmnutJWZ/2
++LDR/X2+u+palLarKR5IBAA==
++=aupk
++-----END PGP MESSAGE-----
+diff --git b/tests/librepgp/walt.inline.asc b/tests/librepgp/walt.inline.asc
+new file mode 100644
+index 0000000..0f7e197
+--- /dev/null
++++ b/tests/librepgp/walt.inline.asc
+@@ -0,0 +1,11 @@
++-----BEGIN PGP MESSAGE-----
++
++kA0DAAoWrCbsZkcQeREBrERiCHBsYW4udHh0aVunwE1lZXQgYXQgbm9vbi4KQnJp
++bmcgdGhlIHBsYW5zIC0tIGFsbCBvZiB0aGVtLgotIFZlcmEgCojXBQAWCgBXIiEF
++rCbsZkcQeRFHn+SbM25QB3oWqGUhK+bGXnoyxvxbTzEFAmlbp8AbFIAAAAAABAAO
++bWFudTIsMi41KzEuMTIsMiwyERx3YWx0QGV4YW1wbGUub3JnAADykAHI1WGua+TM
++S9JpoAvI1pAGq++slfg8bncqAWYRMxw4x8gaHcyD7VsKr0B18OTV0Mhzx0ZEADKs
++bhIAAciLp7D8u7S4430K8+soJ7+iwBEiOj57CFwRdLbKwyK8eS+Yxcm+1MccaDWR
++46ZlhtUV2fQnWhSTAQA=
++=2/Ig
++-----END PGP MESSAGE-----
+diff --git b/tests/librepgp/walt.text.sig.asc b/tests/librepgp/walt.text.sig.asc
+new file mode 100644
+index 0000000..7eff586
+--- /dev/null
++++ b/tests/librepgp/walt.text.sig.asc
+@@ -0,0 +1,9 @@
++-----BEGIN PGP SIGNATURE-----
++
++iNcFARYKAFciIQWsJuxmRxB5EUef5JszblAHehaoZSEr5sZeejLG/FtPMQUCaVun
++wBsUgAAAAAAEAA5tYW51MiwyLjUrMS4xMiwyLDIRHHdhbHRAZXhhbXBsZS5vcmcA
++AFF9AciAFXBZMDyM995Ldie+EopnoRrtastegyp8H6uUV0bM6oAX4wwsPLDyC9az
++iS8DZ3GA3e2w/O4BSIABx1Idj9PV182HxVPfxwl/5HawMJYNbRnSiLTuOWJxierX
++zg9zwYtGKgW0h640US2F9CxZOEI4VdsPAA==
++=CDa9
++-----END PGP SIGNATURE-----
+diff --git b/tests/librepgp/xena.binary.sig.asc b/tests/librepgp/xena.binary.sig.asc
+new file mode 100644
+index 0000000..1779d10
+--- /dev/null
++++ b/tests/librepgp/xena.binary.sig.asc
+@@ -0,0 +1,8 @@
++-----BEGIN PGP SIGNATURE-----
++
++iKUFABMIAFciIQXYVwatuGXO2SLluC+AJyWUU57Yt7ty7VHAXdQ+7lS2vQUCaVun
++wBsUgAAAAAAEAA5tYW51MiwyLjUrMS4xMiwyLDIRHHhlbmFAZXhhbXBsZS5vcmcA
++AMXyAP9GLsLpLKM0T0FhVkxJz7kkZ9olClMfeHrZbKq6ChJQwgD+NJD29lmpEUTP
++ij/FOEV5VR2MuQH0NR9vFDmHbOHS7K4=
++=cgGb
++-----END PGP SIGNATURE-----
+diff --git b/tests/librepgp/xena.clear.asc b/tests/librepgp/xena.clear.asc
+new file mode 100644
+index 0000000..ad6ab64
+--- /dev/null
++++ b/tests/librepgp/xena.clear.asc
+@@ -0,0 +1,14 @@
++-----BEGIN PGP SIGNED MESSAGE-----
++Hash: SHA256
++
++Meet at noon.
++Bring the plans -- all of them.
++- - Vera 
++-----BEGIN PGP SIGNATURE-----
++
++iKUFARMIAFciIQXYVwatuGXO2SLluC+AJyWUU57Yt7ty7VHAXdQ+7lS2vQUCaVun
++wBsUgAAAAAAEAA5tYW51MiwyLjUrMS4xMiwyLDIRHHhlbmFAZXhhbXBsZS5vcmcA
++ADqoAQDJCavFT8JYntZrQ4cjhu/ObfjRUWW+xaQPv/JSGKmdVAEAtzg3YS9853uO
++CXwALFgWjG9EMOtV0S0ihAUIJ8x8M2Y=
++=e7jE
++-----END PGP SIGNATURE-----
+diff --git b/tests/librepgp/xena.inline-text.asc b/tests/librepgp/xena.inline-text.asc
+new file mode 100644
+index 0000000..f66e70e
+--- /dev/null
++++ b/tests/librepgp/xena.inline-text.asc
+@@ -0,0 +1,10 @@
++-----BEGIN PGP MESSAGE-----
++
++owGbwMvMyCF8I5xt7Y7UczcZT7uXcBTkJObplVSUZEYvP+CbmlqikFiikJefn6fH
++y+VUlJmXrlCSkaoAUlSsoKurkJiTo5CfBhLL1ePl0lUISy1KVODl6ljKyijMwRCu
++pMgKM1zp6Q79BnXVKcHzbmzfXfQ28EDsFbt3Idv2sjKBbJIWaWBgYGBgYeDLTcwr
++NdIx0jPVNtQzNNIx0jESlKlIzUt0SK1IzC3ISdXLL0pnYPBhZ/inPn3ObXufX9+n
++uQRYyGibJ+7YfYVRRY+bdZvP7jOvtvLkMDJ8PNIXlui0f+kzbq0KZ4PuM6z9nWtn
++fTbJ515b/i3ayfglAA==
++=zqFh
++-----END PGP MESSAGE-----
+diff --git b/tests/librepgp/xena.inline.asc b/tests/librepgp/xena.inline.asc
+new file mode 100644
+index 0000000..c70f055
+--- /dev/null
++++ b/tests/librepgp/xena.inline.asc
+@@ -0,0 +1,10 @@
++-----BEGIN PGP MESSAGE-----
++
++kA0DAAgT2FcGrbhlztkBrERiCHBsYW4udHh0aVunwE1lZXQgYXQgbm9vbi4KQnJp
++bmcgdGhlIHBsYW5zIC0tIGFsbCBvZiB0aGVtLgotIFZlcmEgCoilBQATCABXIiEF
++2FcGrbhlztki5bgvgCcllFOe2Le7cu1RwF3UPu5Utr0FAmlbp8AbFIAAAAAABAAO
++bWFudTIsMi41KzEuMTIsMiwyERx4ZW5hQGV4YW1wbGUub3JnAAA5ewEAoY+Q6YPy
++SxEhwEr+2oQtMu8CDb9H6Hi2kZcVfAMP9KMBAP2w9R7X0j5lpzXGWmKKcgasxI9l
++dk85caXiwEchQU6j
++=PNJx
++-----END PGP MESSAGE-----
+diff --git b/tests/librepgp/xena.text.sig.asc b/tests/librepgp/xena.text.sig.asc
+new file mode 100644
+index 0000000..36df23e
+--- /dev/null
++++ b/tests/librepgp/xena.text.sig.asc
+@@ -0,0 +1,8 @@
++-----BEGIN PGP SIGNATURE-----
++
++iKUFARMIAFciIQXYVwatuGXO2SLluC+AJyWUU57Yt7ty7VHAXdQ+7lS2vQUCaVun
++wBsUgAAAAAAEAA5tYW51MiwyLjUrMS4xMiwyLDIRHHhlbmFAZXhhbXBsZS5vcmcA
++AJFGAQDMajiq+nE7+riX9MmXzAtRzJ/zKL60PZ1k3eBKUrbsRQEA9iBsj2okk91h
++orox3cw9p11MNKUw7DAojm0qNoh5Ot0=
++=23N/
++-----END PGP SIGNATURE-----
+diff --git b/tests/librepgp/zoe.binary.sig.asc b/tests/librepgp/zoe.binary.sig.asc
+new file mode 100644
+index 0000000..1ea3c6f
+--- /dev/null
++++ b/tests/librepgp/zoe.binary.sig.asc
+@@ -0,0 +1,11 @@
++-----BEGIN PGP SIGNATURE-----
++
++iQFGBQABCgA6IiEF76shVuf/K4lsujFjn4K6XCYvYtGWXDqF5mXaFKM74AgFAmlb
++p8AQHHpvZUBleGFtcGxlLm9yZwAAW4MIAI7+h7Qtlng9+ckvvm7iuLXXoclrUKWx
++pgVUe33eTEPkMTSfQ3kqp+YcmxdkJ6SlYqL+iFY7kpvXX13eZ+pVr9vi0eGDmL6O
++qvRR8AqF58uei2tWVj6Q+7Gw3EONeuZ4zCn2YSmalkTBi1DeOHzcjGgzAMinNGhk
++m9HSXTByiuoPB3qMGj6PWdNGjkR5XbvDgUg9Eixn/1ezSdnPMMx2RhrMx4r+bjjn
++sqDnsJ7mfm40LpvSJ8vKRbjjcnKTsWjHQZICJoH+fH6rXzFBIcfXrg+40Ci2LJnE
++Fkk5FSO16LEu/p24S2Ln8GiN6spE9c4UzzlOwa8Tm3Fl/VL8CpZg4Sk=
++=Lxiw
++-----END PGP SIGNATURE-----
+diff --git b/tests/librepgp/zoe.clear.asc b/tests/librepgp/zoe.clear.asc
+new file mode 100644
+index 0000000..b8618d9
+--- /dev/null
++++ b/tests/librepgp/zoe.clear.asc
+@@ -0,0 +1,18 @@
++-----BEGIN PGP SIGNED MESSAGE-----
++Hash: SHA512
++
++Meet at noon.
++Bring the plans -- all of them.
++- - Vera 
++
++-----BEGIN PGP SIGNATURE-----
++
++iQFGBQEBCgA6IiEF76shVuf/K4lsujFjn4K6XCYvYtGWXDqF5mXaFKM74AgFAmlb
++p8AQHHpvZUBleGFtcGxlLm9yZwAAlHoH/A/MhjF5jEbtpnUEi2TKVstVhtNa5MJW
++n12OU1FN3qOPnBGK1x3NsvKUKkPqFPApFI/0rC9sidGp69w1h5zmd6xNShRXBtoV
++OmrJvU00Rav8g95T6Pk5Wk1HaYtS4tpKbSv1mkedo5wpByogweDtvMySJF8I7MJf
++DRqnga6nHtjY+fX+2B2/LW2UPrXvRv71PEwwStwX4dnlkq2c76cVVoplN1tay/zq
++klyH0s/EFhazj4F7/OJ7KNe1HfLVth0yM68l4Mgb5ZibKxMlgZ9RvfTEcUmHzTKv
++wJXrNJrl6lOpI6guO2i0JNzMUjgrI89hzbD41xlHLp9F/XKCC+yqMpo=
++=+chY
++-----END PGP SIGNATURE-----
+diff --git b/tests/librepgp/zoe.inline-text.asc b/tests/librepgp/zoe.inline-text.asc
+new file mode 100644
+index 0000000..70e7882
+--- /dev/null
++++ b/tests/librepgp/zoe.inline-text.asc
+@@ -0,0 +1,13 @@
++-----BEGIN PGP MESSAGE-----
++
++owEBoQFe/pANAwEKAe+rIVbn/yuJActHdAhwbGFuLnR4dGlbp8BNZWV0IGF0IG5v
++b24uDQpCcmluZyB0aGUgcGxhbnMgLS0gYWxsIG9mIHRoZW0uDQotIFZlcmEgDQqJ
++AUYFAQEKADoiIQXvqyFW5/8riWy6MWOfgrpcJi9i0ZZcOoXmZdoUozvgCAUCaVun
++wBAcem9lQGV4YW1wbGUub3JnAACnowf/XU4S7rUJBnku6owGwVutCfGFQ5RiPMY9
++bnWxL0pnolDcCG6KbDpbLqq7WW4ajmbi/7iHF75qR6cWF5YQj/ncM2c1F17x6lsk
++rb6pBCf+bDUKglKDDjvLaU2LVeHmRyftNXQ1Czl6nhfKF5hu2/V5Edtyt/1Utnub
++gcoPrF404mVILjhwk7MZk0XlexcIHTOg8ss/r2qehqklVfwFODfvChSjsHWQjg7D
++irH14EL6B8OPRZDSyLA6HpXw8e2JYN5EikRjYxDUFzZuR/l3XqgbVFrOYMICPMiZ
++SvZSxQlsOpFSxM+ipbe3tfDBVrRYnRZdffyyhPBxIvAnnIUqFnHydw==
++=vxoV
++-----END PGP MESSAGE-----
+diff --git b/tests/librepgp/zoe.inline.asc b/tests/librepgp/zoe.inline.asc
+new file mode 100644
+index 0000000..753011f
+--- /dev/null
++++ b/tests/librepgp/zoe.inline.asc
+@@ -0,0 +1,13 @@
++-----BEGIN PGP MESSAGE-----
++
++kA0DAAoB76shVuf/K4kBrERiCHBsYW4udHh0aVunwE1lZXQgYXQgbm9vbi4KQnJp
++bmcgdGhlIHBsYW5zIC0tIGFsbCBvZiB0aGVtLgotIFZlcmEgCokBRgUAAQoAOiIh
++Be+rIVbn/yuJbLoxY5+CulwmL2LRllw6heZl2hSjO+AIBQJpW6fAEBx6b2VAZXhh
++bXBsZS5vcmcAAEZfCACe5Wd8hUQzyTIoV1+i05xe7vP4qQudLhbos7wcq8QWEHDU
++qVU9uhSAtTeSSi/SUMpckL18qI46H8ZRwQi7O19P/jbxmaZWzYbwlEX9DOdn6/dN
++DI/EKiWkdB5vzzgp243DULMXgydX8Ts2mHTW7zjEg4BEfxrErwfUJS0awkAlTGnT
++FJShPvg5qh5XB82SPVYBGr5MzDmvLwwQu2knl2pbtnOjBnHe8kbgeDnPFZ46UuA6
++O3IZ+nd8X5cevzY2bPkfSGp/gq+EZciPZVU24lq/33w7F7P3bNa6RJf87/ACPGnh
++P8YS+6hsnEn3H/Zpxbo9sxutsC/qo69rv9ONNmX5
++=K11Y
++-----END PGP MESSAGE-----
+diff --git b/tests/librepgp/zoe.text.sig.asc b/tests/librepgp/zoe.text.sig.asc
+new file mode 100644
+index 0000000..855f281
+--- /dev/null
++++ b/tests/librepgp/zoe.text.sig.asc
+@@ -0,0 +1,11 @@
++-----BEGIN PGP SIGNATURE-----
++
++iQFGBQEBCgA6IiEF76shVuf/K4lsujFjn4K6XCYvYtGWXDqF5mXaFKM74AgFAmlb
++p8AQHHpvZUBleGFtcGxlLm9yZwAAOcgIAMkLr34f0dfkpLKRBCpMR5ywy3Bl9KUj
++IdQdJk9VA9VMaF5MV+zekKCBSJ4dtB2/SZqftt21UHNZ5xpLJmlC2kwp2yQ5LWNm
++IgK6shvvB2zejbpwtKf9I9VIYHDpuxmQq9gn8gtDjV+aIuPT6UyK6qL+JomdsITh
++z84xhVVzlWbzGz7gai2zsSSjMke+EoCl4pVe6+++/g0tybP/6rzl1GIMUGbdc4vP
++wD/BNy5brooX+Nwr1rwoWQUNs/bL0CbViCJgJgEAw39oA/IRG0fSqANs2BnrfW5k
++EhcgQ8dUQrSf1jXxfc0aTR5NmH6jwACBbio8/jlfaG46Auo9zdQtanI=
++=pP8h
++-----END PGP SIGNATURE-----
+diff --git a/tests/librepgp.rs b/tests/librepgp.rs
+index b0c3deb..b716ec0 100644
+--- a/tests/librepgp.rs
++++ b/tests/librepgp.rs
+@@ -7,9 +7,13 @@
+ //! draft's section 5.5.3, as GnuPG doesn't write such keys.
+ 
+ use pgp::{
+-    composed::{Deserializable, SignedPublicKey, SignedSecretKey},
++    composed::{
++        CleartextSignedMessage, Deserializable, DetachedSignature, Message, SignedPublicKey,
++        SignedSecretKey,
++    },
++    packet::SignatureVersion,
+     ser::Serialize,
+-    types::{KeyDetails, KeyVersion, Password},
++    types::{KeyDetails, KeyVersion, Password, VerifyingKey},
+ };
+ 
+ const PASSWORD: &str = "1234";
+@@ -250,3 +254,166 @@ fn damaged_ocb_protection_doesnt_open() {
+         }
+     }
+ }
++
++const SIGNERS: [&str; 4] = ["vera", "walt", "xena", "zoe"];
++
++/// Whether the key, or a subkey of it, made the only signature of `message`,
++/// read to its end, and what it says.
++fn check_inline(message: &[u8], key: &SignedPublicKey) -> pgp::errors::Result<Vec<u8>> {
++    let mut message = Message::from_bytes(message)?;
++    if message.is_compressed() {
++        message = message.decompress()?;
++    }
++    let data = message.as_data_vec()?;
++    let mut result = message.verify(&key.primary_key).map(|_| ());
++    for subkey in &key.public_subkeys {
++        if subkey.algorithm().can_sign() {
++            result = result.or(message.verify(&subkey.key).map(|_| ()));
++        }
++    }
++    result.map(|()| data)
++}
++
++fn verifies(signature: &pgp::packet::Signature, key: &SignedPublicKey, data: &[u8]) -> bool {
++    signature.verify(&key.primary_key, data).is_ok()
++        || key
++            .public_subkeys
++            .iter()
++            .any(|k| signature.verify(&k.key, data).is_ok())
++}
++
++#[test]
++fn version_5_signatures_over_documents_verify() {
++    let plan = std::fs::read("tests/librepgp/plan.txt").unwrap();
++    let mut changed = plan.clone();
++    changed[0] ^= 1;
++    for name in SIGNERS {
++        let key = public(name);
++        let other = public(if name == "vera" { "xena" } else { "vera" });
++        for kind in ["binary", "text"] {
++            let (signature, _) =
++                DetachedSignature::from_string(&read(&format!("{name}.{kind}.sig"))).unwrap();
++            let signature = signature.signature;
++            assert_eq!(signature.version(), SignatureVersion::V5);
++            assert!(verifies(&signature, &key, &plan), "{name} {kind}");
++            assert!(!verifies(&signature, &key, &changed));
++            assert!(!verifies(&signature, &other, &plan));
++        }
++
++        let armored = read(&format!("{name}.clear"));
++        let (message, _) = CleartextSignedMessage::from_string(&armored).unwrap();
++        let [signature] = message.signatures() else {
++            panic!("one signature")
++        };
++        let text = message.signed_text();
++        assert!(verifies(signature, &key, text.as_bytes()), "{name}");
++        assert!(!verifies(signature, &other, text.as_bytes()));
++        let (message, _) =
++            CleartextSignedMessage::from_string(&armored.replace("noon", "dusk")).unwrap();
++        let text = message.signed_text();
++        assert!(!verifies(&message.signatures()[0], &key, text.as_bytes()));
++
++        for kind in ["inline", "inline-text"] {
++            let message = dearmored(&format!("{name}.{kind}"));
++            let data = check_inline(&message, &key).unwrap();
++            assert_eq!(
++                String::from_utf8(data)
++                    .unwrap()
++                    .replace("\r\n", "\n")
++                    .as_bytes(),
++                plan
++            );
++            assert!(check_inline(&message, &other).is_err());
++        }
++    }
++}
++
++/// A version 5 signature covers the literal data's format, name and date, and
++/// where it was made: over a file beside it, in a message or in the clear.
++#[test]
++fn version_5_signatures_cover_the_literal_data_header() {
++    let key = public("vera");
++    let message = dearmored("vera.inline");
++    // One-pass signature (15 octets), then the literal data packet.
++    let (literal, next) = body(&message, 15);
++    assert_eq!(&message[literal.start..][..10], b"b\x08plan.txt");
++    for at in literal.start..next {
++        let mut changed = message.clone();
++        changed[at] ^= 1;
++        assert!(check_inline(&changed, &key).is_err(), "{at}");
++    }
++
++    // Taken out of the message, the signature isn't one over the file.
++    let plan = std::fs::read("tests/librepgp/plan.txt").unwrap();
++    let signature = DetachedSignature::from_bytes(&message[next..]).unwrap();
++    assert!(!verifies(&signature.signature, &key, &plan));
++    // Nor is the file's own one of a message's or a text's.
++    let detached = dearmored("vera.binary.sig");
++    let mut changed = message[..next].to_vec();
++    changed.extend(&detached);
++    assert!(check_inline(&changed, &key).is_err());
++    let text = read("vera.clear");
++    let swapped =
++        text[..text.find("-----BEGIN PGP SIGNATURE").unwrap()].to_string() + &read("vera.text.sig");
++    let (message, _) = CleartextSignedMessage::from_string(&swapped).unwrap();
++    let text = message.signed_text();
++    assert!(!verifies(&message.signatures()[0], &key, text.as_bytes()));
++}
++
++/// Signed by a version 4 key and a version 5 one: each made its own.
++#[test]
++fn version_4_and_5_signatures_on_one_message() {
++    let armored = read("two.inline");
++    let (message, _) = Message::from_string(&armored).unwrap();
++    let mut message = message.decompress().unwrap();
++    message.as_data_vec().unwrap();
++    let (xena, yuri) = (public("xena"), public("yuri"));
++    let made = |index, key: &dyn VerifyingKey| message.verify_nested_explicit(index, key).is_ok();
++    assert!(made(0, &xena.primary_key) && !made(0, &yuri.primary_key));
++    assert!(made(1, &yuri.primary_key) && !made(1, &xena.primary_key));
++}
++
++/// Every octet of a signature changed, and every length cut to: none passes,
++/// but where only a hint beside the signature changed.
++#[test]
++fn damaged_version_5_signatures_dont_verify() {
++    let plan = std::fs::read("tests/librepgp/plan.txt").unwrap();
++    for name in SIGNERS {
++        let key = public(name);
++        let whole = dearmored(&format!("{name}.binary.sig"));
++        let (packet, _) = body(&whole, 0);
++        for at in packet.clone() {
++            for flip in [0x01, 0x40, 0xff] {
++                let mut damaged = whole.clone();
++                damaged[at] ^= flip;
++                let Ok(signature) = DetachedSignature::from_bytes(&damaged[..]) else {
++                    continue;
++                };
++                let value = |s: &DetachedSignature| s.signature.signature().cloned();
++                if verifies(&signature.signature, &key, &plan) {
++                    // How long a number says it is, in bits, may be off.
++                    let original = DetachedSignature::from_bytes(&whole[..]).unwrap();
++                    assert_eq!(value(&signature), value(&original), "{name} {at}");
++                }
++            }
++            if let Ok(signature) = DetachedSignature::from_bytes(&whole[..at]) {
++                assert!(!verifies(&signature.signature, &key, &plan));
++            }
++        }
++        // As another version's.
++        for version in [3, 4, 6] {
++            let mut changed = whole.clone();
++            changed[packet.start] = version;
++            if let Ok(signature) = DetachedSignature::from_bytes(&changed[..]) {
++                assert!(!verifies(&signature.signature, &key, &plan));
++            }
++        }
++        let message = dearmored(&format!("{name}.inline"));
++        for at in 0..message.len() {
++            let mut damaged = message.clone();
++            damaged[at] ^= 0x41;
++            let _ = check_inline(&damaged, &key);
++            assert!(check_inline(&message[..at], &key).is_err());
++        }
++    }
++}

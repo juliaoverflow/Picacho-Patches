@@ -16,8 +16,8 @@ use crate::{
     line_writer::LineBreak,
     normalize_lines::{NormalizedReader, normalize_lines},
     packet::{
-        Packet, PacketParser, PacketTrait, Signature, SignatureConfig, SignatureType, Subpacket,
-        SubpacketData,
+        DataMode, LiteralDataHeader, Packet, PacketParser, PacketTrait, Signature, SignatureConfig,
+        SignatureType, Subpacket, SubpacketData,
     },
     ser::Serialize,
     types::{KeyVersion, Password, SigningKey, Timestamp, VerifyingKey},
@@ -218,7 +218,9 @@ where {
         let pp = PacketParser::new(BufReader::new(&mut dearmor));
         for res in pp {
             match res {
-                Ok(Packet::Signature(sig)) => signatures.push(sig),
+                Ok(Packet::Signature(sig)) => {
+                    signatures.push(sig.for_literal(&LiteralDataHeader::new(DataMode::Text))?)
+                }
                 Ok(p) => bail!("unexpected packet {:?}", p),
                 Err(e) => return Err(e),
             }

@@ -7,9 +7,13 @@
 //! draft's section 5.5.3, as GnuPG doesn't write such keys.
 
 use pgp::{
-    composed::{Deserializable, SignedPublicKey, SignedSecretKey},
+    composed::{
+        CleartextSignedMessage, Deserializable, DetachedSignature, Message, SignedPublicKey,
+        SignedSecretKey,
+    },
+    packet::SignatureVersion,
     ser::Serialize,
-    types::{KeyDetails, KeyVersion, Password},
+    types::{KeyDetails, KeyVersion, Password, VerifyingKey},
 };
 
 const PASSWORD: &str = "1234";
@@ -247,6 +251,169 @@ fn damaged_ocb_protection_doesnt_open() {
                 key.primary_key.remove_password(&PASSWORD.into()).is_err(),
                 "{at}"
             );
+        }
+    }
+}
+
+const SIGNERS: [&str; 4] = ["vera", "walt", "xena", "zoe"];
+
+/// Whether the key, or a subkey of it, made the only signature of `message`,
+/// read to its end, and what it says.
+fn check_inline(message: &[u8], key: &SignedPublicKey) -> pgp::errors::Result<Vec<u8>> {
+    let mut message = Message::from_bytes(message)?;
+    if message.is_compressed() {
+        message = message.decompress()?;
+    }
+    let data = message.as_data_vec()?;
+    let mut result = message.verify(&key.primary_key).map(|_| ());
+    for subkey in &key.public_subkeys {
+        if subkey.algorithm().can_sign() {
+            result = result.or(message.verify(&subkey.key).map(|_| ()));
+        }
+    }
+    result.map(|()| data)
+}
+
+fn verifies(signature: &pgp::packet::Signature, key: &SignedPublicKey, data: &[u8]) -> bool {
+    signature.verify(&key.primary_key, data).is_ok()
+        || key
+            .public_subkeys
+            .iter()
+            .any(|k| signature.verify(&k.key, data).is_ok())
+}
+
+#[test]
+fn version_5_signatures_over_documents_verify() {
+    let plan = std::fs::read("tests/librepgp/plan.txt").unwrap();
+    let mut changed = plan.clone();
+    changed[0] ^= 1;
+    for name in SIGNERS {
+        let key = public(name);
+        let other = public(if name == "vera" { "xena" } else { "vera" });
+        for kind in ["binary", "text"] {
+            let (signature, _) =
+                DetachedSignature::from_string(&read(&format!("{name}.{kind}.sig"))).unwrap();
+            let signature = signature.signature;
+            assert_eq!(signature.version(), SignatureVersion::V5);
+            assert!(verifies(&signature, &key, &plan), "{name} {kind}");
+            assert!(!verifies(&signature, &key, &changed));
+            assert!(!verifies(&signature, &other, &plan));
+        }
+
+        let armored = read(&format!("{name}.clear"));
+        let (message, _) = CleartextSignedMessage::from_string(&armored).unwrap();
+        let [signature] = message.signatures() else {
+            panic!("one signature")
+        };
+        let text = message.signed_text();
+        assert!(verifies(signature, &key, text.as_bytes()), "{name}");
+        assert!(!verifies(signature, &other, text.as_bytes()));
+        let (message, _) =
+            CleartextSignedMessage::from_string(&armored.replace("noon", "dusk")).unwrap();
+        let text = message.signed_text();
+        assert!(!verifies(&message.signatures()[0], &key, text.as_bytes()));
+
+        for kind in ["inline", "inline-text"] {
+            let message = dearmored(&format!("{name}.{kind}"));
+            let data = check_inline(&message, &key).unwrap();
+            assert_eq!(
+                String::from_utf8(data)
+                    .unwrap()
+                    .replace("\r\n", "\n")
+                    .as_bytes(),
+                plan
+            );
+            assert!(check_inline(&message, &other).is_err());
+        }
+    }
+}
+
+/// A version 5 signature covers the literal data's format, name and date, and
+/// where it was made: over a file beside it, in a message or in the clear.
+#[test]
+fn version_5_signatures_cover_the_literal_data_header() {
+    let key = public("vera");
+    let message = dearmored("vera.inline");
+    // One-pass signature (15 octets), then the literal data packet.
+    let (literal, next) = body(&message, 15);
+    assert_eq!(&message[literal.start..][..10], b"b\x08plan.txt");
+    for at in literal.start..next {
+        let mut changed = message.clone();
+        changed[at] ^= 1;
+        assert!(check_inline(&changed, &key).is_err(), "{at}");
+    }
+
+    // Taken out of the message, the signature isn't one over the file.
+    let plan = std::fs::read("tests/librepgp/plan.txt").unwrap();
+    let signature = DetachedSignature::from_bytes(&message[next..]).unwrap();
+    assert!(!verifies(&signature.signature, &key, &plan));
+    // Nor is the file's own one of a message's or a text's.
+    let detached = dearmored("vera.binary.sig");
+    let mut changed = message[..next].to_vec();
+    changed.extend(&detached);
+    assert!(check_inline(&changed, &key).is_err());
+    let text = read("vera.clear");
+    let swapped =
+        text[..text.find("-----BEGIN PGP SIGNATURE").unwrap()].to_string() + &read("vera.text.sig");
+    let (message, _) = CleartextSignedMessage::from_string(&swapped).unwrap();
+    let text = message.signed_text();
+    assert!(!verifies(&message.signatures()[0], &key, text.as_bytes()));
+}
+
+/// Signed by a version 4 key and a version 5 one: each made its own.
+#[test]
+fn version_4_and_5_signatures_on_one_message() {
+    let armored = read("two.inline");
+    let (message, _) = Message::from_string(&armored).unwrap();
+    let mut message = message.decompress().unwrap();
+    message.as_data_vec().unwrap();
+    let (xena, yuri) = (public("xena"), public("yuri"));
+    let made = |index, key: &dyn VerifyingKey| message.verify_nested_explicit(index, key).is_ok();
+    assert!(made(0, &xena.primary_key) && !made(0, &yuri.primary_key));
+    assert!(made(1, &yuri.primary_key) && !made(1, &xena.primary_key));
+}
+
+/// Every octet of a signature changed, and every length cut to: none passes,
+/// but where only a hint beside the signature changed.
+#[test]
+fn damaged_version_5_signatures_dont_verify() {
+    let plan = std::fs::read("tests/librepgp/plan.txt").unwrap();
+    for name in SIGNERS {
+        let key = public(name);
+        let whole = dearmored(&format!("{name}.binary.sig"));
+        let (packet, _) = body(&whole, 0);
+        for at in packet.clone() {
+            for flip in [0x01, 0x40, 0xff] {
+                let mut damaged = whole.clone();
+                damaged[at] ^= flip;
+                let Ok(signature) = DetachedSignature::from_bytes(&damaged[..]) else {
+                    continue;
+                };
+                let value = |s: &DetachedSignature| s.signature.signature().cloned();
+                if verifies(&signature.signature, &key, &plan) {
+                    // How long a number says it is, in bits, may be off.
+                    let original = DetachedSignature::from_bytes(&whole[..]).unwrap();
+                    assert_eq!(value(&signature), value(&original), "{name} {at}");
+                }
+            }
+            if let Ok(signature) = DetachedSignature::from_bytes(&whole[..at]) {
+                assert!(!verifies(&signature.signature, &key, &plan));
+            }
+        }
+        // As another version's.
+        for version in [3, 4, 6] {
+            let mut changed = whole.clone();
+            changed[packet.start] = version;
+            if let Ok(signature) = DetachedSignature::from_bytes(&changed[..]) {
+                assert!(!verifies(&signature.signature, &key, &plan));
+            }
+        }
+        let message = dearmored(&format!("{name}.inline"));
+        for at in 0..message.len() {
+            let mut damaged = message.clone();
+            damaged[at] ^= 0x41;
+            let _ = check_inline(&damaged, &key);
+            assert!(check_inline(&message[..at], &key).is_err());
         }
     }
 }

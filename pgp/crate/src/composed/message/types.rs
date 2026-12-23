@@ -354,6 +354,15 @@ impl<'a> Message<'a> {
 }
 
 impl MessageParts {
+    /// The metadata of the literal data in it, where nothing else is around that.
+    pub(crate) fn literal_header(&self) -> Option<&LiteralDataHeader> {
+        match self {
+            MessageParts::Literal { header, .. } => Some(header),
+            MessageParts::SignedOnePass { parts, .. } => parts.literal_header(),
+            MessageParts::Compressed { .. } | MessageParts::Encrypted { .. } => None,
+        }
+    }
+
     pub(crate) fn into_message(self, reader: MessageReader<'_>) -> Message<'_> {
         match self {
             MessageParts::Literal {

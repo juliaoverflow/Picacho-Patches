@@ -10,7 +10,7 @@ use crate::{
     errors::{Error, Result, bail, ensure_eq},
     packet::{
         OpsVersionSpecific, Packet, PacketTrait, Signature, SignatureConfig, SignatureType,
-        SignatureVersionSpecific,
+        SignatureVersion, SignatureVersionSpecific,
     },
     util::{NormalizingHasher, fill_buffer_bytes},
 };
@@ -381,6 +381,15 @@ impl<'a> SignatureManyReader<'a> {
                                 SignaturePacket::Signature { signature } => (None, signature),
                             };
 
+                            // A v5 signature covers the literal data's metadata as well.
+                            let literal = parts.literal_header();
+                            let signature = match literal {
+                                Some(header) => {
+                                    signature.for_literal(header).map_err(io::Error::other)?
+                                }
+                                None => signature,
+                            };
+
                             // If Ops and Signature don't match, we consider the signature invalid.
                             // Return an empty hash to model this.
                             let is_matching =
@@ -389,7 +398,11 @@ impl<'a> SignatureManyReader<'a> {
                                 debug!("Ops and Signature don't match, rejecting this signature");
                             }
                             let hash = match (hasher, signature.config()) {
-                                (Some(hasher), Some(config)) if is_matching => {
+                                (Some(hasher), Some(config))
+                                    if is_matching
+                                        && (literal.is_some()
+                                            || config.version() != SignatureVersion::V5) =>
+                                {
                                     Some(finalize_hash(hasher, config)?)
                                 }
                                 _ => None,

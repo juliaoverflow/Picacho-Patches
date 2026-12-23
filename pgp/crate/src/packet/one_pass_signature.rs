@@ -173,7 +173,10 @@ impl OnePassSignature {
         }
 
         match (&self.version_specific, &sig_config.version_specific) {
-            (OpsVersionSpecific::V3 { .. }, SignatureVersionSpecific::V4) => {}
+            (
+                OpsVersionSpecific::V3 { .. },
+                SignatureVersionSpecific::V4 | SignatureVersionSpecific::V5 { .. },
+            ) => {}
             (
                 OpsVersionSpecific::V6 { salt: ops_salt, .. },
                 SignatureVersionSpecific::V6 { salt: sig_salt, .. },

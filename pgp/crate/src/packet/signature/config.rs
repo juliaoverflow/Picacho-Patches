@@ -1,6 +1,7 @@
 use std::io::Read;
 
 use byteorder::{BigEndian, ByteOrder};
+use bytes::Bytes;
 use digest::DynDigest;
 use log::debug;
 use rand::CryptoRng;
@@ -76,7 +77,13 @@ pub enum SignatureVersionSpecific {
     },
     V4,
     /// LibrePGP's, made by version 5 keys
-    V5,
+    V5 {
+        /// What a signature over a document covers of its Literal Data packet besides the data: the
+        /// format, the name and the date, as they are there. Not part of the signature packet, but
+        /// where it was found: six zero octets for a detached one (see [`Signature::for_literal`]).
+        #[debug("{}", hex::encode(literal))]
+        literal: Bytes,
+    },
     V6 {
         #[debug("{}", hex::encode(salt))]
         salt: Vec<u8>,
@@ -89,7 +96,7 @@ impl From<&SignatureVersionSpecific> for SignatureVersion {
             SignatureVersionSpecific::V2 { .. } => SignatureVersion::V2,
             SignatureVersionSpecific::V3 { .. } => SignatureVersion::V3,
             SignatureVersionSpecific::V4 => SignatureVersion::V4,
-            SignatureVersionSpecific::V5 => SignatureVersion::V5,
+            SignatureVersionSpecific::V5 { .. } => SignatureVersion::V5,
             SignatureVersionSpecific::V6 { .. } => SignatureVersion::V6,
         }
     }
@@ -542,6 +549,14 @@ impl SignatureConfig {
                         bail!("Unknown critical subpacket {:?}", packet);
                     }
 
+                    // LibrePGP's "Literal Data Meta Hash" is for v4 signatures: in a v5 one, which
+                    // covers that data itself, it "MUST be deemed as invalid".
+                    if self.version() == SignatureVersion::V5
+                        && packet.typ() == SubpacketType::Other(40)
+                    {
+                        bail!("Literal Data Meta Hash in a v5 signature");
+                    }
+
                     // If the version octet does not match the signature version, the receiving
                     // implementation MUST treat it as a malformed signature
                     //
@@ -572,6 +587,12 @@ impl SignatureConfig {
                 res.extend(hashed_subpackets);
 
                 hasher.update(&res);
+
+                if let SignatureVersionSpecific::V5 { literal } = &self.version_specific
+                    && matches!(self.typ, SignatureType::Binary | SignatureType::Text)
+                {
+                    hasher.update(literal);
+                }
 
                 Ok(res.len())
             }
@@ -635,10 +656,6 @@ impl SignatureConfig {
                 Ok(trailer)
             }
             SignatureVersion::V5 => {
-                ensure!(
-                    !matches!(self.typ, SignatureType::Binary | SignatureType::Text),
-                    "v5 signature over a document"
-                );
                 let mut trailer = vec![self.version().into(), 0xFF];
                 trailer.extend_from_slice(&u64::try_from(len)?.to_be_bytes());
                 Ok(trailer)
