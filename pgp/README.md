@@ -67,6 +67,27 @@ P-256 and Brainpool curves were tried.
 
 Remove when upstream reads such keys.
 
+### 0004 LibrePGP: version 5 keys
+
+GnuPG makes keys of its own OpenPGP branch, LibrePGP
+([draft-koch-librepgp](https://datatracker.ietf.org/doc/draft-koch-librepgp/),
+which rPGP declines to support): always for X448, Ed448 and Kyber, and for
+other algorithms when asked to. These patches read and use them; they make
+none, and sign nothing with them. What only LibrePGP has is in files of its
+own.
+
+This one reads and writes version 5 key packets, public and secret
+(`src/types/params/librepgp.rs`: the counts around the secret key, OCB
+protection, X25519, X448 and Ed448 under their short OIDs, octet strings that
+keep their leading zeros), computes their SHA-256 fingerprints, and verifies
+the version 5 signatures over them. A version 5 key may have version 4
+subkeys and the other way round, as GnuPG has it. A version 5 key verifies no
+signature but version 5's, and no other key does.
+
+`tests/librepgp.rs` reads keys GnuPG 2.4.9 and 2.5.25 made (its header tells
+how), compares fingerprints, writes them back octet for octet, and damages
+every octet of them.
+
 ## Tests
 
 ```sh

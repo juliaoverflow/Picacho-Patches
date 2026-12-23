@@ -17,7 +17,7 @@ use crate::{
     types::{
         EcdhPublicParams, Mpi, PkeskBytes,
         ecdh::{EcdhKdfType, EcdhPublicParamsCurve},
-        pad_key,
+        librepgp, pad_key,
     },
 };
 
@@ -125,6 +125,11 @@ pub enum SecretKey {
         secret: bp384::r1::SecretKey,
     },
 
+    /// ECDH with X448, in version 5 keys only (LibrePGP). As it was stored, where `x448`'s secret
+    /// is clamped.
+    #[cfg_attr(test, proptest(skip))]
+    X448(#[debug("..")] Zeroizing<[u8; 56]>),
+
     #[cfg_attr(test, proptest(skip))]
     Unsupported {
         #[zeroize(skip)]
@@ -162,6 +167,9 @@ impl TryFrom<&SecretKey> for EcdhPublicParams {
             },
             SecretKey::BrainpoolP384 { secret } => EcdhPublicParamsCurve::Brainpool384 {
                 p: secret.public_key(),
+            },
+            SecretKey::X448(secret) => EcdhPublicParamsCurve::X448 {
+                p: (&x448::StaticSecret::from(**secret)).into(),
             },
             SecretKey::Unsupported { curve, .. } => {
                 bail!(
@@ -214,7 +222,8 @@ impl SecretKey {
 
     pub(crate) fn try_from_mpi(pub_params: &EcdhPublicParams, d: Mpi) -> Result<Self> {
         match &pub_params.curve_params {
-            EcdhPublicParamsCurve::Curve25519Legacy { .. } => {
+            EcdhPublicParamsCurve::Curve25519Legacy { .. }
+            | EcdhPublicParamsCurve::Curve25519 { .. } => {
                 let key = Curve25519Legacy::try_from_bytes_rev(d.as_ref())?;
                 Ok(SecretKey::Curve25519Legacy(key))
             }
@@ -259,6 +268,7 @@ impl SecretKey {
                 Ok(SecretKey::BrainpoolP384 { secret })
             }
             EcdhPublicParamsCurve::Brainpool512 { .. }
+            | EcdhPublicParamsCurve::X448 { .. }
             | EcdhPublicParamsCurve::Unsupported { .. } => {
                 let curve = pub_params.curve_params.curve();
                 let mpi_data = BytesMut::from(d.as_ref());
@@ -281,6 +291,7 @@ impl SecretKey {
             Self::P521 { secret, .. } => Mpi::from_slice(&secret.to_bytes()),
             Self::BrainpoolP256 { secret, .. } => Mpi::from_slice(&secret.to_bytes()),
             Self::BrainpoolP384 { secret, .. } => Mpi::from_slice(&secret.to_bytes()),
+            Self::X448(secret) => librepgp::sos(&**secret),
             Self::Unsupported { mpi_data, .. } => Mpi::from_raw(mpi_data.clone().into()),
         }
     }
@@ -293,6 +304,7 @@ impl SecretKey {
             Self::P521 { .. } => ECCCurve::P521,
             Self::BrainpoolP256 { .. } => ECCCurve::BrainpoolP256r1,
             Self::BrainpoolP384 { .. } => ECCCurve::BrainpoolP384r1,
+            Self::X448(_) => librepgp::X448,
             Self::Unsupported { curve, .. } => curve.clone(),
         }
     }
@@ -306,6 +318,7 @@ impl SecretKey {
             Self::P521 { secret, .. } => secret.to_bytes().to_vec(),
             Self::BrainpoolP256 { secret, .. } => secret.to_bytes().to_vec(),
             Self::BrainpoolP384 { secret, .. } => secret.to_bytes().to_vec(),
+            Self::X448(secret) => secret.to_vec(),
             Self::Unsupported { mpi_data, .. } => mpi_data.to_vec(),
         }
     }
@@ -388,6 +401,7 @@ impl Decryptor for SecretKey {
             SecretKey::BrainpoolP384 { secret, .. } => derive_shared_secret_decryption::<
                 bp384::r1::BrainpoolP384r1,
             >(data.public_point, secret, 97)?,
+            SecretKey::X448(_) => unsupported_err!("X448 for ECDH"),
             SecretKey::Unsupported { curve, .. } => {
                 bail!("unsupported ECDH curve {:?}", curve);
             }

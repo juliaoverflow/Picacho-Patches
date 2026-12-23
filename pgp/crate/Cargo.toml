@@ -121,6 +121,10 @@ name = "large_rsa"
 path = "tests/large_rsa.rs"
 
 [[test]]
+name = "librepgp"
+path = "tests/librepgp.rs"
+
+[[test]]
 name = "message_test"
 path = "tests/message_test.rs"
 

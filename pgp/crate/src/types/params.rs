@@ -1,4 +1,5 @@
 mod encrypted_secret;
+pub(crate) mod librepgp;
 mod plain_secret;
 mod public;
 mod secret;

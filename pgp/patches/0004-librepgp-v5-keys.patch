@@ -1,0 +1,1967 @@
+LibrePGP: version 5 keys, public and secret, and the signatures over them (draft-koch-librepgp-05)
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 56f550a..b3cf349 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -120,6 +120,10 @@ path = "tests/key_test.rs"
+ name = "large_rsa"
+ path = "tests/large_rsa.rs"
+ 
++[[test]]
++name = "librepgp"
++path = "tests/librepgp.rs"
++
+ [[test]]
+ name = "message_test"
+ path = "tests/message_test.rs"
+diff --git a/src/composed/signed_key/key_parser.rs b/src/composed/signed_key/key_parser.rs
+index 0055918..d4755b0 100644
+--- a/src/composed/signed_key/key_parser.rs
++++ b/src/composed/signed_key/key_parser.rs
+@@ -273,9 +273,11 @@ where
+ 
+     // Every subkey for a version 4 primary key MUST be a version 4 subkey.
+     // (See https://www.rfc-editor.org/rfc/rfc9580.html#section-10.1.3)
+-    if primary_key.version() == KeyVersion::V4 {
++    // GnuPG puts LibrePGP's version 5 subkeys there too, and mixes the two under its version 5
++    // primary keys.
++    if matches!(primary_key.version(), KeyVersion::V4 | KeyVersion::V5) {
+         for sub in &public_subkey_container {
+-            if sub.version() != KeyVersion::V4 {
++            if !matches!(sub.version(), KeyVersion::V4 | KeyVersion::V5) {
+                 return Some(Err(format_err!(
+                     "Illegal public subkey {:?} in v4 key",
+                     sub.version()
+@@ -283,7 +285,7 @@ where
+             }
+         }
+         for sub in &secret_subkey_container {
+-            if sub.version() != KeyVersion::V4 {
++            if !matches!(sub.version(), KeyVersion::V4 | KeyVersion::V5) {
+                 return Some(Err(format_err!(
+                     "Illegal secret subkey {:?} in v4 key",
+                     sub.version()
+diff --git a/src/crypto/ecdh.rs b/src/crypto/ecdh.rs
+index 716bbd0..e73e9dd 100644
+--- a/src/crypto/ecdh.rs
++++ b/src/crypto/ecdh.rs
+@@ -17,7 +17,7 @@ use crate::{
+     types::{
+         EcdhPublicParams, Mpi, PkeskBytes,
+         ecdh::{EcdhKdfType, EcdhPublicParamsCurve},
+-        pad_key,
++        librepgp, pad_key,
+     },
+ };
+ 
+@@ -125,6 +125,11 @@ pub enum SecretKey {
+         secret: bp384::r1::SecretKey,
+     },
+ 
++    /// ECDH with X448, in version 5 keys only (LibrePGP). As it was stored, where `x448`'s secret
++    /// is clamped.
++    #[cfg_attr(test, proptest(skip))]
++    X448(#[debug("..")] Zeroizing<[u8; 56]>),
++
+     #[cfg_attr(test, proptest(skip))]
+     Unsupported {
+         #[zeroize(skip)]
+@@ -163,6 +168,9 @@ impl TryFrom<&SecretKey> for EcdhPublicParams {
+             SecretKey::BrainpoolP384 { secret } => EcdhPublicParamsCurve::Brainpool384 {
+                 p: secret.public_key(),
+             },
++            SecretKey::X448(secret) => EcdhPublicParamsCurve::X448 {
++                p: (&x448::StaticSecret::from(**secret)).into(),
++            },
+             SecretKey::Unsupported { curve, .. } => {
+                 bail!(
+                     "Can't transform ecdh::SecretKey ({:?}) into EcdhPublicParams",
+@@ -214,7 +222,8 @@ impl SecretKey {
+ 
+     pub(crate) fn try_from_mpi(pub_params: &EcdhPublicParams, d: Mpi) -> Result<Self> {
+         match &pub_params.curve_params {
+-            EcdhPublicParamsCurve::Curve25519Legacy { .. } => {
++            EcdhPublicParamsCurve::Curve25519Legacy { .. }
++            | EcdhPublicParamsCurve::Curve25519 { .. } => {
+                 let key = Curve25519Legacy::try_from_bytes_rev(d.as_ref())?;
+                 Ok(SecretKey::Curve25519Legacy(key))
+             }
+@@ -259,6 +268,7 @@ impl SecretKey {
+                 Ok(SecretKey::BrainpoolP384 { secret })
+             }
+             EcdhPublicParamsCurve::Brainpool512 { .. }
++            | EcdhPublicParamsCurve::X448 { .. }
+             | EcdhPublicParamsCurve::Unsupported { .. } => {
+                 let curve = pub_params.curve_params.curve();
+                 let mpi_data = BytesMut::from(d.as_ref());
+@@ -281,6 +291,7 @@ impl SecretKey {
+             Self::P521 { secret, .. } => Mpi::from_slice(&secret.to_bytes()),
+             Self::BrainpoolP256 { secret, .. } => Mpi::from_slice(&secret.to_bytes()),
+             Self::BrainpoolP384 { secret, .. } => Mpi::from_slice(&secret.to_bytes()),
++            Self::X448(secret) => librepgp::sos(&**secret),
+             Self::Unsupported { mpi_data, .. } => Mpi::from_raw(mpi_data.clone().into()),
+         }
+     }
+@@ -293,6 +304,7 @@ impl SecretKey {
+             Self::P521 { .. } => ECCCurve::P521,
+             Self::BrainpoolP256 { .. } => ECCCurve::BrainpoolP256r1,
+             Self::BrainpoolP384 { .. } => ECCCurve::BrainpoolP384r1,
++            Self::X448(_) => librepgp::X448,
+             Self::Unsupported { curve, .. } => curve.clone(),
+         }
+     }
+@@ -306,6 +318,7 @@ impl SecretKey {
+             Self::P521 { secret, .. } => secret.to_bytes().to_vec(),
+             Self::BrainpoolP256 { secret, .. } => secret.to_bytes().to_vec(),
+             Self::BrainpoolP384 { secret, .. } => secret.to_bytes().to_vec(),
++            Self::X448(secret) => secret.to_vec(),
+             Self::Unsupported { mpi_data, .. } => mpi_data.to_vec(),
+         }
+     }
+@@ -388,6 +401,7 @@ impl Decryptor for SecretKey {
+             SecretKey::BrainpoolP384 { secret, .. } => derive_shared_secret_decryption::<
+                 bp384::r1::BrainpoolP384r1,
+             >(data.public_point, secret, 97)?,
++            SecretKey::X448(_) => unsupported_err!("X448 for ECDH"),
+             SecretKey::Unsupported { curve, .. } => {
+                 bail!("unsupported ECDH curve {:?}", curve);
+             }
+diff --git a/src/crypto/eddsa_legacy.rs b/src/crypto/eddsa_legacy.rs
+index 9609dca..b059d3d 100644
+--- a/src/crypto/eddsa_legacy.rs
++++ b/src/crypto/eddsa_legacy.rs
+@@ -5,13 +5,17 @@ use crate::{
+     crypto::ecc_curve::ECCCurve,
+     errors::{Error, bail},
+     ser::Serialize,
+-    types::EddsaLegacyPublicParams,
++    types::{Ed448PublicParams, EddsaLegacyPublicParams, librepgp},
+ };
+ 
+ #[derive(Clone, PartialEq, Eq, ZeroizeOnDrop, derive_more::Debug)]
+ #[cfg_attr(test, derive(proptest_derive::Arbitrary))]
++#[allow(clippy::large_enum_variant)]
+ pub enum SecretKey {
+     Ed25519(crate::crypto::ed25519::SecretKey),
++    /// In version 5 keys only (LibrePGP)
++    #[cfg_attr(test, proptest(skip))]
++    Ed448(crate::crypto::ed448::SecretKey),
+     #[cfg_attr(test, proptest(skip))]
+     Unsupported {
+         #[zeroize(skip)]
+@@ -27,6 +31,7 @@ impl Serialize for crate::crypto::eddsa_legacy::SecretKey {
+     fn to_writer<W: std::io::Write>(&self, writer: &mut W) -> crate::errors::Result<()> {
+         match self {
+             Self::Ed25519(key) => key.to_writer(writer),
++            Self::Ed448(key) => librepgp::sos(key.as_bytes()).to_writer(writer),
+             Self::Unsupported { opaque, .. } => Ok(writer.write_all(opaque)?),
+         }
+     }
+@@ -34,6 +39,7 @@ impl Serialize for crate::crypto::eddsa_legacy::SecretKey {
+     fn write_len(&self) -> usize {
+         match self {
+             Self::Ed25519(key) => key.write_len(),
++            Self::Ed448(_) => 2 + 57,
+             Self::Unsupported { opaque, .. } => opaque.len(),
+         }
+     }
+@@ -44,6 +50,9 @@ impl TryFrom<&crate::crypto::eddsa_legacy::SecretKey> for EddsaLegacyPublicParam
+     fn try_from(value: &SecretKey) -> Result<Self, Self::Error> {
+         match value {
+             SecretKey::Ed25519(key) => Ok(key.into()),
++            SecretKey::Ed448(key) => Ok(Self::Ed448 {
++                key: Ed448PublicParams::from(key).key,
++            }),
+             SecretKey::Unsupported { curve, .. } => {
+                 bail!(
+                     "Can't transform eddsa_legacy::SecretKey::Unsupported ({:?}) into EddsaLegacyPublicParams",
+diff --git a/src/packet/key/public.rs b/src/packet/key/public.rs
+index e16c572..9b286f4 100644
+--- a/src/packet/key/public.rs
++++ b/src/packet/key/public.rs
+@@ -22,7 +22,7 @@ use crate::{
+     types::{
+         EddsaLegacyPublicParams, EncryptionKey, EskType, Fingerprint, Imprint, KeyDetails, KeyId,
+         KeyVersion, Mpi, Password, PkeskBytes, PublicParams, SignatureBytes, SigningKey, Tag,
+-        Timestamp, VerifyingKey, ecdh::EcdhPublicParamsCurve,
++        Timestamp, VerifyingKey, ecdh::EcdhPublicParamsCurve, pad_key,
+     },
+ };
+ 
+@@ -325,7 +325,8 @@ impl PubKeyInner {
+         // Implementations MUST NOT accept [..] version 6 key material using the deprecated OIDs."
+         //
+         // See https://www.rfc-editor.org/rfc/rfc9580.html#section-9.2-6
+-        if version != KeyVersion::V4 {
++        // (Version 5 is LibrePGP's, which uses them.)
++        if version != KeyVersion::V4 && version != KeyVersion::V5 {
+             if let PublicParams::ECDH(ecdh) = &public_params
+                 && matches!(
+                     ecdh.curve_params,
+@@ -437,7 +438,7 @@ impl PubKeyInner {
+         self.created_at.to_writer(writer)?;
+         writer.write_u8(self.algorithm.into())?;
+ 
+-        if self.version == KeyVersion::V6 {
++        if matches!(self.version, KeyVersion::V5 | KeyVersion::V6) {
+             writer.write_u32::<BigEndian>(self.public_params.write_len().try_into()?)?;
+         }
+ 
+@@ -449,7 +450,7 @@ impl PubKeyInner {
+     fn writer_len_v4_v6(&self) -> usize {
+         let mut sum = 4 + 1;
+ 
+-        if self.version == KeyVersion::V6 {
++        if matches!(self.version, KeyVersion::V5 | KeyVersion::V6) {
+             sum += 4;
+         }
+         sum += self.public_params.write_len();
+@@ -690,8 +691,7 @@ impl crate::ser::Serialize for PubKeyInner {
+ 
+         match self.version {
+             KeyVersion::V2 | KeyVersion::V3 => self.to_writer_v2_v3(writer),
+-            KeyVersion::V4 | KeyVersion::V6 => self.to_writer_v4_v6(writer),
+-            KeyVersion::V5 => unimplemented_err!("V5 keys"),
++            KeyVersion::V4 | KeyVersion::V5 | KeyVersion::V6 => self.to_writer_v4_v6(writer),
+             KeyVersion::Other(v) => {
+                 unimplemented_err!("Unsupported key version {}", v)
+             }
+@@ -702,8 +702,7 @@ impl crate::ser::Serialize for PubKeyInner {
+         let mut sum = 1;
+         sum += match self.version {
+             KeyVersion::V2 | KeyVersion::V3 => self.writer_len_v2_v3(),
+-            KeyVersion::V4 | KeyVersion::V6 => self.writer_len_v4_v6(),
+-            KeyVersion::V5 => panic!("V5 keys"),
++            KeyVersion::V4 | KeyVersion::V5 | KeyVersion::V6 => self.writer_len_v4_v6(),
+             KeyVersion::Other(v) => {
+                 panic!("Unsupported key version {v}")
+             }
+@@ -758,7 +757,17 @@ impl PubKeyInner {
+ 
+                 Ok(hasher.finalize())
+             }
+-            KeyVersion::V5 => unsupported_err!("Imprint for V5 keys"),
++            KeyVersion::V5 => {
++                // The packet as `serialize_for_hashing` frames it.
++                let mut packet = Vec::with_capacity(self.write_len());
++                self.to_writer(&mut packet)?;
++
++                hasher.update([0x9A]);
++                hasher.update(u32::try_from(packet.len())?.to_be_bytes());
++                hasher.update(&packet);
++
++                Ok(hasher.finalize())
++            }
+             KeyVersion::V6 => {
+                 // a.1) 0x9B (1 octet)
+                 hasher.update([0x9B]);
+@@ -816,7 +825,11 @@ impl KeyDetails for PubKeyInner {
+                     .expect("failure is not an option")
+                     .into(),
+             ),
+-            KeyVersion::V5 => unimplemented!("V5 keys"),
++            KeyVersion::V5 => Fingerprint::V5(
++                self.imprint::<Sha256>()
++                    .expect("failure is not an option")
++                    .into(),
++            ),
+             KeyVersion::V6 => Fingerprint::V6(
+                 self.imprint::<Sha256>()
+                     .expect("failure is not an option")
+@@ -850,8 +863,7 @@ impl KeyDetails for PubKeyInner {
+                 let raw: [u8; 8] = f.as_bytes().last_chunk().copied().unwrap_or_default();
+                 raw.into()
+             }
+-            KeyVersion::V5 => unimplemented!("V5 keys"),
+-            KeyVersion::V6 => {
++            KeyVersion::V5 | KeyVersion::V6 => {
+                 // High 64 bits
+                 let f = self.fingerprint();
+                 let raw: [u8; 8] = f.as_bytes().first_chunk().copied().unwrap_or_default();
+@@ -912,6 +924,16 @@ impl VerifyingKey for PubKeyInner {
+ 
+                         crypto::ed25519::verify(key, hash, hashed, &sig_bytes)
+                     }
++                    EddsaLegacyPublicParams::Ed448 { key } => {
++                        let sig: &[Mpi] = sig.try_into()?;
++
++                        let [r, s] = sig else {
++                            bail!("invalid signature: expected 2 values, got {}", sig.len());
++                        };
++                        let sig = [pad_key::<57>(r.as_ref())?, pad_key::<57>(s.as_ref())?];
++
++                        crypto::ed448::verify(key, hash, hashed, sig.as_flattened())
++                    }
+                     EddsaLegacyPublicParams::Unsupported { curve, .. } => {
+                         unsupported_err!("curve {:?} for EdDSA", curve.to_string());
+                     }
+@@ -972,6 +994,8 @@ impl VerifyingKey for PubKeyInner {
+             }
+             PublicParams::ECDH(ecdh) => match &ecdh.curve_params {
+                 EcdhPublicParamsCurve::Curve25519Legacy { .. }
++                | EcdhPublicParamsCurve::Curve25519 { .. }
++                | EcdhPublicParamsCurve::X448 { .. }
+                 | EcdhPublicParamsCurve::P256 { .. }
+                 | EcdhPublicParamsCurve::P384 { .. }
+                 | EcdhPublicParamsCurve::P521 { .. } => {
+diff --git a/src/packet/public_key_parser.rs b/src/packet/public_key_parser.rs
+index 2b7e6fc..9386267 100644
+--- a/src/packet/public_key_parser.rs
++++ b/src/packet/public_key_parser.rs
+@@ -6,7 +6,7 @@ use crate::{
+     crypto::public_key::PublicKeyAlgorithm,
+     errors::{Result, ensure, unsupported_err},
+     parsing_reader::BufReadParsing,
+-    types::{KeyVersion, PublicParams, Timestamp},
++    types::{KeyVersion, PublicParams, Timestamp, librepgp},
+ };
+ 
+ fn public_key_parser_v4_v6<B: BufRead>(
+@@ -22,6 +22,13 @@ fn public_key_parser_v4_v6<B: BufRead>(
+     let created_at = i.read_timestamp()?;
+     let alg = i.read_u8().map(PublicKeyAlgorithm::from)?;
+ 
++    if *key_ver == KeyVersion::V5 {
++        let len = i.read_be_u32()?;
++        let data = i.take_bytes(len.try_into()?)?;
++        let params = librepgp::read_v5_public(alg, &data)?;
++        return Ok((*key_ver, alg, created_at, None, params));
++    }
++
+     let pub_len = if *key_ver == KeyVersion::V6 {
+         // "scalar octet count for the following public key material"
+         let len = i.read_be_u32()?;
+@@ -75,8 +82,8 @@ pub(crate) fn parse<B: BufRead>(
+ 
+     let key = match key_ver {
+         KeyVersion::V2 | KeyVersion::V3 => public_key_parser_v2_v3(&key_ver, i)?,
+-        KeyVersion::V4 | KeyVersion::V6 => public_key_parser_v4_v6(&key_ver, i)?,
+-        KeyVersion::V5 | KeyVersion::Other(_) => {
++        KeyVersion::V4 | KeyVersion::V5 | KeyVersion::V6 => public_key_parser_v4_v6(&key_ver, i)?,
++        KeyVersion::Other(_) => {
+             unsupported_err!("key version {:?}", key_ver);
+         }
+     };
+diff --git a/src/packet/secret_key_parser.rs b/src/packet/secret_key_parser.rs
+index e8159ec..8c07b54 100644
+--- a/src/packet/secret_key_parser.rs
++++ b/src/packet/secret_key_parser.rs
+@@ -6,7 +6,7 @@ use crate::{
+     crypto::public_key::PublicKeyAlgorithm,
+     errors::{Result, ensure, unsupported_err},
+     parsing_reader::BufReadParsing,
+-    types::{KeyVersion, PublicParams, SecretParams, Timestamp},
++    types::{KeyVersion, PublicParams, SecretParams, Timestamp, librepgp},
+ };
+ 
+ /// Parse the whole private key, both public and private fields.
+@@ -54,6 +54,14 @@ fn private_key_parser_v4_v6<B: BufRead>(
+ 
+     let alg = i.read_u8().map(PublicKeyAlgorithm::from)?;
+ 
++    if *key_ver == KeyVersion::V5 {
++        let len = i.read_be_u32()?;
++        let data = i.take_bytes(len.try_into()?)?;
++        let public = librepgp::read_v5_public(alg, &data)?;
++        let secret = SecretParams::from_slice(&i.rest()?, *key_ver, alg, &public)?;
++        return Ok((*key_ver, alg, created_at, None, public, secret));
++    }
++
+     let pub_len = if *key_ver == KeyVersion::V6 {
+         // "scalar octet count for the following public key material" -> pass on for checking
+         let pub_len = i.read_be_u32()?;
+@@ -102,8 +110,8 @@ pub(crate) fn parse<B: BufRead>(
+     let key_ver = i.read_u8().map(KeyVersion::from)?;
+     let key = match key_ver {
+         KeyVersion::V2 | KeyVersion::V3 => private_key_parser_v2_v3(&key_ver, i)?,
+-        KeyVersion::V4 | KeyVersion::V6 => private_key_parser_v4_v6(&key_ver, i)?,
+-        KeyVersion::V5 | KeyVersion::Other(_) => {
++        KeyVersion::V4 | KeyVersion::V5 | KeyVersion::V6 => private_key_parser_v4_v6(&key_ver, i)?,
++        KeyVersion::Other(_) => {
+             unsupported_err!("key version {:?}", key_ver);
+         }
+     };
+diff --git a/src/packet/signature/config.rs b/src/packet/signature/config.rs
+index ecb5659..824fc64 100644
+--- a/src/packet/signature/config.rs
++++ b/src/packet/signature/config.rs
+@@ -75,6 +75,8 @@ pub enum SignatureVersionSpecific {
+         issuer_key_id: KeyId,
+     },
+     V4,
++    /// LibrePGP's, made by version 5 keys
++    V5,
+     V6 {
+         #[debug("{}", hex::encode(salt))]
+         salt: Vec<u8>,
+@@ -87,6 +89,7 @@ impl From<&SignatureVersionSpecific> for SignatureVersion {
+             SignatureVersionSpecific::V2 { .. } => SignatureVersion::V2,
+             SignatureVersionSpecific::V3 { .. } => SignatureVersion::V3,
+             SignatureVersionSpecific::V4 => SignatureVersion::V4,
++            SignatureVersionSpecific::V5 => SignatureVersion::V5,
+             SignatureVersionSpecific::V6 { .. } => SignatureVersion::V6,
+         }
+     }
+@@ -505,7 +508,7 @@ impl SignatureConfig {
+                 // no trailer
+                 Ok(0)
+             }
+-            SignatureVersion::V4 | SignatureVersion::V6 => {
++            SignatureVersion::V4 | SignatureVersion::V5 | SignatureVersion::V6 => {
+                 // TODO: reduce duplication with serialization code
+ 
+                 let mut res = vec![
+@@ -547,6 +550,7 @@ impl SignatureConfig {
+                         match (self.version(), fp.version()) {
+                             (SignatureVersion::V6, Some(KeyVersion::V6)) => {}
+                             (SignatureVersion::V4, Some(KeyVersion::V4)) => {}
++                            (SignatureVersion::V5, Some(KeyVersion::V5)) => {}
+                             _ => bail!(
+                                 "IntendedRecipientFingerprint {:?} doesn't match signature version {:?}",
+                                 fp,
+@@ -558,10 +562,10 @@ impl SignatureConfig {
+                     packet.to_writer(&mut hashed_subpackets)?;
+                 }
+ 
+-                // append hashed area length, as u16 for v4, and u32 for v6
+-                if self.version() == SignatureVersion::V4 {
++                // append hashed area length, as u16 for v4 and v5, and u32 for v6
++                if self.version() != SignatureVersion::V6 {
+                     res.extend(u16::try_from(hashed_subpackets.len())?.to_be_bytes());
+-                } else if self.version() == SignatureVersion::V6 {
++                } else {
+                     res.extend(u32::try_from(hashed_subpackets.len())?.to_be_bytes());
+                 }
+ 
+@@ -571,9 +575,6 @@ impl SignatureConfig {
+ 
+                 Ok(res.len())
+             }
+-            SignatureVersion::V5 => {
+-                bail!("v5 signature unsupported hash data")
+-            }
+             SignatureVersion::Other(version) => {
+                 bail!("unsupported signature version {}", version)
+             }
+@@ -634,7 +635,13 @@ impl SignatureConfig {
+                 Ok(trailer)
+             }
+             SignatureVersion::V5 => {
+-                bail!("v5 signature unsupported")
++                ensure!(
++                    !matches!(self.typ, SignatureType::Binary | SignatureType::Text),
++                    "v5 signature over a document"
++                );
++                let mut trailer = vec![self.version().into(), 0xFF];
++                trailer.extend_from_slice(&u64::try_from(len)?.to_be_bytes());
++                Ok(trailer)
+             }
+             SignatureVersion::Other(version) => {
+                 bail!("unsupported signature version {}", version)
+diff --git a/src/packet/signature/de.rs b/src/packet/signature/de.rs
+index ece477e..2d2cce8 100644
+--- a/src/packet/signature/de.rs
++++ b/src/packet/signature/de.rs
+@@ -18,7 +18,7 @@ use crate::{
+     ser::Serialize,
+     types::{
+         CompressionAlgorithm, ExpirationDuration, Fingerprint, KeyId, KeyVersion, Mpi,
+-        PacketHeaderVersion, PacketLength, RevocationKey, SignatureBytes, Tag,
++        PacketHeaderVersion, PacketLength, RevocationKey, SignatureBytes, Tag, librepgp,
+     },
+ };
+ 
+@@ -42,6 +42,15 @@ impl Signature {
+         let signature = match version {
+             SignatureVersion::V2 | SignatureVersion::V3 => v3_parser(packet_header, version, i)?,
+             SignatureVersion::V4 => v4_parser(packet_header, version, i, is_embedded)?,
++            SignatureVersion::V5 => {
++                // One that can't be read stays a signature of an unknown version.
++                let rest = i.rest()?.freeze();
++                let mut body = &rest[..];
++                match v4_parser(packet_header, version, &mut body, is_embedded) {
++                    Ok(signature) if body.is_empty() => signature,
++                    _ => Signature::unknown(packet_header, version, rest),
++                }
++            }
+             SignatureVersion::V6 => v6_parser(packet_header, i, is_embedded)?,
+             _ => {
+                 let rest = i.rest()?.freeze();
+@@ -105,7 +114,7 @@ fn v3_parser<B: BufRead>(
+     }
+ }
+ 
+-/// Parse a v4 signature packet
++/// Parse a v4 (or LibrePGP's v5) signature packet
+ /// Ref: https://www.rfc-editor.org/rfc/rfc9580.html#name-versions-4-and-6-signature-
+ fn v4_parser<B: BufRead>(
+     packet_header: PacketHeader,
+@@ -113,8 +122,6 @@ fn v4_parser<B: BufRead>(
+     mut i: B,
+     is_embedded: bool,
+ ) -> Result<Signature> {
+-    debug_assert_eq!(version, SignatureVersion::V4);
+-
+     // One-octet signature type.
+     let typ = i.read_u8().map(SignatureType::from)?;
+ 
+@@ -158,6 +165,19 @@ fn v4_parser<B: BufRead>(
+     let ls_hash = i.read_arr::<2>()?;
+ 
+     // The SignatureBytes comprising the signature.
++    if version == SignatureVersion::V5 {
++        let sig = v5_signature(&pub_alg, i)?;
++        return Ok(Signature::v5(
++            packet_header,
++            typ,
++            pub_alg,
++            hash_alg,
++            ls_hash,
++            sig,
++            hsub,
++            usub,
++        ));
++    }
+     let sig = actual_signature(&pub_alg, i)?;
+     debug!("signature data {sig:?}");
+ 
+@@ -424,6 +444,17 @@ fn actual_signature<B: BufRead>(typ: &PublicKeyAlgorithm, mut i: B) -> Result<Si
+     }
+ }
+ 
++/// In version 5 signatures EdDSA's values keep their leading zeros, which an embedded signature's
++/// length counts.
++fn v5_signature<B: BufRead>(typ: &PublicKeyAlgorithm, mut i: B) -> Result<SignatureBytes> {
++    if typ == &PublicKeyAlgorithm::EdDSALegacy {
++        let r = librepgp::read_sos(&mut i)?;
++        let s = librepgp::read_sos(&mut i)?;
++        return Ok(SignatureBytes::Mpis(vec![r, s]));
++    }
++    actual_signature(typ, i)
++}
++
+ /// Parse a Signature Creation Time subpacket
+ /// Ref: https://www.rfc-editor.org/rfc/rfc9580.html#name-signature-creation-time
+ fn signature_creation_time<B: BufRead>(mut i: B) -> Result<SubpacketData> {
+diff --git a/src/packet/signature/ser.rs b/src/packet/signature/ser.rs
+index cddf771..d8d212d 100644
+--- a/src/packet/signature/ser.rs
++++ b/src/packet/signature/ser.rs
+@@ -4,7 +4,7 @@ use byteorder::{BigEndian, WriteBytesExt};
+ use log::debug;
+ 
+ use crate::{
+-    errors::{Result, bail, ensure_eq, unimplemented_err, unsupported_err},
++    errors::{Result, bail, ensure_eq, unimplemented_err},
+     packet::{
+         SignatureVersionSpecific, Subpacket, SubpacketData, SubpacketType,
+         signature::{SignatureConfig, types::*},
+@@ -30,7 +30,7 @@ impl Serialize for Signature {
+                     // the actual cryptographic signature
+                     signature.to_writer(writer)?;
+                 }
+-                SignatureVersion::V4 | SignatureVersion::V6 => {
++                SignatureVersion::V4 | SignatureVersion::V5 | SignatureVersion::V6 => {
+                     config.to_writer_v4_v6(writer)?;
+ 
+                     // signed hash value
+@@ -46,9 +46,6 @@ impl Serialize for Signature {
+                     // the actual cryptographic signature
+                     signature.to_writer(writer)?;
+                 }
+-                SignatureVersion::V5 => {
+-                    unsupported_err!("crate V5 signature")
+-                }
+                 _ => unreachable!(),
+             },
+             InnerSignature::Unknown { data, .. } => {
+@@ -71,7 +68,7 @@ impl Serialize for Signature {
+                     sum += signed_hash_value.len();
+                     sum += signature.write_len();
+                 }
+-                SignatureVersion::V4 | SignatureVersion::V6 => {
++                SignatureVersion::V4 | SignatureVersion::V5 | SignatureVersion::V6 => {
+                     sum += config.write_len_v4_v6();
+                     sum += signed_hash_value.len();
+ 
+@@ -82,7 +79,6 @@ impl Serialize for Signature {
+ 
+                     sum += signature.write_len();
+                 }
+-                SignatureVersion::V5 => panic!("v5 signature unsupported writer"),
+                 _ => unreachable!(),
+             },
+             InnerSignature::Unknown { data, .. } => {
+@@ -391,7 +387,9 @@ impl SignatureConfig {
+         // hashed subpackets
+         let hashed_sub_len = self.hashed_subpackets.write_len();
+         match self.version() {
+-            SignatureVersion::V4 => writer.write_u16::<BigEndian>(hashed_sub_len.try_into()?)?,
++            SignatureVersion::V4 | SignatureVersion::V5 => {
++                writer.write_u16::<BigEndian>(hashed_sub_len.try_into()?)?
++            }
+             SignatureVersion::V6 => writer.write_u32::<BigEndian>(hashed_sub_len.try_into()?)?,
+             v => unimplemented_err!("signature version {:?}", v),
+         }
+@@ -404,7 +402,9 @@ impl SignatureConfig {
+         let unhashed_sub_len = self.unhashed_subpackets.write_len();
+ 
+         match self.version() {
+-            SignatureVersion::V4 => writer.write_u16::<BigEndian>(unhashed_sub_len.try_into()?)?,
++            SignatureVersion::V4 | SignatureVersion::V5 => {
++                writer.write_u16::<BigEndian>(unhashed_sub_len.try_into()?)?
++            }
+             SignatureVersion::V6 => writer.write_u32::<BigEndian>(unhashed_sub_len.try_into()?)?,
+             v => unimplemented_err!("signature version {:?}", v),
+         }
+@@ -423,7 +423,7 @@ impl SignatureConfig {
+         sum += self.hashed_subpackets.write_len();
+ 
+         match self.version() {
+-            SignatureVersion::V4 => {
++            SignatureVersion::V4 | SignatureVersion::V5 => {
+                 sum += 2;
+             }
+             SignatureVersion::V6 => {
+@@ -435,7 +435,7 @@ impl SignatureConfig {
+         // unhashed subpackets
+         sum += self.unhashed_subpackets.write_len();
+         match self.version() {
+-            SignatureVersion::V4 => {
++            SignatureVersion::V4 | SignatureVersion::V5 => {
+                 sum += 2;
+             }
+             SignatureVersion::V6 => {
+diff --git a/src/packet/signature/types.rs b/src/packet/signature/types.rs
+index 7e9ca87..a06933d 100644
+--- a/src/packet/signature/types.rs
++++ b/src/packet/signature/types.rs
+@@ -69,7 +69,7 @@ pub struct Signature {
+ 
+ #[derive(Clone, PartialEq, Eq, derive_more::Debug)]
+ pub(crate) enum InnerSignature {
+-    /// V2, V3, V4 and V6
++    /// V2, V3, V4, V5 and V6
+     Known {
+         config: SignatureConfig,
+         #[debug("{}", hex::encode(signed_hash_value))]
+@@ -182,6 +182,35 @@ impl Signature {
+         }
+     }
+ 
++    /// Constructor for LibrePGP's v5 signature packet, which only its v5 keys make.
++    #[allow(clippy::too_many_arguments)]
++    pub(super) fn v5(
++        packet_header: PacketHeader,
++        typ: SignatureType,
++        pub_alg: PublicKeyAlgorithm,
++        hash_alg: HashAlgorithm,
++        signed_hash_value: [u8; 2],
++        signature: SignatureBytes,
++        hashed_subpackets: Vec<Subpacket>,
++        unhashed_subpackets: Vec<Subpacket>,
++    ) -> Self {
++        Signature {
++            packet_header,
++            inner: InnerSignature::Known {
++                config: SignatureConfig {
++                    typ,
++                    pub_alg,
++                    hash_alg,
++                    hashed_subpackets,
++                    unhashed_subpackets,
++                    version_specific: SignatureVersionSpecific::V5,
++                },
++                signed_hash_value,
++                signature,
++            },
++        }
++    }
++
+     /// Constructor for an OpenPGP v6 signature packet.
+     ///
+     /// OpenPGP v6 signatures are specified in RFC 9580 and only used with OpenPGP v6 keys.
+@@ -241,7 +270,7 @@ impl Signature {
+                 sum += signature.write_len();
+                 sum
+             }
+-            SignatureVersion::V4 | SignatureVersion::V6 => {
++            SignatureVersion::V4 | SignatureVersion::V5 | SignatureVersion::V6 => {
+                 let mut sum = 1;
+                 sum += config.write_len_v4_v6();
+                 sum += 2; // signed hash value
+@@ -252,9 +281,6 @@ impl Signature {
+                 sum += signature.write_len();
+                 sum
+             }
+-            SignatureVersion::V5 => {
+-                unsupported_err!("crate V5 signature")
+-            }
+             SignatureVersion::Other(version) => unsupported_err!("signature version {}", version),
+         };
+         let packet_header = PacketHeader::new_fixed(Tag::Signature, len.try_into()?);
+@@ -435,6 +461,13 @@ impl Signature {
+             );
+         }
+ 
++        // LibrePGP links version 5 keys and signatures the same way.
++        ensure_eq!(
++            config.version() == SignatureVersion::V5,
++            key.version() == KeyVersion::V5,
++            "only a v5 key may make a v5 signature, and no other"
++        );
++
+         Ok(())
+     }
+ 
+@@ -612,7 +645,6 @@ impl Signature {
+ 
+         // the key of the signee
+         {
+-            // TODO: this is different for V5
+             serialize_for_hashing(signee, &mut hasher)?;
+         }
+ 
+@@ -624,7 +656,7 @@ impl Signature {
+                 SignatureVersion::V2 | SignatureVersion::V3 => {
+                     // Nothing to do
+                 }
+-                SignatureVersion::V4 | SignatureVersion::V6 => {
++                SignatureVersion::V4 | SignatureVersion::V5 | SignatureVersion::V6 => {
+                     let prefix = match tag {
+                         Tag::UserId => 0xB4,
+                         Tag::UserAttribute => 0xD1,
+@@ -637,9 +669,6 @@ impl Signature {
+                     // prefixes
+                     hasher.update(&prefix_buf);
+                 }
+-                SignatureVersion::V5 => {
+-                    bail!("v5 signature unsupported tpc")
+-                }
+                 SignatureVersion::Other(version) => {
+                     bail!("unsupported signature version: {:?}", version)
+                 }
+@@ -1748,6 +1777,11 @@ pub(super) fn serialize_for_hashing<K: KeyDetails + Serialize>(
+             writer.write_u32::<BigEndian>(key_len.try_into()?)?;
+         }
+ 
++        KeyVersion::V5 => {
++            writer.write_u8(0x9a)?;
++            writer.write_u32::<BigEndian>(key_len.try_into()?)?;
++        }
++
+         v => unimplemented_err!("key version {:?}", v),
+     }
+ 
+diff --git a/src/types/mpi.rs b/src/types/mpi.rs
+index 162e640..f815a2e 100644
+--- a/src/types/mpi.rs
++++ b/src/types/mpi.rs
+@@ -27,7 +27,8 @@ impl Mpi {
+     /// Wraps the given bytes as an MPI, must be normalized before
+     /// Avoid if possible.
+     ///
+-    /// Only used internally to handle reversed Curve 25519 "Mpis".
++    /// Only used internally to handle reversed Curve 25519 "Mpis", and LibrePGP's octet strings,
++    /// which keep their leading zeros and count them (see `bit_size`).
+     pub(crate) fn from_raw(bytes: Bytes) -> Self {
+         Mpi(bytes)
+     }
+@@ -77,6 +78,7 @@ impl Mpi {
+ #[inline]
+ fn bit_size(val: &[u8]) -> usize {
+     match val.first() {
++        Some(0) => val.len() * 8,
+         Some(first) => (val.len() * 8) - first.leading_zeros() as usize,
+         None => 0,
+     }
+diff --git a/src/types/params/encrypted_secret.rs b/src/types/params/encrypted_secret.rs
+index 37626f3..e660547 100644
+--- a/src/types/params/encrypted_secret.rs
++++ b/src/types/params/encrypted_secret.rs
+@@ -116,6 +116,10 @@ impl EncryptedSecretParams {
+             }
+         }
+ 
++        if pub_key.version() == KeyVersion::V5 {
++            return librepgp::unlock_v5(self, &pw.read(), pub_key, secret_tag);
++        }
++
+         // We're willing to unlock.
+ 
+         let alg = pub_key.algorithm();
+diff --git b/src/types/params/librepgp.rs b/src/types/params/librepgp.rs
+new file mode 100644
+index 0000000..c37a2ac
+--- /dev/null
++++ b/src/types/params/librepgp.rs
+@@ -0,0 +1,356 @@
++//! What LibrePGP's version 5 key packets have that RFC 9580's don't
++//! (draft-koch-librepgp-05, sections 5.5.2, 5.5.3 and 5.6): the short OIDs of
++//! X25519, X448 and Ed448, octet strings that keep their leading zeros, and
++//! the counts around the secret key.
++
++use std::io;
++
++use byteorder::{BigEndian, WriteBytesExt};
++use bytes::Bytes;
++use const_oid::ObjectIdentifier;
++use zeroize::Zeroizing;
++
++use crate::{
++    composed::RawSessionKey,
++    crypto::{
++        aead::AeadAlgorithm, checksum, ecc_curve::ECCCurve, ecdh, eddsa_legacy,
++        hash::HashAlgorithm, public_key::PublicKeyAlgorithm, sym::SymmetricKeyAlgorithm,
++    },
++    errors::{Result, bail, ensure, ensure_eq, format_err, unsupported_err},
++    parsing_reader::BufReadParsing,
++    ser::Serialize,
++    types::{
++        EcdhKdfType, EcdhPublicParams, EcdhPublicParamsCurve, EddsaLegacyPublicParams,
++        EncryptedSecretParams, KeyDetails, KeyVersion, Mpi, PlainSecretParams, PublicParams,
++        S2kParams, S2kUsage, SecretParams, StringToKey, Tag, pad_key,
++    },
++};
++
++/// Curve25519 for ECDH, under the OID only version 5 keys use.
++pub(crate) const CURVE25519: ECCCurve =
++    ECCCurve::Unknown(ObjectIdentifier::new_unwrap("1.3.101.110"));
++/// Curve448 for ECDH.
++pub(crate) const X448: ECCCurve = ECCCurve::Unknown(ObjectIdentifier::new_unwrap("1.3.101.111"));
++/// Curve448 for EdDSA.
++pub(crate) const ED448: ECCCurve = ECCCurve::Unknown(ObjectIdentifier::new_unwrap("1.3.101.113"));
++
++/// `octets` as a "Strange Octet String": an MPI that keeps its leading zeros.
++pub(crate) fn sos(octets: &[u8]) -> Mpi {
++    Mpi::from_raw(Bytes::copy_from_slice(octets))
++}
++
++/// Reads an octet string, with its leading zeros.
++pub(crate) fn read_sos<B: io::BufRead>(mut i: B) -> Result<Mpi> {
++    let bits = i.read_be_u16()?;
++    ensure!(bits <= 16384, "octet string of {bits} bits is too long");
++    Ok(Mpi::from_raw(
++        i.take_bytes(usize::from(bits).div_ceil(8))?.freeze(),
++    ))
++}
++
++/// Reads the public key material of a version 5 key, all of `data`.
++///
++/// Only what the draft lists: version 5 keys have none of RFC 9580's or
++/// RFC 9980's algorithms.
++pub(crate) fn read_v5_public(alg: PublicKeyAlgorithm, data: &[u8]) -> Result<PublicParams> {
++    let params = match (alg, data) {
++        (PublicKeyAlgorithm::ECDH, [3, 0x2b, 0x65, curve @ (0x6e | 0x6f), rest @ ..]) => {
++            read_ecdh(*curve == 0x6e, rest)?
++        }
++        (PublicKeyAlgorithm::EdDSALegacy, [3, 0x2b, 0x65, 0x71, rest @ ..]) => {
++            let point = pad_key::<57>(Mpi::try_from_reader(rest)?.as_ref())?;
++            let key = ed448_goldilocks::VerifyingKey::from_bytes(&point)
++                .map_err(|_| format_err!("invalid Ed448 public key"))?;
++            PublicParams::EdDSALegacy(EddsaLegacyPublicParams::Ed448 { key })
++        }
++        (
++            PublicKeyAlgorithm::RSA
++            | PublicKeyAlgorithm::RSAEncrypt
++            | PublicKeyAlgorithm::RSASign
++            | PublicKeyAlgorithm::ElgamalEncrypt
++            | PublicKeyAlgorithm::DSA
++            | PublicKeyAlgorithm::ECDH
++            | PublicKeyAlgorithm::ECDSA
++            | PublicKeyAlgorithm::EdDSALegacy,
++            _,
++        ) => PublicParams::try_from_reader(alg, None, data)?,
++        _ => unsupported_err!("algorithm {:?} in a version 5 key", alg),
++    };
++    // Its fingerprint is computed from the parsed form.
++    let mut again = Vec::with_capacity(data.len());
++    params.to_writer(&mut again)?;
++    ensure!(again == data, "version 5 key material isn't canonical");
++
++    Ok(params)
++}
++
++fn read_ecdh(is_25519: bool, mut i: &[u8]) -> Result<PublicParams> {
++    let point = Mpi::try_from_reader(&mut i)?;
++    let curve_params = if is_25519 {
++        let Some((&0x40, point)) = point.as_ref().split_first() else {
++            bail!("invalid X25519 public key");
++        };
++        let point: [u8; 32] = point
++            .try_into()
++            .map_err(|_| format_err!("invalid X25519 public key"))?;
++        EcdhPublicParamsCurve::Curve25519 { p: point.into() }
++    } else {
++        let point = pad_key::<56>(point.as_ref())?;
++        let p = x448::PublicKey::from_bytes(&point)
++            .ok_or_else(|| format_err!("invalid X448 public key"))?;
++        EcdhPublicParamsCurve::X448 { p }
++    };
++    i.read_tag(&[3, 1])?;
++    let hash = i.read_u8().map(HashAlgorithm::from)?;
++    let alg_sym = i.read_u8().map(SymmetricKeyAlgorithm::from)?;
++
++    Ok(PublicParams::ECDH(EcdhPublicParams {
++        curve_params,
++        hash,
++        alg_sym,
++        ecdh_kdf_type: EcdhKdfType::Native,
++    }))
++}
++
++/// Reads what follows the public key in a version 5 secret key packet.
++pub(super) fn read_v5_secret(
++    alg: PublicKeyAlgorithm,
++    public_params: &PublicParams,
++    mut i: &[u8],
++) -> Result<SecretParams> {
++    let usage = i.read_u8().map(S2kUsage::from)?;
++    let count = i.read_u8()?;
++    let fields = i.take_bytes(count.into())?.freeze();
++    let s2k_params = read_s2k_params(usage, &fields)?;
++
++    let len = i.read_be_u32()?;
++    let secret = Zeroizing::new(i.take_bytes(len.try_into()?)?.to_vec());
++
++    let params = if s2k_params == S2kParams::Unprotected {
++        // The checksum isn't in the count.
++        let found = u16::from_be_bytes(i.read_arr::<2>()?);
++        ensure_eq!(
++            found,
++            checksum::calculate_simple(&secret),
++            "Invalid checksum"
++        );
++        SecretParams::Plain(read_v5_plain(alg, public_params, &secret)?)
++    } else {
++        SecretParams::Encrypted(EncryptedSecretParams::new(
++            Bytes::copy_from_slice(&secret),
++            s2k_params,
++        ))
++    };
++    ensure!(i.is_empty(), "failed to process full secret key material");
++    Ok(params)
++}
++
++fn read_s2k_params(usage: S2kUsage, mut i: &[u8]) -> Result<S2kParams> {
++    Ok(match usage {
++        S2kUsage::Unprotected => {
++            ensure!(i.is_empty(), "unexpected S2K fields");
++            S2kParams::Unprotected
++        }
++        S2kUsage::Cfb => {
++            let sym_alg = i.read_u8().map(SymmetricKeyAlgorithm::from)?;
++            let s2k = StringToKey::try_from_reader(&mut i)?;
++            let iv = Bytes::copy_from_slice(i);
++            // GnuPG's stub for a key that is elsewhere has no IV.
++            ensure!(
++                iv.len() == sym_alg.block_size() || matches!(s2k, StringToKey::Private { .. }),
++                "invalid IV length {}",
++                iv.len()
++            );
++            S2kParams::Cfb { sym_alg, s2k, iv }
++        }
++        S2kUsage::Aead => {
++            let sym_alg = i.read_u8().map(SymmetricKeyAlgorithm::from)?;
++            let aead_mode = i.read_u8().map(AeadAlgorithm::from)?;
++            ensure_eq!(aead_mode, AeadAlgorithm::Ocb, "only OCB is allowed");
++            let s2k = StringToKey::try_from_reader(&mut i)?;
++            // As long as a block, of which OCB's nonce is all but the last octet.
++            let nonce = Bytes::copy_from_slice(i);
++            ensure!(
++                nonce.len() == 16 && nonce.last() == Some(&0),
++                "invalid OCB nonce"
++            );
++            S2kParams::Aead {
++                sym_alg,
++                aead_mode,
++                s2k,
++                nonce,
++            }
++        }
++        S2kUsage::LegacyCfb(_) | S2kUsage::MalleableCfb => {
++            unsupported_err!("S2K usage {:?} in a version 5 key", usage)
++        }
++    })
++}
++
++/// Reads unlocked secret key material, all of `data`.
++fn read_v5_plain(
++    alg: PublicKeyAlgorithm,
++    public_params: &PublicParams,
++    mut data: &[u8],
++) -> Result<PlainSecretParams> {
++    let params = match public_params {
++        PublicParams::ECDH(EcdhPublicParams {
++            curve_params: EcdhPublicParamsCurve::Curve25519 { .. },
++            ..
++        }) => {
++            let secret = Mpi::try_from_reader(&mut data)?;
++            PlainSecretParams::ECDH(ecdh::SecretKey::Curve25519Legacy(
++                ecdh::Curve25519Legacy::try_from_bytes_rev(secret.as_ref())?,
++            ))
++        }
++        PublicParams::ECDH(EcdhPublicParams {
++            curve_params: EcdhPublicParamsCurve::X448 { .. },
++            ..
++        }) => {
++            let secret = Zeroizing::new(pad_key::<56>(Mpi::try_from_reader(&mut data)?.as_ref())?);
++            PlainSecretParams::ECDH(ecdh::SecretKey::X448(secret))
++        }
++        PublicParams::EdDSALegacy(EddsaLegacyPublicParams::Ed448 { .. }) => {
++            let secret = Zeroizing::new(pad_key::<57>(Mpi::try_from_reader(&mut data)?.as_ref())?);
++            PlainSecretParams::EdDSALegacy(eddsa_legacy::SecretKey::Ed448(
++                crate::crypto::ed448::SecretKey::try_from_bytes(*secret)?,
++            ))
++        }
++        _ => {
++            return PlainSecretParams::try_from_reader_no_checksum(
++                data,
++                KeyVersion::V5,
++                alg,
++                public_params,
++            );
++        }
++    };
++    ensure!(
++        data.is_empty(),
++        "failed to process full secret key material"
++    );
++    Ok(params)
++}
++
++/// The unlocked secret key material as a version 5 packet has it.
++fn v5_plain(params: &PlainSecretParams) -> Result<Zeroizing<Vec<u8>>> {
++    let mut out = Zeroizing::new(Vec::new());
++    match params {
++        PlainSecretParams::EdDSALegacy(eddsa_legacy::SecretKey::Ed25519(key)) => {
++            sos(key.as_bytes()).to_writer(&mut *out)?;
++        }
++        PlainSecretParams::ECDH(ecdh::SecretKey::Curve25519Legacy(key)) => {
++            sos(&Zeroizing::new(key.to_bytes_rev())[..]).to_writer(&mut *out)?;
++        }
++        params => params.to_writer(&mut *out, KeyVersion::V5)?,
++    }
++    Ok(out)
++}
++
++/// Writes what follows the public key in a version 5 secret key packet.
++pub(super) fn write_v5_secret<W: io::Write>(params: &SecretParams, writer: &mut W) -> Result<()> {
++    match params {
++        SecretParams::Plain(plain) => {
++            let secret = v5_plain(plain)?;
++            writer.write_all(&[0, 0])?;
++            writer.write_u32::<BigEndian>(secret.len().try_into()?)?;
++            writer.write_all(&secret)?;
++            writer.write_u16::<BigEndian>(checksum::calculate_simple(&secret))?;
++        }
++        SecretParams::Encrypted(locked) => {
++            let mut fields = Vec::new();
++            match locked.string_to_key_params() {
++                S2kParams::Cfb { sym_alg, s2k, iv } => {
++                    fields.push(u8::from(*sym_alg));
++                    s2k.to_writer(&mut fields)?;
++                    fields.extend_from_slice(iv);
++                }
++                S2kParams::Aead {
++                    sym_alg,
++                    aead_mode,
++                    s2k,
++                    nonce,
++                } => {
++                    fields.extend([u8::from(*sym_alg), u8::from(*aead_mode)]);
++                    s2k.to_writer(&mut fields)?;
++                    fields.extend_from_slice(nonce);
++                }
++                params => unsupported_err!("{:?} in a version 5 key", params),
++            }
++            writer.write_u8(locked.string_to_key_id())?;
++            writer.write_u8(fields.len().try_into()?)?;
++            writer.write_all(&fields)?;
++            writer.write_u32::<BigEndian>(locked.data().len().try_into()?)?;
++            writer.write_all(locked.data())?;
++        }
++    }
++    Ok(())
++}
++
++pub(super) fn v5_secret_len(params: &SecretParams) -> usize {
++    let mut out = Zeroizing::new(Vec::new());
++    // What can't be written fails there; a length has no error to give.
++    let _ = write_v5_secret(params, &mut *out);
++    out.len()
++}
++
++/// Unlocks a version 5 secret key; where RFC 9580 differs, by the draft: the
++/// password's key encrypts the secret itself (no HKDF), and the cipher and
++/// mode are authenticated with the public key.
++pub(super) fn unlock_v5(
++    locked: &EncryptedSecretParams,
++    password: &[u8],
++    pub_key: &(impl KeyDetails + Serialize),
++    secret_tag: Option<Tag>,
++) -> Result<PlainSecretParams> {
++    let mut secret = Zeroizing::new(locked.data().to_vec());
++    match locked.string_to_key_params() {
++        S2kParams::Cfb { sym_alg, s2k, iv } => {
++            let key = derive(s2k, password, *sym_alg)?;
++            sym_alg.decrypt_with_iv_regular(key.as_ref(), iv, &mut secret)?;
++            let Some((plain, sha1)) = secret.split_last_chunk::<20>() else {
++                bail!("locked secret key is too short");
++            };
++            let calculated = checksum::calculate_sha1([plain])?;
++            ensure!(&calculated == sha1, "wrong password");
++            read_v5_plain(pub_key.algorithm(), pub_key.public_params(), plain)
++        }
++        S2kParams::Aead {
++            sym_alg,
++            aead_mode,
++            s2k,
++            nonce,
++        } => {
++            let Some(tag) = secret_tag else {
++                bail!("no secret_tag provided");
++            };
++            let key = derive(s2k, password, *sym_alg)?;
++            let mut ad = vec![
++                u8::from(tag) | 0xc0,
++                u8::from(*sym_alg),
++                u8::from(*aead_mode),
++            ];
++            pub_key.to_writer(&mut ad)?;
++            let Some(nonce) = nonce.first_chunk::<15>() else {
++                bail!("invalid OCB nonce");
++            };
++            let mut plain = bytes::BytesMut::from(&secret[..]);
++            let opened = aead_mode
++                .decrypt_in_place(sym_alg, key.as_ref(), nonce, &ad, &mut plain)
++                .map_err(Into::into)
++                .and_then(|()| read_v5_plain(pub_key.algorithm(), pub_key.public_params(), &plain));
++            zeroize::Zeroize::zeroize(&mut plain[..]);
++            opened
++        }
++        params => unsupported_err!("{:?} in a version 5 key", params),
++    }
++}
++
++fn derive(s2k: &StringToKey, password: &[u8], alg: SymmetricKeyAlgorithm) -> Result<RawSessionKey> {
++    match s2k {
++        StringToKey::Salted { .. } | StringToKey::IteratedAndSalted { .. } => {
++            s2k.derive_key(password, alg.key_size())
++        }
++        _ => unsupported_err!("S2K {:?} in a version 5 key", s2k),
++    }
++}
+diff --git a/src/types/params/public/ecdh.rs b/src/types/params/public/ecdh.rs
+index 732b234..3d20f2b 100644
+--- a/src/types/params/public/ecdh.rs
++++ b/src/types/params/public/ecdh.rs
+@@ -14,7 +14,7 @@ use crate::{
+     errors::{Result, bail, ensure_eq, format_err, unsupported_err},
+     parsing_reader::BufReadParsing,
+     ser::Serialize,
+-    types::Mpi,
++    types::{Mpi, params::librepgp},
+ };
+ 
+ /// ECDH KDF type
+@@ -97,6 +97,12 @@ pub enum EcdhPublicParamsCurve {
+     },
+     #[cfg_attr(test, proptest(skip))]
+     Brainpool512 { p: Mpi },
++    /// Curve25519 under its short OID, in version 5 keys only (LibrePGP)
++    #[cfg_attr(test, proptest(skip))]
++    Curve25519 { p: x25519_dalek::PublicKey },
++    /// In version 5 keys only (LibrePGP)
++    #[cfg_attr(test, proptest(skip))]
++    X448 { p: x448::PublicKey },
+ 
+     /// Public parameters for a curve that we don't know about (which might not use Mpi representation).
+     #[cfg_attr(test, proptest(skip))]
+@@ -118,6 +124,8 @@ impl EcdhPublicParamsCurve {
+             EcdhPublicParamsCurve::Brainpool256 { .. } => ECCCurve::BrainpoolP256r1,
+             EcdhPublicParamsCurve::Brainpool384 { .. } => ECCCurve::BrainpoolP384r1,
+             EcdhPublicParamsCurve::Brainpool512 { .. } => ECCCurve::BrainpoolP512r1,
++            EcdhPublicParamsCurve::Curve25519 { .. } => librepgp::CURVE25519,
++            EcdhPublicParamsCurve::X448 { .. } => librepgp::X448,
+             EcdhPublicParamsCurve::Unsupported { curve, .. } => curve.clone(),
+         }
+     }
+@@ -126,7 +134,9 @@ impl EcdhPublicParamsCurve {
+         let mut sum = 1 + self.curve().oid().len(); // oid len + oid
+ 
+         match self {
+-            EcdhPublicParamsCurve::Curve25519Legacy { p, .. } => {
++            EcdhPublicParamsCurve::X448 { .. } => sum += 2 + 56,
++            EcdhPublicParamsCurve::Curve25519Legacy { p, .. }
++            | EcdhPublicParamsCurve::Curve25519 { p } => {
+                 let mut mpi = Vec::with_capacity(33);
+                 mpi.push(0x40);
+                 mpi.extend_from_slice(p.as_bytes());
+@@ -172,7 +182,11 @@ impl Serialize for EcdhPublicParams {
+         writer.write_all(&oid)?;
+ 
+         match &self.curve_params {
+-            EcdhPublicParamsCurve::Curve25519Legacy { p } => {
++            EcdhPublicParamsCurve::X448 { p } => {
++                librepgp::sos(p.as_bytes()).to_writer(writer)?;
++            }
++            EcdhPublicParamsCurve::Curve25519Legacy { p }
++            | EcdhPublicParamsCurve::Curve25519 { p } => {
+                 let mut mpi = Vec::with_capacity(33);
+                 mpi.push(0x40);
+                 mpi.extend_from_slice(p.as_bytes());
+diff --git a/src/types/params/public/eddsa_legacy.rs b/src/types/params/public/eddsa_legacy.rs
+index 6317d73..935bd87 100644
+--- a/src/types/params/public/eddsa_legacy.rs
++++ b/src/types/params/public/eddsa_legacy.rs
+@@ -8,7 +8,7 @@ use crate::{
+     errors::{Result, ensure_eq, format_err},
+     parsing_reader::BufReadParsing,
+     ser::Serialize,
+-    types::Mpi,
++    types::{Mpi, params::librepgp},
+ };
+ 
+ /// Raw EdDSA public key material
+@@ -19,6 +19,9 @@ pub enum EddsaLegacyPublicParams {
+         #[cfg_attr(test, proptest(strategy = "tests::ed25519_pub_gen()"))]
+         key: ed25519_dalek::VerifyingKey,
+     },
++    /// In version 5 keys only (LibrePGP)
++    #[cfg_attr(test, proptest(skip))]
++    Ed448 { key: ed448_goldilocks::VerifyingKey },
+     #[cfg_attr(test, proptest(skip))]
+     Unsupported {
+         curve: ECCCurve,
+@@ -67,6 +70,7 @@ impl EddsaLegacyPublicParams {
+     pub fn curve(&self) -> ECCCurve {
+         match self {
+             Self::Ed25519 { .. } => ECCCurve::Ed25519Legacy,
++            Self::Ed448 { .. } => librepgp::ED448,
+             Self::Unsupported { curve, .. } => curve.clone(),
+         }
+     }
+@@ -85,6 +89,12 @@ impl Serialize for EddsaLegacyPublicParams {
+                 let mpi = Mpi::from_slice(&mpi);
+                 mpi.to_writer(writer)?;
+             }
++            Self::Ed448 { key } => {
++                let oid = librepgp::ED448.oid();
++                writer.write_u8(oid.len().try_into()?)?;
++                writer.write_all(&oid)?;
++                librepgp::sos(key.as_bytes()).to_writer(writer)?;
++            }
+             Self::Unsupported { curve, opaque } => {
+                 let oid = curve.oid();
+                 writer.write_u8(oid.len().try_into()?)?;
+@@ -109,6 +119,7 @@ impl Serialize for EddsaLegacyPublicParams {
+                 let mpi = Mpi::from_slice(&mpi);
+                 sum += mpi.write_len();
+             }
++            Self::Ed448 { .. } => sum += 1 + 3 + 2 + 57,
+             Self::Unsupported { curve, opaque } => {
+                 let oid = curve.oid();
+                 sum += 1;
+diff --git a/src/types/params/secret.rs b/src/types/params/secret.rs
+index 48f141f..2133d37 100644
+--- a/src/types/params/secret.rs
++++ b/src/types/params/secret.rs
+@@ -35,6 +35,9 @@ impl SecretParams {
+         alg: PublicKeyAlgorithm,
+         params: &PublicParams,
+     ) -> Result<Self> {
++        if key_ver == KeyVersion::V5 {
++            return librepgp::read_v5_secret(alg, params, data);
++        }
+         let params = parse_secret_fields(key_ver, alg, params, data)?;
+ 
+         // Version 6 secret keys may only use "S2K Usage" 0, 253 or 254
+@@ -70,6 +73,9 @@ impl SecretParams {
+     }
+ 
+     pub fn to_writer<W: io::Write>(&self, writer: &mut W, version: KeyVersion) -> Result<()> {
++        if version == KeyVersion::V5 {
++            return librepgp::write_v5_secret(self, writer);
++        }
+         match self {
+             SecretParams::Plain(k) => {
+                 writer.write_all(&[k.string_to_key_id()])?;
+@@ -80,6 +86,9 @@ impl SecretParams {
+     }
+ 
+     pub fn write_len(&self, version: KeyVersion) -> usize {
++        if version == KeyVersion::V5 {
++            return librepgp::v5_secret_len(self);
++        }
+         match self {
+             SecretParams::Plain(k) => {
+                 let mut sum = 1; // s2k usage unprotected
+diff --git a/src/types/params.rs b/src/types/params.rs
+index fd2ada2..3e649d1 100644
+--- a/src/types/params.rs
++++ b/src/types/params.rs
+@@ -1,4 +1,5 @@
+ mod encrypted_secret;
++pub(crate) mod librepgp;
+ mod plain_secret;
+ mod public;
+ mod secret;
+diff --git b/tests/librepgp/vera-ocb.sec.asc b/tests/librepgp/vera-ocb.sec.asc
+new file mode 100644
+index 0000000..e5a3853
+--- /dev/null
++++ b/tests/librepgp/vera-ocb.sec.asc
+@@ -0,0 +1,24 @@
++-----BEGIN PGP PRIVATE KEY BLOCK-----
++
++lQCMBWlbp8AWAAAALQkrBgEEAdpHDwEBB0DoWOTeWd7cRPuXEMR6FJxXs9XvZjQQ
++J3R8UWyMIkDWpf0dCQIDCFNurM6XjTIGYOV80+76MaBUWRdJHHXS2QAAAAAyn1jp
++ZarL52Kkc5dkbnJN3DYB1GQM28n2T0n8UmjhbjA9YgrytwpLhRLQWNBGQwjKgtm1
++ABdWZXJhIDx2ZXJhQGV4YW1wbGUub3JnPokAlQUTFgoARyIhBXeN92lan4qpkB76
++isXNR0bpnwMXuMTALqIIWpme6OQVBQJpW6fAAhsDBQsJCAcCAiICBhUKCQgLAgQW
++AgMBAh4HAheAAACcsAEAzcJK37qF0+T5jTEs2dA0BQ66+cEokw9RQdHPTkE/2S0B
++ANMjX+kH/YBsBgWDzhNz2LqeVjZLUkbUgRoULKTBJroGnQCRBWlbp8ASAAAAMgor
++BgEEAZdVAQUBAQdA8rbe7oX/V4yySXCF5vd25RIpdJ0tEFMd5uXRmWuF8hcDAQgH
++/R0JAgMI+rXBAlAshFtgFFiYi1NgcaXnyj9j1a7oAAAAADLua9hCu01zCGFVEYmh
++xF5eMkYi55+WitOL2wAQsn6SjyHtm7BnL9kitVdf8xbd646CgYkAegUYFgoALCIh
++BXeN92lan4qpkB76isXNR0bpnwMXuMTALqIIWpme6OQVBQJpW6fAAhsMAAC3tgEA
++n1CFONvGXuJ3ukoYnG2F2ewjV0u8nYsI3t/464GiJe8BAIJP8ysLP+KNqXnt8MVD
++3WtksG+uHjvFWYuiNM8y+HkOnQCMBWlbp8AWAAAALQkrBgEEAdpHDwEBB0BnvuZx
++khczQshQMNVHbDnU8Ynq7NBPEY9Xlj6yOvGX6P0dCQIDCNA8QuCpUTdyYNn4UCnm
++xXW4Qmo9ztTcdAAAAAAyJeYKzekGalMHdaPT1hVWVhoHjbUVLc+M2plMs8fOyrTV
++VzvYhPIZ6STJBH0y8WHGlv2JAPMFGBYKACwiIQV3jfdpWp+KqZAe+orFzUdG6Z8D
++F7jEwC6iCFqZnujkFQUCaVunwAIbAgB5eCAFGRYKACkiIQUdnp1zqtD5vEjJHnwH
++oG1PsGUphCYvC4bhR25/8QODygUCaVunwAAAPoAA/1QTATQCdm/0tYm8Im5gqsVc
++vVUhtGiX4aqlw2CYFHivAQDSdD3tlSLYRbB09T4GEdXRPHq6oS5yONs//2+PfMzr
++BZHIAQDECkAeogt1o9dqoELaHB4V65Sev0pZaV6/Swh7izsULwD9HNxcKIRl8e/+
++mAhkKQXdU0/NyoIYlyhMs4+n2P54hwA=
++-----END PGP PRIVATE KEY BLOCK-----
+diff --git b/tests/librepgp/vera.pub.asc b/tests/librepgp/vera.pub.asc
+new file mode 100644
+index 0000000..84be36f
+--- /dev/null
++++ b/tests/librepgp/vera.pub.asc
+@@ -0,0 +1,20 @@
++-----BEGIN PGP PUBLIC KEY BLOCK-----
++
++mDcFaVunwBYAAAAtCSsGAQQB2kcPAQEHQOhY5N5Z3txE+5cQxHoUnFez1e9mNBAn
++dHxRbIwiQNaltBdWZXJhIDx2ZXJhQGV4YW1wbGUub3JnPoiVBRMWCgBHIiEFd433
++aVqfiqmQHvqKxc1HRumfAxe4xMAuoghamZ7o5BUFAmlbp8ACGwMFCwkIBwICIgIG
++FQoJCAsCBBYCAwECHgcCF4AAAJywAQDNwkrfuoXT5PmNMSzZ0DQFDrr5wSiTD1FB
++0c9OQT/ZLQEA0yNf6Qf9gGwGBYPOE3PYup5WNktSRtSBGhQspMEmuga4PAVpW6fA
++EgAAADIKKwYBBAGXVQEFAQEHQPK23u6F/1eMsklwheb3duUSKXSdLRBTHebl0Zlr
++hfIXAwEIB4h6BRgWCgAsIiEFd433aVqfiqmQHvqKxc1HRumfAxe4xMAuoghamZ7o
++5BUFAmlbp8ACGwwAALe2AQCfUIU428Ze4ne6ShicbYXZ7CNXS7ydiwje3/jrgaIl
++7wEAgk/zKws/4o2pee3wxUPda2Swb64eO8VZi6I0zzL4eQ64NwVpW6fAFgAAAC0J
++KwYBBAHaRw8BAQdAZ77mcZIXM0LIUDDVR2w51PGJ6uzQTxGPV5Y+sjrxl+iI8wUY
++FgoALCIhBXeN92lan4qpkB76isXNR0bpnwMXuMTALqIIWpme6OQVBQJpW6fAAhsC
++AHl4IAUZFgoAKSIhBR2enXOq0Pm8SMkefAegbU+wZSmEJi8LhuFHbn/xA4PKBQJp
++W6fAAAA+gAD/VBMBNAJ2b/S1ibwibmCqxVy9VSG0aJfhqqXDYJgUeK8BANJ0Pe2V
++IthFsHT1PgYR1dE8erqhLnI42z//b498zOsFkcgBAMQKQB6iC3Wj12qgQtocHhXr
++lJ6/SllpXr9LCHuLOxQvAP0c3FwohGXx7/6YCGQpBd1TT83KghiXKEyzj6fY/niH
++AA==
++=lo30
++-----END PGP PUBLIC KEY BLOCK-----
+diff --git b/tests/librepgp/vera.sec.asc b/tests/librepgp/vera.sec.asc
+new file mode 100644
+index 0000000..15342c5
+--- /dev/null
++++ b/tests/librepgp/vera.sec.asc
+@@ -0,0 +1,22 @@
++-----BEGIN PGP PRIVATE KEY BLOCK-----
++
++lGEFaVunwBYAAAAtCSsGAQQB2kcPAQEHQOhY5N5Z3txE+5cQxHoUnFez1e9mNBAn
++dHxRbIwiQNalAAAAAAAiAP0Qk7+0BUnyM7uV53RWwQ8pfi7+mASlOBZXKvjiVeAQ
++vBAVtBdWZXJhIDx2ZXJhQGV4YW1wbGUub3JnPoiVBRMWCgBHIiEFd433aVqfiqmQ
++HvqKxc1HRumfAxe4xMAuoghamZ7o5BUFAmlbp8ACGwMFCwkIBwICIgIGFQoJCAsC
++BBYCAwECHgcCF4AAAJywAQDNwkrfuoXT5PmNMSzZ0DQFDrr5wSiTD1FB0c9OQT/Z
++LQEA0yNf6Qf9gGwGBYPOE3PYup5WNktSRtSBGhQspMEmugacZgVpW6fAEgAAADIK
++KwYBBAGXVQEFAQEHQPK23u6F/1eMsklwheb3duUSKXSdLRBTHebl0ZlrhfIXAwEI
++BwAAAAAAIgD/ZkkHj1TZBQaFXJ7ctn2nv33NJg0O7Iek8CLo+lskwegRLoh6BRgW
++CgAsIiEFd433aVqfiqmQHvqKxc1HRumfAxe4xMAuoghamZ7o5BUFAmlbp8ACGwwA
++ALe2AQCfUIU428Ze4ne6ShicbYXZ7CNXS7ydiwje3/jrgaIl7wEAgk/zKws/4o2p
++ee3wxUPda2Swb64eO8VZi6I0zzL4eQ6cYQVpW6fAFgAAAC0JKwYBBAHaRw8BAQdA
++Z77mcZIXM0LIUDDVR2w51PGJ6uzQTxGPV5Y+sjrxl+gAAAAAACIA/AjkdveKqqEc
++8tFXl/DPJyIXHOiuoBNEvu4Iw0XCbGZ2EYWI8wUYFgoALCIhBXeN92lan4qpkB76
++isXNR0bpnwMXuMTALqIIWpme6OQVBQJpW6fAAhsCAHl4IAUZFgoAKSIhBR2enXOq
++0Pm8SMkefAegbU+wZSmEJi8LhuFHbn/xA4PKBQJpW6fAAAA+gAD/VBMBNAJ2b/S1
++ibwibmCqxVy9VSG0aJfhqqXDYJgUeK8BANJ0Pe2VIthFsHT1PgYR1dE8erqhLnI4
++2z//b498zOsFkcgBAMQKQB6iC3Wj12qgQtocHhXrlJ6/SllpXr9LCHuLOxQvAP0c
++3FwohGXx7/6YCGQpBd1TT83KghiXKEyzj6fY/niHAA==
++=wRB6
++-----END PGP PRIVATE KEY BLOCK-----
+diff --git b/tests/librepgp/walt.pub.asc b/tests/librepgp/walt.pub.asc
+new file mode 100644
+index 0000000..837d0a6
+--- /dev/null
++++ b/tests/librepgp/walt.pub.asc
+@@ -0,0 +1,17 @@
++-----BEGIN PGP PUBLIC KEY BLOCK-----
++
++mEkFaVunwBYAAAA/AytlcQHGIFcwO9kSH1LcnCLe9z5Xz36L32+tgyb45IjbD/r6
++qal6SDrYYV12vOQkH6WXWbWZa90WnUJzT9GAtBdXYWx0IDx3YWx0QGV4YW1wbGUu
++b3JnPojjBRMWCgBjIiEFrCbsZkcQeRFHn+SbM25QB3oWqGUhK+bGXnoyxvxbTzEF
++Amlbp8AbFIAAAAAABAAObWFudTIsMi41KzEuMTIsMiwyAhsDBQsJCAcCAiICBhUK
++CQgLAgQWAgMBAh4HAheAAADoCwHInEL8aVhxscSt8zyBhEA8DGywX17vOH84if9E
++Qz3jyYcHFtbm8OUBN5Jf2JDkWNQF8k50vDNPU5SAAcdnC/dGwAgSo8vcHZGmzO+P
++tR+Dq7NJKg0L1pxXGayfwmZPQkOr/SWmnh0o3Bgq2RVnC7cAVbV+IgC4TAVpW6fA
++EgAAAEIDK2VvAb9Pk0Cvq/bbCqn7NrYHGTETYrk/0fOFn4FCE/vOfw2pA/nQI0HM
++X92Pb3VoYveOxrGnmtClPE+aGgMBCgmIyAUYFgoASCIhBawm7GZHEHkRR5/kmzNu
++UAd6FqhlISvmxl56Msb8W08xBQJpW6fAGxSAAAAAAAQADm1hbnUyLDIuNSsxLjEy
++LDIsMgIbDAAAKfEBxiH4tny6gbY0+f5YPwor9V8zppgnA1Z4peWUCfLBEpU/k4NU
++4u5nwKjG/ifyEfRL6E+sP/c9sjhsgAHIhIBcxkaXETIAGp5wizHzvH2qqBdsVua4
++Fk4701VU7d5d8bAvb18U27rQcmHL76K1XNlF01+m2zoA
++=CU9r
++-----END PGP PUBLIC KEY BLOCK-----
+diff --git b/tests/librepgp/walt.sec.asc b/tests/librepgp/walt.sec.asc
+new file mode 100644
+index 0000000..8177fc1
+--- /dev/null
++++ b/tests/librepgp/walt.sec.asc
+@@ -0,0 +1,22 @@
++-----BEGIN PGP PRIVATE KEY BLOCK-----
++
++lLoFaVunwBYAAAA/AytlcQHGIFcwO9kSH1LcnCLe9z5Xz36L32+tgyb45IjbD/r6
++qal6SDrYYV12vOQkH6WXWbWZa90WnUJzT9GA/hwHAwJkJyUEV9ykeP8axtaOx8fE
++vGQQgJ4KfpZ7AAAATxrKbObdQ66P2zaakgKN+23L6jKCcs+UxTP8+P8tg/Ak2bK+
++BpMoNiqnuHh1KaxkiMAxV2HvgjzD5tOzvPrtU8bibwicqwdIXARRKk0JEyG0F1dh
++bHQgPHdhbHRAZXhhbXBsZS5vcmc+iOMFExYKAGMiIQWsJuxmRxB5EUef5JszblAH
++ehaoZSEr5sZeejLG/FtPMQUCaVunwBsUgAAAAAAEAA5tYW51MiwyLjUrMS4xMiwy
++LDICGwMFCwkIBwICIgIGFQoJCAsCBBYCAwECHgcCF4AAAOgLAcicQvxpWHGxxK3z
++PIGEQDwMbLBfXu84fziJ/0RDPePJhwcW1ubw5QE3kl/YkORY1AXyTnS8M09TlIAB
++x2cL90bACBKjy9wdkabM74+1H4Ors0kqDQvWnFcZrJ/CZk9CQ6v9JaaeHSjcGCrZ
++FWcLtwBVtX4iAJy8BWlbp8ASAAAAQgMrZW8Bv0+TQK+r9tsKqfs2tgcZMRNiuT/R
++84WfgUIT+85/DakD+dAjQcxf3Y9vdWhi947Gsaea0KU8T5oaAwEKCf4cBwMCWFqQ
++kaFtWDn/7qXgd3mcw0BzCUml1fOL8gAAAE5MrJ7zIcT89GhKNF2TZsTN57t8qjy+
+++8DZjZHV5oJ9S8cQIYWYQpkSLhwDJVNbID+beWux/VrZ5pC+nlxwjlnvur6uf1uu
++Ty9bqcUTgBCIyAUYFgoASCIhBawm7GZHEHkRR5/kmzNuUAd6FqhlISvmxl56Msb8
++W08xBQJpW6fAGxSAAAAAAAQADm1hbnUyLDIuNSsxLjEyLDIsMgIbDAAAKfEBxiH4
++tny6gbY0+f5YPwor9V8zppgnA1Z4peWUCfLBEpU/k4NU4u5nwKjG/ifyEfRL6E+s
++P/c9sjhsgAHIhIBcxkaXETIAGp5wizHzvH2qqBdsVua4Fk4701VU7d5d8bAvb18U
++27rQcmHL76K1XNlF01+m2zoA
++=QHEu
++-----END PGP PRIVATE KEY BLOCK-----
+diff --git b/tests/librepgp/xena.pub.asc b/tests/librepgp/xena.pub.asc
+new file mode 100644
+index 0000000..66173e1
+--- /dev/null
++++ b/tests/librepgp/xena.pub.asc
+@@ -0,0 +1,27 @@
++-----BEGIN PGP PUBLIC KEY BLOCK-----
++
++mFYFaVunwBMAAABMCCqGSM49AwEHAgME6WK/2vXLli7yfaRmKFgfZJoxF1j0Rnh6
++MFo61n+EeZsKlH8fTBDydw7DxCQSK2L4EAj+5rTTOM7bRdUz4eSZpLQXWGVuYSA8
++eGVuYUBleGFtcGxlLm9yZz6IsQUTEwgAYyIhBdhXBq24Zc7ZIuW4L4AnJZRTnti3
++u3LtUcBd1D7uVLa9BQJpW6fAGxSAAAAAAAQADm1hbnUyLDIuNSsxLjEyLDIsMgIb
++AwULCQgHAgIiAgYVCgkICwIEFgIDAQIeBwIXgAAAjmEBAPV+1CTcq9mMklSWYpyI
++efi938Kbyk0xn6i6isIGC3E0AP0TBdztIFez8Z1Hek5SjWEM9qFwBiw7KGEyANBU
++Td0f07h7BWlbp8ASAAAAcQkrJAMDAggBAQsDAwQ/vUHP56Zn7omiI5DGYnRLLmqT
++rRGySNUOlx2wTGi/1bjMdYYHBthz7kFSsrm7IJojMRjN9iyFp4oqHxq32XAUuob8
++IP2czwyoWa0yApYvkKB0V/0Cp6vC+sx+ltOVWcoDAQkJiJYFGBMIAEgiIQXYVwat
++uGXO2SLluC+AJyWUU57Yt7ty7VHAXdQ+7lS2vQUCaVunwBsUgAAAAAAEAA5tYW51
++MiwyLjUrMS4xMiwyLDICGwwAAGizAQCt/2NXAxmkfaiZWhu3fqcpk4fwdf46VfU8
++668j/u8ygAD/WzHUfKsrzA1xfysG/2CM94+zwawFPGOdyGlwJFXm/a64NQVpW6fA
++EgAAACsDK2VuAQdApzqAU7fjh/2C2+4jrTc2IcrtgtsydgGSxhYk1gkRRRkDAQgH
++iJYFGBMIAEgiIQXYVwatuGXO2SLluC+AJyWUU57Yt7ty7VHAXdQ+7lS2vQUCaVun
++wBsUgAAAAAAEAA5tYW51MiwyLjUrMS4xMiwyLDICGwwAACHvAP4/pamdjfzzYOpj
++LwPkulkmqx+gjrmZHXGXowdwG27r+QEA6qWGsOBG/m/QYouNomLiqQ7jC5Um8cFT
++ViG09P+J0TW4mwVpW6fAEgAAAJEFK4EEACMEIwQBhYM7qpPQBWgyb5+KsxKPFc8k
++lSBzucDJlz2O80554Urso7EqRx0BZikTymU/aUdakAJNIQiYlhoOxL/ThUBEElwA
++F5apjEVd1kXH/h3ZdFeYvdBzugE1Sm1nfkb7nmzQHlKZrMk0c3mFxxANLrTzAQ+2
++XnSE8w8MKwwf2klFuly1quUDAQoJiJYFGBMIAEgiIQXYVwatuGXO2SLluC+AJyWU
++U57Yt7ty7VHAXdQ+7lS2vQUCaVunwBsUgAAAAAAEAA5tYW51MiwyLjUrMS4xMiwy
++LDICGwwAAPvhAP9bXX27/bo+8igme5qUhAAqjW4sk/9WfwtcfaMxAojfbgD/ft+K
++b8ag9BVamSnhpgQJfWhHNQqdxNLLnzMUXZaXDFM=
++=EztG
++-----END PGP PUBLIC KEY BLOCK-----
+diff --git b/tests/librepgp/xena.sec.asc b/tests/librepgp/xena.sec.asc
+new file mode 100644
+index 0000000..1d622d6
+--- /dev/null
++++ b/tests/librepgp/xena.sec.asc
+@@ -0,0 +1,32 @@
++-----BEGIN PGP PRIVATE KEY BLOCK-----
++
++lIAFaVunwBMAAABMCCqGSM49AwEHAgME6WK/2vXLli7yfaRmKFgfZJoxF1j0Rnh6
++MFo61n+EeZsKlH8fTBDydw7DxCQSK2L4EAj+5rTTOM7bRdUz4eSZpAAAAAAAIgD9
++Ersh4Gh4aRVIe7mccFS+BwwK1InF/gB6TqGOx/w1IjcPSLQXWGVuYSA8eGVuYUBl
++eGFtcGxlLm9yZz6IsQUTEwgAYyIhBdhXBq24Zc7ZIuW4L4AnJZRTnti3u3LtUcBd
++1D7uVLa9BQJpW6fAGxSAAAAAAAQADm1hbnUyLDIuNSsxLjEyLDIsMgIbAwULCQgH
++AgIiAgYVCgkICwIEFgIDAQIeBwIXgAAAjmEBAPV+1CTcq9mMklSWYpyIefi938Kb
++yk0xn6i6isIGC3E0AP0TBdztIFez8Z1Hek5SjWEM9qFwBiw7KGEyANBUTd0f05y1
++BWlbp8ASAAAAcQkrJAMDAggBAQsDAwQ/vUHP56Zn7omiI5DGYnRLLmqTrRGySNUO
++lx2wTGi/1bjMdYYHBthz7kFSsrm7IJojMRjN9iyFp4oqHxq32XAUuob8IP2czwyo
++Wa0yApYvkKB0V/0Cp6vC+sx+ltOVWcoDAQkJAAAAAAAyAYCANwbOyyMS/3Q+rgGp
++Co7J5wH5GeV1T0vXOpCvk4FQ3ajx8EFoQwa0kv9wyewe8ksZNYiWBRgTCABIIiEF
++2FcGrbhlztki5bgvgCcllFOe2Le7cu1RwF3UPu5Utr0FAmlbp8AbFIAAAAAABAAO
++bWFudTIsMi41KzEuMTIsMiwyAhsMAABoswEArf9jVwMZpH2omVobt36nKZOH8HX+
++OlX1POuvI/7vMoAA/1sx1HyrK8wNcX8rBv9gjPePs8GsBTxjnchpcCRV5v2unF8F
++aVunwBIAAAArAytlbgEHQKc6gFO344f9gtvuI603NiHK7YLbMnYBksYWJNYJEUUZ
++AwEIBwAAAAAAIgD/fq7nh2uK7PfDHp1JMwoZ/Z9+PDCsFKM4wyvWro6B/tAR/oiW
++BRgTCABIIiEF2FcGrbhlztki5bgvgCcllFOe2Le7cu1RwF3UPu5Utr0FAmlbp8Ab
++FIAAAAAABAAObWFudTIsMi41KzEuMTIsMiwyAhsMAAAh7wD+P6WpnY3882DqYy8D
++5LpZJqsfoI65mR1xl6MHcBtu6/kBAOqlhrDgRv5v0GKLjaJi4qkO4wuVJvHBU1Yh
++tPT/idE1nOYFaVunwBIAAACRBSuBBAAjBCMEAYWDO6qT0AVoMm+firMSjxXPJJUg
++c7nAyZc9jvNOeeFK7KOxKkcdAWYpE8plP2lHWpACTSEImJYaDsS/04VARBJcABeW
++qYxFXdZFx/4d2XRXmL3Qc7oBNUptZ35G+55s0B5SmazJNHN5hccQDS608wEPtl50
++hPMPDCsMH9pJRbpctarlAwEKCQAAAAAAQwIIhNzqE8phihT1j5hg1/RW7FoCPP/M
++T3z1/FdYlgeJgr3dskrgy8SjEM6CPrfAnHFdDaADWCDK3v+AF0EVMEPRzQwiL4iW
++BRgTCABIIiEF2FcGrbhlztki5bgvgCcllFOe2Le7cu1RwF3UPu5Utr0FAmlbp8Ab
++FIAAAAAABAAObWFudTIsMi41KzEuMTIsMiwyAhsMAAD74QD/W119u/26PvIoJnua
++lIQAKo1uLJP/Vn8LXH2jMQKI324A/37fim/GoPQVWpkp4aYECX1oRzUKncTSy58z
++FF2WlwxT
++=7ABF
++-----END PGP PRIVATE KEY BLOCK-----
+diff --git b/tests/librepgp/yuri.pub.asc b/tests/librepgp/yuri.pub.asc
+new file mode 100644
+index 0000000..a01c9ed
+--- /dev/null
++++ b/tests/librepgp/yuri.pub.asc
+@@ -0,0 +1,15 @@
++-----BEGIN PGP PUBLIC KEY BLOCK-----
++
++mDMEaVunwBYJKwYBBAHaRw8BAQdA/5ttGbkpp+UmsVlFHBOzHN7P8IA/nNVQcYU/
++6lps7Pe0F1l1cmkgPHl1cmlAZXhhbXBsZS5vcmc+iK8EExYKAFcWIQQqhwbvanng
++thXtEpdf03lnWYpDUwUCaVunwBsUgAAAAAAEAA5tYW51MiwyLjUrMS4xMiwyLDIC
++GwMFCwkIBwICIgIGFQoJCAsCBBYCAwECHgcCF4AACgkQX9N5Z1mKQ1PbUAD9HA/N
++4/2uzL7mYs6tj0rp+EXmEiAGN+2UeMn8e78h3woBANWlw20lbD3u+hvrVV3fNU0x
++w6Qaqn3o8F9JmkMktyAPuEwFaVunwBIAAABCAytlbwG/cDtNXL6RKUvSsXKyDkZM
++BM3G9XiJPqX3BWZqHTyb64CFkRPeWMwVexOJHk7g3fdEUv1zsEPvFSkDAQoJiJQE
++GBYKADwWIQQqhwbvanngthXtEpdf03lnWYpDUwUCaVunwBsUgAAAAAAEAA5tYW51
++MiwyLjUrMS4xMiwyLDICGwwACgkQX9N5Z1mKQ1M5jQD+IlQZRkCRh3R28Z5L45UB
++gN1vKSB8XvcLPuj5NUsTLUgBAKPZ1L3a6CtGLwUnc48dmVhR9sCMV9a4vNxLqFga
++9F0M
++=oyGF
++-----END PGP PUBLIC KEY BLOCK-----
+diff --git b/tests/librepgp/yuri.sec.asc b/tests/librepgp/yuri.sec.asc
+new file mode 100644
+index 0000000..39c5ad9
+--- /dev/null
++++ b/tests/librepgp/yuri.sec.asc
+@@ -0,0 +1,17 @@
++-----BEGIN PGP PRIVATE KEY BLOCK-----
++
++lFgEaVunwBYJKwYBBAHaRw8BAQdA/5ttGbkpp+UmsVlFHBOzHN7P8IA/nNVQcYU/
++6lps7PcAAP4s4b8rwU/IzNb/l4PEjlAwaLu/QOD3mKNKhARWavJuLhKutBdZdXJp
++IDx5dXJpQGV4YW1wbGUub3JnPoivBBMWCgBXFiEEKocG72p54LYV7RKXX9N5Z1mK
++Q1MFAmlbp8AbFIAAAAAABAAObWFudTIsMi41KzEuMTIsMiwyAhsDBQsJCAcCAiIC
++BhUKCQgLAgQWAgMBAh4HAheAAAoJEF/TeWdZikNT21AA/RwPzeP9rsy+5mLOrY9K
++6fhF5hIgBjftlHjJ/Hu/Id8KAQDVpcNtJWw97vob61Vd3zVNMcOkGqp96PBfSZpD
++JLcgD5yOBWlbp8ASAAAAQgMrZW8Bv3A7TVy+kSlL0rFysg5GTATNxvV4iT6l9wVm
++ah08m+uAhZET3ljMFXsTiR5O4N33RFL9c7BD7xUpAwEKCQAAAAAAOgG/S7dHcpHo
++X2HDDMhnmekxCwKzu5tdwNoqvTL1M633rYs0XSA7//S6zh1ZCtUukKKkENcni9g+
++140dYoiUBBgWCgA8FiEEKocG72p54LYV7RKXX9N5Z1mKQ1MFAmlbp8AbFIAAAAAA
++BAAObWFudTIsMi41KzEuMTIsMiwyAhsMAAoJEF/TeWdZikNTOY0A/iJUGUZAkYd0
++dvGeS+OVAYDdbykgfF73Cz7o+TVLEy1IAQCj2dS92ugrRi8FJ3OPHZlYUfbAjFfW
++uLzcS6hYGvRdDA==
++=t4xG
++-----END PGP PRIVATE KEY BLOCK-----
+diff --git b/tests/librepgp/zeros-ed25519.sec.asc b/tests/librepgp/zeros-ed25519.sec.asc
+new file mode 100644
+index 0000000..67735b6
+--- /dev/null
++++ b/tests/librepgp/zeros-ed25519.sec.asc
+@@ -0,0 +1,17 @@
++-----BEGIN PGP PRIVATE KEY BLOCK-----
++
++lGEFaysiTxYAAAAtCSsGAQQB2kcPAQEHQJiZc+dQvctGXw4lqAGoIa6aztPWKT8q
++9BbivkoqNUjOAAAAAAAiAQDL5FtAUB+gaWtjuJgqia5BKSCkBM3gkPaHN5VuOcpx
++0Q+ttAV2NTMzMoixBRMWCgBjIiEFO+BRiKG+so49lfne71eYXRmRPg77qgrsoWu/
++k7zyMKwFAmsrIk8bFIAAAAAABAAObWFudTIsMi41KzEuMTIsMiwyAhsDBQsJCAcC
++AiICBhUKCQgLAgQWAgMBAh4HAheAAABGTAEA8v976bYW7QV43MVxvzKsVfCmjBxt
++n7YFgFEI5nTVyDsA/2clkhAGLUKL1VWqrweZb48gqWigYqG/2k63RgttsoIOnGEF
++aysiUBYAAAAtCSsGAQQB2kcPAQEHQJ1KxRXyHRVMg7IdBCmLk8GfYCta1omXv2Ep
++CvI4yoMVAAAAAAAiAQAADCVYo3VsCXXm0EVhfrXN1uzWNZrv8Oqy+muaeyeHMREj
++iQEPBRgWCgBIIiEFO+BRiKG+so49lfne71eYXRmRPg77qgrsoWu/k7zyMKwFAmsr
++IlAbFIAAAAAABAAObWFudTIsMi41KzEuMTIsMiwyAhsCAHl4IAUZFgoAKSIhBRXR
++y3832wFioo1Acod4n/alhNT6uQ1XbMLEity2MaHXBQJrKyJQAAC8WwD/bikPkctm
++4NDdguyXKEeMKscoG0tclzQI34lGohIwX1IBAO9UxR5JIOE5LYJCyBOVBMBzVpBk
++ckEIlFmHNqCaetsO1swBAIXmetzUOiPCVZpawBsMagZniHmrMhE9WeMiIqZfa8Id
++AP9RMu/rCCLz5hqzO2DacyUEsV2lGpm3REgbxE55AxzTBg==
++-----END PGP PRIVATE KEY BLOCK-----
+diff --git b/tests/librepgp/zeros-ed448.sec.asc b/tests/librepgp/zeros-ed448.sec.asc
+new file mode 100644
+index 0000000..cb785f2
+--- /dev/null
++++ b/tests/librepgp/zeros-ed448.sec.asc
+@@ -0,0 +1,19 @@
++-----BEGIN PGP PRIVATE KEY BLOCK-----
++
++lIwFaysiCBYAAAA/AytlcQHHYu4Ddj/g5Z4soyHTb5zSN4XEnSd6RygbkXOY+zU0
++8V3byJXRErbGN7kvcd8TUPt2MzRl4Zl0moSAAAAAAAA7Aci4grsBxgmDe5BlCIeb
++VYueIsd607VsJ7Td7LJ5e1vQ+zgBBWzEfiEkNmnUfKraj3Xwj4QFavUQQm8cwLQD
++azExiOMFExYKAGMiIQXdb6FcrDXT7wHScuqNyexytBIn318vvWljMGAECs4PcwUC
++aysiCBsUgAAAAAAEAA5tYW51MiwyLjUrMS4xMiwyLDICGwMFCwkIBwICIgIGFQoJ
++CAsCBBYCAwECHgcCF4AAAGtRAcidj4mioGp3JLqfQDUUL6JcVWYTL/dNvOSaMkUV
++c/M4mudP6YXAts9x0wURzbi06oqhHmNekoLhkgABxiAnN36ODspQRgzibHt1qVvd
+++fnIf01YU5zu7xqZPn8iXHK3rlz8PYklXdRHKZmxz1pq3Hj3ZFsHAJyOBWsrIggS
++AAAAQgMrZW8Bvin9PFYOVbAG/N5c+WafC2O8EjvArPmLdw7Ub929HO1z0qoreu4F
++rmge0G3PdLCqABBe9xahNIvAAwEKCQAAAAAAOgG/WIvSrKLZ6iDd1+5Q/krS9/ev
++w4mK9C9woHIiJnd7Q/C4fq8E0eTPRhsygTg12wV32REs+cD+euIgpYjIBRgWCgBI
++IiEF3W+hXKw10+8B0nLqjcnscrQSJ99fL71pYzBgBArOD3MFAmsrIggbFIAAAAAA
++BAAObWFudTIsMi41KzEuMTIsMiwyAhsMAAAc0gHIAE+R/aw6MATn/PWmFUWJCTzk
++kVDsXtyw9uRtgkrjPJu3vt4Z4w7j00/Ng4jLY5spwvXRjWMBoGAAAcUUsW+6WDpY
++DVcEVS3DYPg3SDMRBH2ZIwEa+j3trBGr6Mkx2vOcczTPz2E1ZnTz5xCoNJp+GchF
++GwA=
++-----END PGP PRIVATE KEY BLOCK-----
+diff --git b/tests/librepgp/zoe.pub.asc b/tests/librepgp/zoe.pub.asc
+new file mode 100644
+index 0000000..db551f0
+--- /dev/null
++++ b/tests/librepgp/zoe.pub.asc
+@@ -0,0 +1,30 @@
++-----BEGIN PGP PUBLIC KEY BLOCK-----
++
++mQERBWlbp8ABAAABBwgA0JwO8wF2kUyg6/VDXV1/JH/x9c3nPMoHmRb9wOpBfLpK
++vm/5Gy7RagIn4CEImpy/38ROISx4aHcrRSBRqAg60f61R0WXR03UgdlG/AiXO+OP
++fS+xsXWxRtmoGvu9uV0lGXCobyFo12dMFn+Al5AP85xJteqeKaMq0qnyHJXwireg
++5R47xmK+mi6ZP7+JwtWP4TRxYvor5v+LaP16+W+Fbb9bvCORhlIXTwRNIrMnDYT5
++pE3YqJhBVokHypRhRAXlOlMZvuXm6P8jJH5jL2rXsmBjoZ0+bk6Kg+7gJdTVofZm
++Bwplye3/20ugIxpKg2g8rOa2ZUVR1CoWVOiKJ5IyxwARAQABtBVab2UgPHpvZUBl
++eGFtcGxlLm9yZz6JAVMFEwEKAEciIQXvqyFW5/8riWy6MWOfgrpcJi9i0ZZcOoXm
++ZdoUozvgCAUCaVunwAIbAwULCQgHAgIiAgYVCgkICwIEFgIDAQIeBwIXgAAAWLYH
++/RAy0P7duLuhW4CjqHURedtOnV4qnKC61+K7Z7R4FTa5+QDo607B0exLlfi8cAJ3
++Rc8yfm2hNf06NY9nP7wZ77jlSChRZrCycKxSZow6YKzcW7ILIiJF2H+rD4I5Pn4S
++b4CYcoQTW7tzUWs78SRU5w99hkm0ah/IUIi17Gr3l4Fi7/LaSX/MVWTFm6U5Cifc
++WwD5yHuDXQo3R4PKdnEIuSb9AJGhwJWHLc3fVIQX6lFUJB2G4IPNyek5R4NzipP9
++yw5p3lDK7DwBjCYhTbXYyWdJo+SfuAiPwRiLKQ9sLSA2x7WJOmgYhW+nPyzl9FsW
++ts86lZaOoc0HS1GOqY99lXS5AREFaVunwAEAAAEHCACqJlTyItGO7C+cCV10YAa4
++cxOYP1ofrOXKhkwpmBR0H5vJEniW4nTRxUfe1RvUKPHjRVtp1A5/uPLLcIlwFlT7
++pxKfLDWYxk1VKEu079dDfo0t0N/jHwhvWZykvn1CAB3BybA/zV22GXu2AyuNCTO8
++DPEnYv07wtFmGcfY4By3+GP0mikPgik4KXdPy7ykSskEJ39CBmBKEw+fW777ChkJ
++/r/hSDv1YGNQBNbv9QayuR+RIVYwhQjhvwOYuSgJmz5fvQX69NQA1aZy9rkfH+4X
++8ZGo7AW6JMWMo8UYT+e28HwqAgeWE3worjdDA5g5wogvlG029xQpS5tcQJt20PBt
++ABEBAAGJATgFGAEKACwiIQXvqyFW5/8riWy6MWOfgrpcJi9i0ZZcOoXmZdoUozvg
++CAUCaVunwAIbDAAAWagH/1rxWZ1z6WJdiEGaJypNaLWPq4lTIYEuNC0lgECqvzrX
++/p3f/fmBzlmWaDbGc+RD8DqfBxBXQ+fEh4y3X2X3AEv1Fe7FuuEoTtVk3G3WWfvM
++k4ARFbDOAS+9Z3TyZDAvKLw2n8AS58K7pbIEBBstDUNPE6yPFiBJ9SXs4G9XAkBQ
++aHmgIJFdtggazt1UmtzIL1lR0HXrunnT3f4TUGVSzjG3RcD32urd2Rh30S589Ch7
++ekSmcE5YRwVQ3xE5ROFMr7ibRJvb9dZBpuI3/HOHJgmgxNfZaKMTVDtBcUlmZztr
++Dc6uUFlU4wl1HHoLJi1vL9g4ePGPp6XxxRmOd2BScmQ=
++=z2I/
++-----END PGP PUBLIC KEY BLOCK-----
+diff --git b/tests/librepgp/zoe.sec.asc b/tests/librepgp/zoe.sec.asc
+new file mode 100644
+index 0000000..3526264
+--- /dev/null
++++ b/tests/librepgp/zoe.sec.asc
+@@ -0,0 +1,59 @@
++-----BEGIN PGP PRIVATE KEY BLOCK-----
++
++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
++=Z8Ca
++-----END PGP PRIVATE KEY BLOCK-----
+diff --git b/tests/librepgp.rs b/tests/librepgp.rs
+new file mode 100644
+index 0000000..b0c3deb
+--- /dev/null
++++ b/tests/librepgp.rs
+@@ -0,0 +1,252 @@
++//! LibrePGP (draft-koch-librepgp-05), GnuPG's branch of OpenPGP: its version 5
++//! keys, and what is made with them.
++//!
++//! The keys in `librepgp/` are throwaway ones GnuPG 2.4.9 (Vera, Zoe) and
++//! 2.5.25 made; Walt's and Zoe's secret keys have the password "1234".
++//! `vera-ocb.sec.asc` is Vera's, locked with OCB by a Python script after the
++//! draft's section 5.5.3, as GnuPG doesn't write such keys.
++
++use pgp::{
++    composed::{Deserializable, SignedPublicKey, SignedSecretKey},
++    ser::Serialize,
++    types::{KeyDetails, KeyVersion, Password},
++};
++
++const PASSWORD: &str = "1234";
++/// The fingerprints of each key and its subkeys, as GnuPG shows them.
++const FINGERPRINTS: &[(&str, &[&str])] = &[
++    (
++        "vera",
++        &[
++            "778df7695a9f8aa9901efa8ac5cd4746e99f0317b8c4c02ea2085a999ee8e415",
++            "1cd891e18096de1aaddedc44e1573268b30c72c0f5ae2f271414f772f37a67f7",
++            "1d9e9d73aad0f9bc48c91e7c07a06d4fb0652984262f0b86e1476e7ff10383ca",
++        ],
++    ),
++    (
++        "walt",
++        &[
++            "ac26ec6647107911479fe49b336e50077a16a865212be6c65e7a32c6fc5b4f31",
++            "087fa8f8aa67d67b5244c0f5657a917a7796fd31a3dd9afa64e7e48d73c4f08d",
++        ],
++    ),
++    (
++        "xena",
++        &[
++            "d85706adb865ced922e5b82f80272594539ed8b7bb72ed51c05dd43eee54b6bd",
++            "9262da57a604368ee12d8557d809c749465d3889320b0e687e87903be4de7ce8",
++            "1bb7c2dadcb3787c67cc5e014f7736b35f17fa731f2f462cf9918bf7950ccc0d",
++            "1265ffaae1596d65b4990c5c956fcb19223256ebec7395c65ec5abb4ae703148",
++        ],
++    ),
++    (
++        "yuri",
++        &[
++            "2a8706ef6a79e0b615ed12975fd37967598a4353",
++            "97119b62265304fa9c0c13e0cdcf8e9f146d4580afbc5e61a45c6085b1ab225d",
++        ],
++    ),
++    (
++        "zoe",
++        &[
++            "efab2156e7ff2b896cba31639f82ba5c262f62d1965c3a85e665da14a33be008",
++            "858dc30559dcf021ca9af550cc8b55421433fce2eafed564ad23d0278e1649e4",
++        ],
++    ),
++];
++
++fn read(name: &str) -> String {
++    std::fs::read_to_string(format!("tests/librepgp/{name}.asc")).unwrap()
++}
++
++fn dearmored(name: &str) -> Vec<u8> {
++    let mut out = Vec::new();
++    let armored = read(name);
++    std::io::Read::read_to_end(&mut pgp::armor::Dearmor::new(armored.as_bytes()), &mut out)
++        .unwrap();
++    out
++}
++
++fn public(name: &str) -> SignedPublicKey {
++    SignedPublicKey::from_string(&read(&format!("{name}.pub")))
++        .unwrap()
++        .0
++}
++
++fn secret(name: &str) -> SignedSecretKey {
++    SignedSecretKey::from_string(&read(&format!("{name}.sec")))
++        .unwrap()
++        .0
++}
++
++fn unlock(key: &mut SignedSecretKey, password: &str) -> pgp::errors::Result<()> {
++    let password = Password::from(password);
++    key.primary_key.remove_password(&password)?;
++    for subkey in &mut key.secret_subkeys {
++        subkey.key.remove_password(&password)?;
++    }
++    Ok(())
++}
++
++#[test]
++fn version_5_keys_are_read_verified_and_written_as_they_were() {
++    for (name, fingerprints) in FINGERPRINTS {
++        let key = public(name);
++        key.verify_bindings().unwrap();
++        let mut found = vec![key.fingerprint()];
++        found.extend(key.public_subkeys.iter().map(|k| k.fingerprint()));
++        let found: Vec<_> = found.iter().map(|f| f.to_string()).collect();
++        assert_eq!(&found, fingerprints);
++        for subkey in &key.public_subkeys {
++            assert_eq!(subkey.version(), KeyVersion::V5);
++            // The first octets, where version 4 has the last.
++            let id = subkey.legacy_key_id().to_string();
++            assert!(subkey.fingerprint().to_string().starts_with(&id));
++        }
++
++        let bytes = key.to_bytes().unwrap();
++        assert!(bytes == dearmored(&format!("{name}.pub")), "{name}");
++
++        let secret = secret(name);
++        secret.verify_bindings().unwrap();
++        assert!(secret.to_public_key() == key);
++        let bytes = secret.to_bytes().unwrap();
++        assert!(bytes == dearmored(&format!("{name}.sec")), "{name}");
++        assert_eq!(bytes.len(), secret.write_len());
++    }
++}
++
++/// GnuPG keeps the leading zeros of a secret key (Ed25519's) and of a
++/// signature (Ed448's), which a multiprecision integer hasn't.
++#[test]
++fn leading_zeros_are_kept() {
++    for name in ["zeros-ed25519", "zeros-ed448"] {
++        let key = secret(name);
++        key.verify_bindings().unwrap();
++        assert!(key.to_bytes().unwrap() == dearmored(&format!("{name}.sec")));
++    }
++}
++
++#[test]
++fn locked_version_5_keys_open_with_their_password() {
++    for name in ["walt", "zoe", "vera-ocb"] {
++        let locked = secret(name);
++        assert!(locked.primary_key.secret_params().is_encrypted());
++        assert!(unlock(&mut locked.clone(), "wrong").is_err());
++        assert!(unlock(&mut locked.clone(), "").is_err());
++
++        let mut key = locked.clone();
++        unlock(&mut key, PASSWORD).unwrap();
++        assert!(!key.primary_key.secret_params().is_encrypted());
++        assert!(key.to_public_key() == locked.to_public_key());
++        // Stored unlocked and read again, it's the same key.
++        let bytes = key.to_bytes().unwrap();
++        let again = SignedSecretKey::from_bytes(&bytes[..]).unwrap();
++        assert_eq!(again.to_bytes().unwrap(), bytes);
++        assert!(again.primary_key.secret_params() == key.primary_key.secret_params());
++        again.verify_bindings().unwrap();
++        if name == "vera-ocb" {
++            assert_eq!(key.to_bytes().unwrap(), dearmored("vera.sec"));
++        }
++    }
++}
++
++/// The body of the packet `at` in `data` (old format, two-octet length), and
++/// where the next begins.
++fn body(data: &[u8], at: usize) -> (std::ops::Range<usize>, usize) {
++    let (start, len) = match data[at] & 3 {
++        0 => (at + 2, usize::from(data[at + 1])),
++        1 => (
++            at + 3,
++            usize::from(u16::from_be_bytes([data[at + 1], data[at + 2]])),
++        ),
++        _ => panic!("length type"),
++    };
++    (start..start + len, start + len)
++}
++
++#[test]
++fn a_version_5_key_is_no_other_version() {
++    let data = dearmored("vera.pub");
++    let (packet, _) = body(&data, 0);
++    for version in [2, 3, 4, 6, 7] {
++        let mut changed = data.clone();
++        changed[packet.start] = version;
++        if let Ok(key) = SignedPublicKey::from_bytes(&changed[..]) {
++            assert!(key.verify_bindings().is_err(), "{version}");
++            assert_ne!(key.fingerprint(), public("vera").fingerprint());
++        }
++    }
++    // The same key material in version 4 is another key, with another ID,
++    // whose signatures aren't these.
++    let mut v4 = data[packet.start..packet.start + 6].to_vec();
++    v4[0] = 4;
++    v4.extend_from_slice(&data[packet.start + 10..packet.end]);
++    let mut changed = vec![0x98, v4.len() as u8];
++    changed.extend(v4);
++    changed.extend_from_slice(&data[packet.end..]);
++    let key = SignedPublicKey::from_bytes(&changed[..]).unwrap();
++    assert_eq!(key.version(), KeyVersion::V4);
++    assert_eq!(key.public_params(), public("vera").public_params());
++    assert_ne!(key.legacy_key_id(), public("vera").legacy_key_id());
++    assert!(key.verify_bindings().is_err());
++}
++
++/// Every octet changed, and every length cut to: an error or a key whose
++/// signatures don't check out, never a panic.
++#[test]
++fn damaged_version_5_keys_dont_pass() {
++    for (name, _) in FINGERPRINTS {
++        let whole = dearmored(&format!("{name}.pub"));
++        let original = public(name);
++        for at in 0..whole.len() {
++            for flip in [0x01, 0x80, 0xff] {
++                let mut damaged = whole.clone();
++                damaged[at] ^= flip;
++                let Ok(key) = SignedPublicKey::from_bytes(&damaged[..]) else {
++                    continue;
++                };
++                // What isn't signed may change: how packets are framed, and
++                // hints beside a signature. A user id or subkey may be gone.
++                if key.verify_bindings().is_ok() {
++                    assert_eq!(key.primary_key, original.primary_key);
++                    for user in &key.details.users {
++                        assert!(original.details.users.iter().any(|u| u.id == user.id));
++                    }
++                    for sub in &key.public_subkeys {
++                        assert!(original.public_subkeys.iter().any(|s| s.key == sub.key));
++                    }
++                }
++            }
++            let _ = SignedPublicKey::from_bytes(&whole[..at]);
++        }
++
++        let whole = dearmored(&format!("{name}.sec"));
++        for at in 0..whole.len() {
++            let mut damaged = whole.clone();
++            damaged[at] ^= 0x81;
++            for data in [&damaged[..], &whole[..at]] {
++                if let Ok(key) = SignedSecretKey::from_bytes(data) {
++                    let _ = key.to_bytes();
++                }
++            }
++        }
++    }
++}
++
++/// Locked with OCB, neither the secret nor what it belongs to can change.
++#[test]
++fn damaged_ocb_protection_doesnt_open() {
++    let whole = dearmored("vera-ocb.sec");
++    let (packet, _) = body(&whole, 0);
++    for at in packet {
++        let mut damaged = whole.clone();
++        damaged[at] ^= 1;
++        if let Ok(mut key) = SignedSecretKey::from_bytes(&damaged[..]) {
++            assert!(
++                key.primary_key.remove_password(&PASSWORD.into()).is_err(),
++                "{at}"
++            );
++        }
++    }
++}

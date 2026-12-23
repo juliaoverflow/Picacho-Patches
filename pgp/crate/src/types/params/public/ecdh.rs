@@ -14,7 +14,7 @@ use crate::{
     errors::{Result, bail, ensure_eq, format_err, unsupported_err},
     parsing_reader::BufReadParsing,
     ser::Serialize,
-    types::Mpi,
+    types::{Mpi, params::librepgp},
 };
 
 /// ECDH KDF type
@@ -97,6 +97,12 @@ pub enum EcdhPublicParamsCurve {
     },
     #[cfg_attr(test, proptest(skip))]
     Brainpool512 { p: Mpi },
+    /// Curve25519 under its short OID, in version 5 keys only (LibrePGP)
+    #[cfg_attr(test, proptest(skip))]
+    Curve25519 { p: x25519_dalek::PublicKey },
+    /// In version 5 keys only (LibrePGP)
+    #[cfg_attr(test, proptest(skip))]
+    X448 { p: x448::PublicKey },
 
     /// Public parameters for a curve that we don't know about (which might not use Mpi representation).
     #[cfg_attr(test, proptest(skip))]
@@ -118,6 +124,8 @@ impl EcdhPublicParamsCurve {
             EcdhPublicParamsCurve::Brainpool256 { .. } => ECCCurve::BrainpoolP256r1,
             EcdhPublicParamsCurve::Brainpool384 { .. } => ECCCurve::BrainpoolP384r1,
             EcdhPublicParamsCurve::Brainpool512 { .. } => ECCCurve::BrainpoolP512r1,
+            EcdhPublicParamsCurve::Curve25519 { .. } => librepgp::CURVE25519,
+            EcdhPublicParamsCurve::X448 { .. } => librepgp::X448,
             EcdhPublicParamsCurve::Unsupported { curve, .. } => curve.clone(),
         }
     }
@@ -126,7 +134,9 @@ impl EcdhPublicParamsCurve {
         let mut sum = 1 + self.curve().oid().len(); // oid len + oid
 
         match self {
-            EcdhPublicParamsCurve::Curve25519Legacy { p, .. } => {
+            EcdhPublicParamsCurve::X448 { .. } => sum += 2 + 56,
+            EcdhPublicParamsCurve::Curve25519Legacy { p, .. }
+            | EcdhPublicParamsCurve::Curve25519 { p } => {
                 let mut mpi = Vec::with_capacity(33);
                 mpi.push(0x40);
                 mpi.extend_from_slice(p.as_bytes());
@@ -172,7 +182,11 @@ impl Serialize for EcdhPublicParams {
         writer.write_all(&oid)?;
 
         match &self.curve_params {
-            EcdhPublicParamsCurve::Curve25519Legacy { p } => {
+            EcdhPublicParamsCurve::X448 { p } => {
+                librepgp::sos(p.as_bytes()).to_writer(writer)?;
+            }
+            EcdhPublicParamsCurve::Curve25519Legacy { p }
+            | EcdhPublicParamsCurve::Curve25519 { p } => {
                 let mut mpi = Vec::with_capacity(33);
                 mpi.push(0x40);
                 mpi.extend_from_slice(p.as_bytes());

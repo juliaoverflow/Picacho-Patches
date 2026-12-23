@@ -22,7 +22,7 @@ use crate::{
     types::{
         EddsaLegacyPublicParams, EncryptionKey, EskType, Fingerprint, Imprint, KeyDetails, KeyId,
         KeyVersion, Mpi, Password, PkeskBytes, PublicParams, SignatureBytes, SigningKey, Tag,
-        Timestamp, VerifyingKey, ecdh::EcdhPublicParamsCurve,
+        Timestamp, VerifyingKey, ecdh::EcdhPublicParamsCurve, pad_key,
     },
 };
 
@@ -325,7 +325,8 @@ impl PubKeyInner {
         // Implementations MUST NOT accept [..] version 6 key material using the deprecated OIDs."
         //
         // See https://www.rfc-editor.org/rfc/rfc9580.html#section-9.2-6
-        if version != KeyVersion::V4 {
+        // (Version 5 is LibrePGP's, which uses them.)
+        if version != KeyVersion::V4 && version != KeyVersion::V5 {
             if let PublicParams::ECDH(ecdh) = &public_params
                 && matches!(
                     ecdh.curve_params,
@@ -437,7 +438,7 @@ impl PubKeyInner {
         self.created_at.to_writer(writer)?;
         writer.write_u8(self.algorithm.into())?;
 
-        if self.version == KeyVersion::V6 {
+        if matches!(self.version, KeyVersion::V5 | KeyVersion::V6) {
             writer.write_u32::<BigEndian>(self.public_params.write_len().try_into()?)?;
         }
 
@@ -449,7 +450,7 @@ impl PubKeyInner {
     fn writer_len_v4_v6(&self) -> usize {
         let mut sum = 4 + 1;
 
-        if self.version == KeyVersion::V6 {
+        if matches!(self.version, KeyVersion::V5 | KeyVersion::V6) {
             sum += 4;
         }
         sum += self.public_params.write_len();
@@ -690,8 +691,7 @@ impl crate::ser::Serialize for PubKeyInner {
 
         match self.version {
             KeyVersion::V2 | KeyVersion::V3 => self.to_writer_v2_v3(writer),
-            KeyVersion::V4 | KeyVersion::V6 => self.to_writer_v4_v6(writer),
-            KeyVersion::V5 => unimplemented_err!("V5 keys"),
+            KeyVersion::V4 | KeyVersion::V5 | KeyVersion::V6 => self.to_writer_v4_v6(writer),
             KeyVersion::Other(v) => {
                 unimplemented_err!("Unsupported key version {}", v)
             }
@@ -702,8 +702,7 @@ impl crate::ser::Serialize for PubKeyInner {
         let mut sum = 1;
         sum += match self.version {
             KeyVersion::V2 | KeyVersion::V3 => self.writer_len_v2_v3(),
-            KeyVersion::V4 | KeyVersion::V6 => self.writer_len_v4_v6(),
-            KeyVersion::V5 => panic!("V5 keys"),
+            KeyVersion::V4 | KeyVersion::V5 | KeyVersion::V6 => self.writer_len_v4_v6(),
             KeyVersion::Other(v) => {
                 panic!("Unsupported key version {v}")
             }
@@ -758,7 +757,17 @@ impl PubKeyInner {
 
                 Ok(hasher.finalize())
             }
-            KeyVersion::V5 => unsupported_err!("Imprint for V5 keys"),
+            KeyVersion::V5 => {
+                // The packet as `serialize_for_hashing` frames it.
+                let mut packet = Vec::with_capacity(self.write_len());
+                self.to_writer(&mut packet)?;
+
+                hasher.update([0x9A]);
+                hasher.update(u32::try_from(packet.len())?.to_be_bytes());
+                hasher.update(&packet);
+
+                Ok(hasher.finalize())
+            }
             KeyVersion::V6 => {
                 // a.1) 0x9B (1 octet)
                 hasher.update([0x9B]);
@@ -816,7 +825,11 @@ impl KeyDetails for PubKeyInner {
                     .expect("failure is not an option")
                     .into(),
             ),
-            KeyVersion::V5 => unimplemented!("V5 keys"),
+            KeyVersion::V5 => Fingerprint::V5(
+                self.imprint::<Sha256>()
+                    .expect("failure is not an option")
+                    .into(),
+            ),
             KeyVersion::V6 => Fingerprint::V6(
                 self.imprint::<Sha256>()
                     .expect("failure is not an option")
@@ -850,8 +863,7 @@ impl KeyDetails for PubKeyInner {
                 let raw: [u8; 8] = f.as_bytes().last_chunk().copied().unwrap_or_default();
                 raw.into()
             }
-            KeyVersion::V5 => unimplemented!("V5 keys"),
-            KeyVersion::V6 => {
+            KeyVersion::V5 | KeyVersion::V6 => {
                 // High 64 bits
                 let f = self.fingerprint();
                 let raw: [u8; 8] = f.as_bytes().first_chunk().copied().unwrap_or_default();
@@ -911,6 +923,16 @@ impl VerifyingKey for PubKeyInner {
                         sig_bytes.extend_from_slice(s);
 
                         crypto::ed25519::verify(key, hash, hashed, &sig_bytes)
+                    }
+                    EddsaLegacyPublicParams::Ed448 { key } => {
+                        let sig: &[Mpi] = sig.try_into()?;
+
+                        let [r, s] = sig else {
+                            bail!("invalid signature: expected 2 values, got {}", sig.len());
+                        };
+                        let sig = [pad_key::<57>(r.as_ref())?, pad_key::<57>(s.as_ref())?];
+
+                        crypto::ed448::verify(key, hash, hashed, sig.as_flattened())
                     }
                     EddsaLegacyPublicParams::Unsupported { curve, .. } => {
                         unsupported_err!("curve {:?} for EdDSA", curve.to_string());
@@ -972,6 +994,8 @@ impl VerifyingKey for PubKeyInner {
             }
             PublicParams::ECDH(ecdh) => match &ecdh.curve_params {
                 EcdhPublicParamsCurve::Curve25519Legacy { .. }
+                | EcdhPublicParamsCurve::Curve25519 { .. }
+                | EcdhPublicParamsCurve::X448 { .. }
                 | EcdhPublicParamsCurve::P256 { .. }
                 | EcdhPublicParamsCurve::P384 { .. }
                 | EcdhPublicParamsCurve::P521 { .. } => {

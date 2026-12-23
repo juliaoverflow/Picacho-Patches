@@ -8,7 +8,7 @@ use crate::{
     errors::{Result, ensure_eq, format_err},
     parsing_reader::BufReadParsing,
     ser::Serialize,
-    types::Mpi,
+    types::{Mpi, params::librepgp},
 };
 
 /// Raw EdDSA public key material
@@ -19,6 +19,9 @@ pub enum EddsaLegacyPublicParams {
         #[cfg_attr(test, proptest(strategy = "tests::ed25519_pub_gen()"))]
         key: ed25519_dalek::VerifyingKey,
     },
+    /// In version 5 keys only (LibrePGP)
+    #[cfg_attr(test, proptest(skip))]
+    Ed448 { key: ed448_goldilocks::VerifyingKey },
     #[cfg_attr(test, proptest(skip))]
     Unsupported {
         curve: ECCCurve,
@@ -67,6 +70,7 @@ impl EddsaLegacyPublicParams {
     pub fn curve(&self) -> ECCCurve {
         match self {
             Self::Ed25519 { .. } => ECCCurve::Ed25519Legacy,
+            Self::Ed448 { .. } => librepgp::ED448,
             Self::Unsupported { curve, .. } => curve.clone(),
         }
     }
@@ -84,6 +88,12 @@ impl Serialize for EddsaLegacyPublicParams {
                 mpi.extend_from_slice(key.as_bytes());
                 let mpi = Mpi::from_slice(&mpi);
                 mpi.to_writer(writer)?;
+            }
+            Self::Ed448 { key } => {
+                let oid = librepgp::ED448.oid();
+                writer.write_u8(oid.len().try_into()?)?;
+                writer.write_all(&oid)?;
+                librepgp::sos(key.as_bytes()).to_writer(writer)?;
             }
             Self::Unsupported { curve, opaque } => {
                 let oid = curve.oid();
@@ -109,6 +119,7 @@ impl Serialize for EddsaLegacyPublicParams {
                 let mpi = Mpi::from_slice(&mpi);
                 sum += mpi.write_len();
             }
+            Self::Ed448 { .. } => sum += 1 + 3 + 2 + 57,
             Self::Unsupported { curve, opaque } => {
                 let oid = curve.oid();
                 sum += 1;

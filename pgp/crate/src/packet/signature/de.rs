@@ -18,7 +18,7 @@ use crate::{
     ser::Serialize,
     types::{
         CompressionAlgorithm, ExpirationDuration, Fingerprint, KeyId, KeyVersion, Mpi,
-        PacketHeaderVersion, PacketLength, RevocationKey, SignatureBytes, Tag,
+        PacketHeaderVersion, PacketLength, RevocationKey, SignatureBytes, Tag, librepgp,
     },
 };
 
@@ -42,6 +42,15 @@ impl Signature {
         let signature = match version {
             SignatureVersion::V2 | SignatureVersion::V3 => v3_parser(packet_header, version, i)?,
             SignatureVersion::V4 => v4_parser(packet_header, version, i, is_embedded)?,
+            SignatureVersion::V5 => {
+                // One that can't be read stays a signature of an unknown version.
+                let rest = i.rest()?.freeze();
+                let mut body = &rest[..];
+                match v4_parser(packet_header, version, &mut body, is_embedded) {
+                    Ok(signature) if body.is_empty() => signature,
+                    _ => Signature::unknown(packet_header, version, rest),
+                }
+            }
             SignatureVersion::V6 => v6_parser(packet_header, i, is_embedded)?,
             _ => {
                 let rest = i.rest()?.freeze();
@@ -105,7 +114,7 @@ fn v3_parser<B: BufRead>(
     }
 }
 
-/// Parse a v4 signature packet
+/// Parse a v4 (or LibrePGP's v5) signature packet
 /// Ref: https://www.rfc-editor.org/rfc/rfc9580.html#name-versions-4-and-6-signature-
 fn v4_parser<B: BufRead>(
     packet_header: PacketHeader,
@@ -113,8 +122,6 @@ fn v4_parser<B: BufRead>(
     mut i: B,
     is_embedded: bool,
 ) -> Result<Signature> {
-    debug_assert_eq!(version, SignatureVersion::V4);
-
     // One-octet signature type.
     let typ = i.read_u8().map(SignatureType::from)?;
 
@@ -158,6 +165,19 @@ fn v4_parser<B: BufRead>(
     let ls_hash = i.read_arr::<2>()?;
 
     // The SignatureBytes comprising the signature.
+    if version == SignatureVersion::V5 {
+        let sig = v5_signature(&pub_alg, i)?;
+        return Ok(Signature::v5(
+            packet_header,
+            typ,
+            pub_alg,
+            hash_alg,
+            ls_hash,
+            sig,
+            hsub,
+            usub,
+        ));
+    }
     let sig = actual_signature(&pub_alg, i)?;
     debug!("signature data {sig:?}");
 
@@ -422,6 +442,17 @@ fn actual_signature<B: BufRead>(typ: &PublicKeyAlgorithm, mut i: B) -> Result<Si
             Ok(SignatureBytes::Native(rest))
         }
     }
+}
+
+/// In version 5 signatures EdDSA's values keep their leading zeros, which an embedded signature's
+/// length counts.
+fn v5_signature<B: BufRead>(typ: &PublicKeyAlgorithm, mut i: B) -> Result<SignatureBytes> {
+    if typ == &PublicKeyAlgorithm::EdDSALegacy {
+        let r = librepgp::read_sos(&mut i)?;
+        let s = librepgp::read_sos(&mut i)?;
+        return Ok(SignatureBytes::Mpis(vec![r, s]));
+    }
+    actual_signature(typ, i)
 }
 
 /// Parse a Signature Creation Time subpacket

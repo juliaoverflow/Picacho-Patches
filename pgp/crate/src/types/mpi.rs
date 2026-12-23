@@ -27,7 +27,8 @@ impl Mpi {
     /// Wraps the given bytes as an MPI, must be normalized before
     /// Avoid if possible.
     ///
-    /// Only used internally to handle reversed Curve 25519 "Mpis".
+    /// Only used internally to handle reversed Curve 25519 "Mpis", and LibrePGP's octet strings,
+    /// which keep their leading zeros and count them (see `bit_size`).
     pub(crate) fn from_raw(bytes: Bytes) -> Self {
         Mpi(bytes)
     }
@@ -77,6 +78,7 @@ impl Mpi {
 #[inline]
 fn bit_size(val: &[u8]) -> usize {
     match val.first() {
+        Some(0) => val.len() * 8,
         Some(first) => (val.len() * 8) - first.leading_zeros() as usize,
         None => 0,
     }

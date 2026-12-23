@@ -116,6 +116,10 @@ impl EncryptedSecretParams {
             }
         }
 
+        if pub_key.version() == KeyVersion::V5 {
+            return librepgp::unlock_v5(self, &pw.read(), pub_key, secret_tag);
+        }
+
         // We're willing to unlock.
 
         let alg = pub_key.algorithm();

@@ -69,7 +69,7 @@ pub struct Signature {
 
 #[derive(Clone, PartialEq, Eq, derive_more::Debug)]
 pub(crate) enum InnerSignature {
-    /// V2, V3, V4 and V6
+    /// V2, V3, V4, V5 and V6
     Known {
         config: SignatureConfig,
         #[debug("{}", hex::encode(signed_hash_value))]
@@ -182,6 +182,35 @@ impl Signature {
         }
     }
 
+    /// Constructor for LibrePGP's v5 signature packet, which only its v5 keys make.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn v5(
+        packet_header: PacketHeader,
+        typ: SignatureType,
+        pub_alg: PublicKeyAlgorithm,
+        hash_alg: HashAlgorithm,
+        signed_hash_value: [u8; 2],
+        signature: SignatureBytes,
+        hashed_subpackets: Vec<Subpacket>,
+        unhashed_subpackets: Vec<Subpacket>,
+    ) -> Self {
+        Signature {
+            packet_header,
+            inner: InnerSignature::Known {
+                config: SignatureConfig {
+                    typ,
+                    pub_alg,
+                    hash_alg,
+                    hashed_subpackets,
+                    unhashed_subpackets,
+                    version_specific: SignatureVersionSpecific::V5,
+                },
+                signed_hash_value,
+                signature,
+            },
+        }
+    }
+
     /// Constructor for an OpenPGP v6 signature packet.
     ///
     /// OpenPGP v6 signatures are specified in RFC 9580 and only used with OpenPGP v6 keys.
@@ -241,7 +270,7 @@ impl Signature {
                 sum += signature.write_len();
                 sum
             }
-            SignatureVersion::V4 | SignatureVersion::V6 => {
+            SignatureVersion::V4 | SignatureVersion::V5 | SignatureVersion::V6 => {
                 let mut sum = 1;
                 sum += config.write_len_v4_v6();
                 sum += 2; // signed hash value
@@ -251,9 +280,6 @@ impl Signature {
                 }
                 sum += signature.write_len();
                 sum
-            }
-            SignatureVersion::V5 => {
-                unsupported_err!("crate V5 signature")
             }
             SignatureVersion::Other(version) => unsupported_err!("signature version {}", version),
         };
@@ -435,6 +461,13 @@ impl Signature {
             );
         }
 
+        // LibrePGP links version 5 keys and signatures the same way.
+        ensure_eq!(
+            config.version() == SignatureVersion::V5,
+            key.version() == KeyVersion::V5,
+            "only a v5 key may make a v5 signature, and no other"
+        );
+
         Ok(())
     }
 
@@ -612,7 +645,6 @@ impl Signature {
 
         // the key of the signee
         {
-            // TODO: this is different for V5
             serialize_for_hashing(signee, &mut hasher)?;
         }
 
@@ -624,7 +656,7 @@ impl Signature {
                 SignatureVersion::V2 | SignatureVersion::V3 => {
                     // Nothing to do
                 }
-                SignatureVersion::V4 | SignatureVersion::V6 => {
+                SignatureVersion::V4 | SignatureVersion::V5 | SignatureVersion::V6 => {
                     let prefix = match tag {
                         Tag::UserId => 0xB4,
                         Tag::UserAttribute => 0xD1,
@@ -636,9 +668,6 @@ impl Signature {
 
                     // prefixes
                     hasher.update(&prefix_buf);
-                }
-                SignatureVersion::V5 => {
-                    bail!("v5 signature unsupported tpc")
                 }
                 SignatureVersion::Other(version) => {
                     bail!("unsupported signature version: {:?}", version)
@@ -1745,6 +1774,11 @@ pub(super) fn serialize_for_hashing<K: KeyDetails + Serialize>(
             // then octet 0x9B, followed by a four-octet length of the key,
             // and then the body of the key packet.
             writer.write_u8(0x9b)?;
+            writer.write_u32::<BigEndian>(key_len.try_into()?)?;
+        }
+
+        KeyVersion::V5 => {
+            writer.write_u8(0x9a)?;
             writer.write_u32::<BigEndian>(key_len.try_into()?)?;
         }
 

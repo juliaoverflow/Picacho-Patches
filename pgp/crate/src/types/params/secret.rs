@@ -35,6 +35,9 @@ impl SecretParams {
         alg: PublicKeyAlgorithm,
         params: &PublicParams,
     ) -> Result<Self> {
+        if key_ver == KeyVersion::V5 {
+            return librepgp::read_v5_secret(alg, params, data);
+        }
         let params = parse_secret_fields(key_ver, alg, params, data)?;
 
         // Version 6 secret keys may only use "S2K Usage" 0, 253 or 254
@@ -70,6 +73,9 @@ impl SecretParams {
     }
 
     pub fn to_writer<W: io::Write>(&self, writer: &mut W, version: KeyVersion) -> Result<()> {
+        if version == KeyVersion::V5 {
+            return librepgp::write_v5_secret(self, writer);
+        }
         match self {
             SecretParams::Plain(k) => {
                 writer.write_all(&[k.string_to_key_id()])?;
@@ -80,6 +86,9 @@ impl SecretParams {
     }
 
     pub fn write_len(&self, version: KeyVersion) -> usize {
+        if version == KeyVersion::V5 {
+            return librepgp::v5_secret_len(self);
+        }
         match self {
             SecretParams::Plain(k) => {
                 let mut sum = 1; // s2k usage unprotected

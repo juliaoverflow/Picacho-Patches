@@ -273,9 +273,11 @@ where
 
     // Every subkey for a version 4 primary key MUST be a version 4 subkey.
     // (See https://www.rfc-editor.org/rfc/rfc9580.html#section-10.1.3)
-    if primary_key.version() == KeyVersion::V4 {
+    // GnuPG puts LibrePGP's version 5 subkeys there too, and mixes the two under its version 5
+    // primary keys.
+    if matches!(primary_key.version(), KeyVersion::V4 | KeyVersion::V5) {
         for sub in &public_subkey_container {
-            if sub.version() != KeyVersion::V4 {
+            if !matches!(sub.version(), KeyVersion::V4 | KeyVersion::V5) {
                 return Some(Err(format_err!(
                     "Illegal public subkey {:?} in v4 key",
                     sub.version()
@@ -283,7 +285,7 @@ where
             }
         }
         for sub in &secret_subkey_container {
-            if sub.version() != KeyVersion::V4 {
+            if !matches!(sub.version(), KeyVersion::V4 | KeyVersion::V5) {
                 return Some(Err(format_err!(
                     "Illegal secret subkey {:?} in v4 key",
                     sub.version()

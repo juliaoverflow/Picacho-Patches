@@ -4,7 +4,7 @@ use byteorder::{BigEndian, WriteBytesExt};
 use log::debug;
 
 use crate::{
-    errors::{Result, bail, ensure_eq, unimplemented_err, unsupported_err},
+    errors::{Result, bail, ensure_eq, unimplemented_err},
     packet::{
         SignatureVersionSpecific, Subpacket, SubpacketData, SubpacketType,
         signature::{SignatureConfig, types::*},
@@ -30,7 +30,7 @@ impl Serialize for Signature {
                     // the actual cryptographic signature
                     signature.to_writer(writer)?;
                 }
-                SignatureVersion::V4 | SignatureVersion::V6 => {
+                SignatureVersion::V4 | SignatureVersion::V5 | SignatureVersion::V6 => {
                     config.to_writer_v4_v6(writer)?;
 
                     // signed hash value
@@ -45,9 +45,6 @@ impl Serialize for Signature {
 
                     // the actual cryptographic signature
                     signature.to_writer(writer)?;
-                }
-                SignatureVersion::V5 => {
-                    unsupported_err!("crate V5 signature")
                 }
                 _ => unreachable!(),
             },
@@ -71,7 +68,7 @@ impl Serialize for Signature {
                     sum += signed_hash_value.len();
                     sum += signature.write_len();
                 }
-                SignatureVersion::V4 | SignatureVersion::V6 => {
+                SignatureVersion::V4 | SignatureVersion::V5 | SignatureVersion::V6 => {
                     sum += config.write_len_v4_v6();
                     sum += signed_hash_value.len();
 
@@ -82,7 +79,6 @@ impl Serialize for Signature {
 
                     sum += signature.write_len();
                 }
-                SignatureVersion::V5 => panic!("v5 signature unsupported writer"),
                 _ => unreachable!(),
             },
             InnerSignature::Unknown { data, .. } => {
@@ -391,7 +387,9 @@ impl SignatureConfig {
         // hashed subpackets
         let hashed_sub_len = self.hashed_subpackets.write_len();
         match self.version() {
-            SignatureVersion::V4 => writer.write_u16::<BigEndian>(hashed_sub_len.try_into()?)?,
+            SignatureVersion::V4 | SignatureVersion::V5 => {
+                writer.write_u16::<BigEndian>(hashed_sub_len.try_into()?)?
+            }
             SignatureVersion::V6 => writer.write_u32::<BigEndian>(hashed_sub_len.try_into()?)?,
             v => unimplemented_err!("signature version {:?}", v),
         }
@@ -404,7 +402,9 @@ impl SignatureConfig {
         let unhashed_sub_len = self.unhashed_subpackets.write_len();
 
         match self.version() {
-            SignatureVersion::V4 => writer.write_u16::<BigEndian>(unhashed_sub_len.try_into()?)?,
+            SignatureVersion::V4 | SignatureVersion::V5 => {
+                writer.write_u16::<BigEndian>(unhashed_sub_len.try_into()?)?
+            }
             SignatureVersion::V6 => writer.write_u32::<BigEndian>(unhashed_sub_len.try_into()?)?,
             v => unimplemented_err!("signature version {:?}", v),
         }
@@ -423,7 +423,7 @@ impl SignatureConfig {
         sum += self.hashed_subpackets.write_len();
 
         match self.version() {
-            SignatureVersion::V4 => {
+            SignatureVersion::V4 | SignatureVersion::V5 => {
                 sum += 2;
             }
             SignatureVersion::V6 => {
@@ -435,7 +435,7 @@ impl SignatureConfig {
         // unhashed subpackets
         sum += self.unhashed_subpackets.write_len();
         match self.version() {
-            SignatureVersion::V4 => {
+            SignatureVersion::V4 | SignatureVersion::V5 => {
                 sum += 2;
             }
             SignatureVersion::V6 => {

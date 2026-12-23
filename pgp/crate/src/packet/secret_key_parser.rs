@@ -6,7 +6,7 @@ use crate::{
     crypto::public_key::PublicKeyAlgorithm,
     errors::{Result, ensure, unsupported_err},
     parsing_reader::BufReadParsing,
-    types::{KeyVersion, PublicParams, SecretParams, Timestamp},
+    types::{KeyVersion, PublicParams, SecretParams, Timestamp, librepgp},
 };
 
 /// Parse the whole private key, both public and private fields.
@@ -53,6 +53,14 @@ fn private_key_parser_v4_v6<B: BufRead>(
     let created_at = i.read_timestamp()?;
 
     let alg = i.read_u8().map(PublicKeyAlgorithm::from)?;
+
+    if *key_ver == KeyVersion::V5 {
+        let len = i.read_be_u32()?;
+        let data = i.take_bytes(len.try_into()?)?;
+        let public = librepgp::read_v5_public(alg, &data)?;
+        let secret = SecretParams::from_slice(&i.rest()?, *key_ver, alg, &public)?;
+        return Ok((*key_ver, alg, created_at, None, public, secret));
+    }
 
     let pub_len = if *key_ver == KeyVersion::V6 {
         // "scalar octet count for the following public key material" -> pass on for checking
@@ -102,8 +110,8 @@ pub(crate) fn parse<B: BufRead>(
     let key_ver = i.read_u8().map(KeyVersion::from)?;
     let key = match key_ver {
         KeyVersion::V2 | KeyVersion::V3 => private_key_parser_v2_v3(&key_ver, i)?,
-        KeyVersion::V4 | KeyVersion::V6 => private_key_parser_v4_v6(&key_ver, i)?,
-        KeyVersion::V5 | KeyVersion::Other(_) => {
+        KeyVersion::V4 | KeyVersion::V5 | KeyVersion::V6 => private_key_parser_v4_v6(&key_ver, i)?,
+        KeyVersion::Other(_) => {
             unsupported_err!("key version {:?}", key_ver);
         }
     };

@@ -75,6 +75,8 @@ pub enum SignatureVersionSpecific {
         issuer_key_id: KeyId,
     },
     V4,
+    /// LibrePGP's, made by version 5 keys
+    V5,
     V6 {
         #[debug("{}", hex::encode(salt))]
         salt: Vec<u8>,
@@ -87,6 +89,7 @@ impl From<&SignatureVersionSpecific> for SignatureVersion {
             SignatureVersionSpecific::V2 { .. } => SignatureVersion::V2,
             SignatureVersionSpecific::V3 { .. } => SignatureVersion::V3,
             SignatureVersionSpecific::V4 => SignatureVersion::V4,
+            SignatureVersionSpecific::V5 => SignatureVersion::V5,
             SignatureVersionSpecific::V6 { .. } => SignatureVersion::V6,
         }
     }
@@ -505,7 +508,7 @@ impl SignatureConfig {
                 // no trailer
                 Ok(0)
             }
-            SignatureVersion::V4 | SignatureVersion::V6 => {
+            SignatureVersion::V4 | SignatureVersion::V5 | SignatureVersion::V6 => {
                 // TODO: reduce duplication with serialization code
 
                 let mut res = vec![
@@ -547,6 +550,7 @@ impl SignatureConfig {
                         match (self.version(), fp.version()) {
                             (SignatureVersion::V6, Some(KeyVersion::V6)) => {}
                             (SignatureVersion::V4, Some(KeyVersion::V4)) => {}
+                            (SignatureVersion::V5, Some(KeyVersion::V5)) => {}
                             _ => bail!(
                                 "IntendedRecipientFingerprint {:?} doesn't match signature version {:?}",
                                 fp,
@@ -558,10 +562,10 @@ impl SignatureConfig {
                     packet.to_writer(&mut hashed_subpackets)?;
                 }
 
-                // append hashed area length, as u16 for v4, and u32 for v6
-                if self.version() == SignatureVersion::V4 {
+                // append hashed area length, as u16 for v4 and v5, and u32 for v6
+                if self.version() != SignatureVersion::V6 {
                     res.extend(u16::try_from(hashed_subpackets.len())?.to_be_bytes());
-                } else if self.version() == SignatureVersion::V6 {
+                } else {
                     res.extend(u32::try_from(hashed_subpackets.len())?.to_be_bytes());
                 }
 
@@ -570,9 +574,6 @@ impl SignatureConfig {
                 hasher.update(&res);
 
                 Ok(res.len())
-            }
-            SignatureVersion::V5 => {
-                bail!("v5 signature unsupported hash data")
             }
             SignatureVersion::Other(version) => {
                 bail!("unsupported signature version {}", version)
@@ -634,7 +635,13 @@ impl SignatureConfig {
                 Ok(trailer)
             }
             SignatureVersion::V5 => {
-                bail!("v5 signature unsupported")
+                ensure!(
+                    !matches!(self.typ, SignatureType::Binary | SignatureType::Text),
+                    "v5 signature over a document"
+                );
+                let mut trailer = vec![self.version().into(), 0xFF];
+                trailer.extend_from_slice(&u64::try_from(len)?.to_be_bytes());
+                Ok(trailer)
             }
             SignatureVersion::Other(version) => {
                 bail!("unsupported signature version {}", version)
