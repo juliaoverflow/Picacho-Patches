@@ -1,0 +1,11 @@
+[package]
+name = "librepgp-interop"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+pgp = { path = "../crate", features = ["pqc"] }
+rand = "0.10"
+
+[workspace]

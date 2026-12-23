@@ -74,7 +74,8 @@ GnuPG makes keys of its own OpenPGP branch, LibrePGP
 which rPGP declines to support): always for X448, Ed448 and Kyber, and for
 other algorithms when asked to. These patches read and use them; they make
 none, and sign nothing with them. What only LibrePGP has is in files of its
-own.
+own. [LIBREPGP.md](LIBREPGP.md) is a guide for reviewing them: no independent
+review has been completed yet.
 
 This one reads and writes version 5 key packets, public and secret
 (`src/types/params/librepgp.rs`: the counts around the secret key, OCB
@@ -135,8 +136,8 @@ AES-256 for the 384-bit curves, as GnuPG has it) and Kyber, both in version 3
 PKESKs before the usual SEIPD version 1, which GnuPG reads. Never in version 6
 PKESKs. There is no encryption in GnuPG's OCB packet.
 
-GnuPG 2.5.25 decrypted 1,200 messages made this way to X448 and Kyber keys,
-and 2.4.9 those without Kyber.
+GnuPG 2.5.25 decrypted 1,200 messages made this way, and 2.4.9 those without
+Kyber (`librepgp-interop/run.sh`).
 
 ## Tests
 
