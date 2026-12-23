@@ -687,7 +687,16 @@ pub fn encrypt<R: CryptoRng + ?Sized>(
     );
 
     let (encoded_public, shared_secret, hash, alg_sym) = match &params.curve_params {
-        EcdhPublicParamsCurve::Curve25519Legacy { p } => {
+        EcdhPublicParamsCurve::X448 { p } => {
+            let our_secret = x448::StaticSecret::random_from_rng(rng);
+            (
+                x448::PublicKey::from(&our_secret).as_bytes().to_vec(),
+                our_secret.diffie_hellman(p).as_bytes().to_vec(),
+                params.hash,
+                params.alg_sym,
+            )
+        }
+        EcdhPublicParamsCurve::Curve25519Legacy { p } | EcdhPublicParamsCurve::Curve25519 { p } => {
             let their_public = p;
             let mut our_secret_key_bytes =
                 Zeroizing::new([0u8; ECCCurve::Curve25519Legacy.secret_key_length()]);
@@ -764,7 +773,8 @@ pub fn encrypt<R: CryptoRng + ?Sized>(
     let encrypted_session_key = aes_kw::wrap(&z, &plain_padded)?;
 
     Ok(PkeskBytes::Ecdh {
-        public_point: Mpi::from_slice(&encoded_public),
+        // X448's is an octet string, the others don't begin with zeros.
+        public_point: Mpi::from_raw(encoded_public.into()),
         encrypted_session_key: encrypted_session_key.into(),
     })
 }

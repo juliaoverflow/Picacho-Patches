@@ -22,7 +22,7 @@ use crate::{
     types::{
         EddsaLegacyPublicParams, EncryptionKey, EskType, Fingerprint, Imprint, KeyDetails, KeyId,
         KeyVersion, Mpi, Password, PkeskBytes, PublicParams, SignatureBytes, SigningKey, Tag,
-        Timestamp, VerifyingKey, ecdh::EcdhPublicParamsCurve, pad_key,
+        Timestamp, VerifyingKey, ecdh::EcdhPublicParamsCurve, librepgp, pad_key,
     },
 };
 
@@ -506,6 +506,10 @@ pub(crate) fn encrypt<R: CryptoRng + ?Sized, K: KeyDetails>(
     plain: &[u8],
     typ: EskType,
 ) -> Result<PkeskBytes> {
+    ensure!(
+        key.version() != KeyVersion::V5 || matches!(typ, EskType::V3_4),
+        "v5 keys take v3 PKESKs only"
+    );
     match key.public_params() {
         PublicParams::RSA(params) => crypto::rsa::encrypt(rng, &params.key, plain),
         PublicParams::EdDSALegacy { .. } => bail!("EdDSALegacy is only used for signing"),
@@ -533,7 +537,12 @@ pub(crate) fn encrypt<R: CryptoRng + ?Sized, K: KeyDetails>(
                     }
                 }
 
-                crypto::ecdh::encrypt(rng, params, key.fingerprint().as_bytes(), plain)
+                if key.version() == KeyVersion::V5 {
+                    librepgp::check_ecdh_kdf(params)?;
+                }
+
+                let fingerprint = key.fingerprint();
+                crypto::ecdh::encrypt(rng, params, librepgp::ecdh_fingerprint(&fingerprint), plain)
             }
         },
         PublicParams::X25519(params) => {
@@ -662,7 +671,12 @@ pub(crate) fn encrypt<R: CryptoRng + ?Sized, K: KeyDetails>(
             bail!("SLH DSA Shake 256s is only used for signing")
         }
         #[cfg(feature = "pqc")]
-        PublicParams::Kyber(_) => unimplemented_err!("encryption with LibrePGP's Kyber"),
+        PublicParams::Kyber(params) => {
+            let Some((&sym_alg, plain)) = plain.split_first() else {
+                bail!("plain may not be empty");
+            };
+            params.encrypt(rng, sym_alg.into(), plain, &key.fingerprint())
+        }
         PublicParams::Unknown { .. } => bail!("Unknown algorithm"),
     }
 }

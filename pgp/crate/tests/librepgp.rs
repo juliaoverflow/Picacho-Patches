@@ -12,8 +12,9 @@
 use pgp::{
     composed::{
         CleartextSignedMessage, DecryptionOptions, Deserializable, DetachedSignature, Message,
-        SignedPublicKey, SignedSecretKey, TheRing,
+        MessageBuilder, SignedPublicKey, SignedSecretKey, TheRing,
     },
+    crypto::sym::SymmetricKeyAlgorithm,
     packet::SignatureVersion,
     ser::Serialize,
     types::{KeyDetails, KeyVersion, Password, VerifyingKey},
@@ -509,6 +510,80 @@ fn damaged_session_keys_dont_decrypt() {
     }
 }
 
+/// The plan as OpenPGP has it for every key (a version 3 session key packet and
+/// SEIPD version 1), but for what only the recipient's subkey takes. GnuPG
+/// 2.4.9 and 2.5.25 decrypt the same.
+fn encrypt(keys: &[&pgp::packet::PublicSubkey], sym_alg: SymmetricKeyAlgorithm) -> Vec<u8> {
+    let plan = std::fs::read("tests/librepgp/plan.txt").unwrap();
+    let mut rng = rand::rng();
+    let mut builder = MessageBuilder::from_bytes("", plan).seipd_v1(&mut rng, sym_alg);
+    for key in keys {
+        builder.encrypt_to_key(&mut rng, key).unwrap();
+    }
+    builder.to_vec(&mut rng).unwrap()
+}
+
+/// Encrypts to each encryption subkey of `names` and to all, and decrypts.
+fn encrypt_to(names: &[&str], secret: impl Fn(&str) -> SignedSecretKey) {
+    let plan = std::fs::read("tests/librepgp/plan.txt").unwrap();
+    let keys: Vec<_> = names.iter().map(|name| public(name)).collect();
+    let mut all = Vec::new();
+    for (key, name) in keys.iter().zip(names) {
+        for subkey in &key.public_subkeys {
+            if !subkey.signatures[0].key_flags().encrypt_comms() {
+                continue;
+            }
+            all.push(&subkey.key);
+            for sym_alg in [SymmetricKeyAlgorithm::AES128, SymmetricKeyAlgorithm::AES256] {
+                let message = encrypt(&[&subkey.key], sym_alg);
+                let mut opened = decrypt(&message, &secret(name)).unwrap();
+                assert_eq!(opened.as_data_vec().unwrap(), plan, "{name}");
+            }
+            // Only GnuPG's own version 3 packets, not RFC 9580's.
+            let session_key = SymmetricKeyAlgorithm::AES256.new_session_key(&mut rand::rng());
+            let v6 = pgp::packet::PublicKeyEncryptedSessionKey::from_session_key_v6(
+                &mut rand::rng(),
+                &session_key,
+                &subkey.key,
+                false,
+            );
+            assert_eq!(v6.is_err(), subkey.version() == KeyVersion::V5);
+        }
+    }
+    let message = encrypt(&all, SymmetricKeyAlgorithm::AES256);
+    for name in names {
+        let mut opened = decrypt(&message, &secret(name)).unwrap();
+        assert_eq!(opened.as_data_vec().unwrap(), plan, "{name}");
+    }
+}
+
+#[test]
+fn messages_encrypted_to_version_5_keys_decrypt() {
+    encrypt_to(&["vera", "walt", "xena", "yuri", "zoe"], unlocked);
+}
+
+/// Nor is anything encrypted to a key whose ECDH parameters aren't its curve's.
+#[test]
+fn other_ecdh_parameters_arent_encrypted_to() {
+    let key = public("walt");
+    let mut subkey = key.public_subkeys[0].key.to_bytes().unwrap();
+    let kdf = subkey.len() - 2;
+    assert_eq!(subkey[kdf..], [10, 9]); // SHA-512, AES-256
+    for (at, value) in [(kdf, 8), (kdf + 1, 7)] {
+        let intact = std::mem::replace(&mut subkey[at], value);
+        let header = pgp::packet::PacketHeader::new_fixed(
+            pgp::types::Tag::PublicSubkey,
+            subkey.len() as u32,
+        );
+        let key = pgp::packet::PublicSubkey::try_from_reader(header, &subkey[..]).unwrap();
+        let mut rng = rand::rng();
+        let mut builder = MessageBuilder::from_bytes("", &b"plan"[..])
+            .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
+        assert!(builder.encrypt_to_key(&mut rng, &key).is_err());
+        subkey[at] = intact;
+    }
+}
+
 #[cfg(feature = "pqc")]
 mod kyber {
     use super::*;
@@ -621,6 +696,20 @@ mod kyber {
         ("to-mia-2", "mia"),
         ("to-pia-1", "pia"),
     ];
+
+    #[test]
+    fn messages_encrypted_to_it_decrypt() {
+        encrypt_to(&["kim", "lou", "mia", "pia"], opened);
+        let ned = public("ned");
+        let mut rng = rand::rng();
+        let mut builder = MessageBuilder::from_bytes("", &b"plan"[..])
+            .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
+        assert!(
+            builder
+                .encrypt_to_key(&mut rng, &ned.public_subkeys[0].key)
+                .is_err()
+        );
+    }
 
     /// ML-KEM-768 with X25519 and Brainpool P-256, ML-KEM-1024 with X448 and
     /// Brainpool P-384; alone and beside other recipients.

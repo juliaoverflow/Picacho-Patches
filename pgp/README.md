@@ -128,6 +128,16 @@ read too.
 `PublicKeyAlgorithm::can_encrypt` doesn't count Kyber, so programs that choose
 a subkey by it don't begin to encrypt in LibrePGP's format.
 
+### 0008 LibrePGP: encryption to version 5 keys
+
+ECDH to version 5 subkeys (whose KDF and KEK have to be their curve's, or
+AES-256 for the 384-bit curves, as GnuPG has it) and Kyber, both in version 3
+PKESKs before the usual SEIPD version 1, which GnuPG reads. Never in version 6
+PKESKs. There is no encryption in GnuPG's OCB packet.
+
+GnuPG 2.5.25 decrypted 1,200 messages made this way to X448 and Kyber keys,
+and 2.4.9 those without Kyber.
+
 ## Tests
 
 ```sh

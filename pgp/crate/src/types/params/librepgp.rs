@@ -48,6 +48,28 @@ pub(crate) fn ecdh_fingerprint(fingerprint: &Fingerprint) -> &[u8] {
     }
 }
 
+/// Messages mustn't be encrypted to a version 5 key whose ECDH parameters aren't its curve's
+/// (section 13.5.1). For the 384-bit curves the draft has AES-192, but GnuPG makes and takes keys
+/// with AES-256.
+pub(crate) fn check_ecdh_kdf(params: &EcdhPublicParams) -> Result<()> {
+    use SymmetricKeyAlgorithm::{AES128, AES256};
+    let expected = match &params.curve_params {
+        EcdhPublicParamsCurve::Curve25519 { .. } => (HashAlgorithm::Sha256, AES128),
+        EcdhPublicParamsCurve::X448 { .. } => (HashAlgorithm::Sha512, AES256),
+        EcdhPublicParamsCurve::P384 { .. } | EcdhPublicParamsCurve::Brainpool384 { .. }
+            if params.alg_sym == AES256 =>
+        {
+            (HashAlgorithm::Sha384, AES256)
+        }
+        params => (params.curve().hash_algo()?, params.curve().sym_algo()?),
+    };
+    ensure!(
+        (params.hash, params.alg_sym) == expected,
+        "unsupported KDF or KEK of a version 5 key"
+    );
+    Ok(())
+}
+
 /// Reads an octet string, with its leading zeros.
 pub(crate) fn read_sos<B: io::BufRead>(mut i: B) -> Result<Mpi> {
     let bits = i.read_be_u16()?;

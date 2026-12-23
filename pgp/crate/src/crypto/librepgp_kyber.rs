@@ -10,10 +10,12 @@ use cshake::{
     CShake256,
     digest::{ExtendableOutput, Update, XofReader},
 };
+use elliptic_curve::Generate;
 use ml_kem::{
     DecapsulationKey, EncapsulationKey, MlKem768, MlKem1024,
-    kem::{Decapsulate, KeyExport},
+    kem::{Decapsulate, Encapsulate, KeyExport},
 };
+use rand::CryptoRng;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::{
@@ -60,6 +62,27 @@ impl Curve {
             (Self::X448, point) => pad_key::<56>(point)?.to_vec(),
             (Self::BrainpoolP256r1 | Self::BrainpoolP384r1, point) => point.to_vec(),
         })
+    }
+
+    /// A new secret, as key packets hold it.
+    fn scalar<R: CryptoRng + ?Sized>(self, rng: &mut R) -> Zeroizing<Vec<u8>> {
+        let mut any = |len| {
+            let mut scalar = Zeroizing::new(vec![0; len]);
+            rng.fill_bytes(&mut scalar);
+            scalar
+        };
+        match self {
+            Self::X25519 => any(32),
+            Self::X448 => any(56),
+            Self::BrainpoolP256r1 => {
+                let secret = bp256::r1::SecretKey::generate_from_rng(rng);
+                Zeroizing::new(secret.to_bytes().to_vec())
+            }
+            Self::BrainpoolP384r1 => {
+                let secret = bp384::r1::SecretKey::generate_from_rng(rng);
+                Zeroizing::new(secret.to_bytes().to_vec())
+            }
+        }
     }
 
     /// The product of `secret`, as key packets hold it, and `point`, or of the curve's base point.
@@ -165,6 +188,36 @@ impl KyberPublicParams {
         self.curve.is_some()
     }
 
+    /// Encrypts a session key for `sym_alg` to the key with this `fingerprint` (section 14.1.5).
+    pub fn encrypt<R: CryptoRng + ?Sized>(
+        &self,
+        rng: &mut R,
+        sym_alg: SymmetricKeyAlgorithm,
+        session_key: &[u8],
+        fingerprint: &Fingerprint,
+    ) -> Result<PkeskBytes> {
+        ensure_eq!(session_key.len(), sym_alg.key_size(), "session key size");
+        let curve = self.curve()?;
+        let ephemeral = curve.scalar(rng);
+        let ecdh_ciphertext = curve.multiply(&ephemeral, None)?;
+        let shared = curve.multiply(&ephemeral, Some(&self.point))?;
+        let (ml_kem_ciphertext, ml_kem_share) = ml_kem_encapsulate(rng, &self.ml_kem)?;
+        let kek = key_encryption_key(
+            &ecdh_share(curve, &shared, &ecdh_ciphertext, &self.point)?,
+            &ecdh_ciphertext,
+            &ml_kem_share,
+            &ml_kem_ciphertext,
+            sym_alg,
+            fingerprint,
+        )?;
+        Ok(PkeskBytes::Kyber {
+            ecdh_ciphertext: Bytes::copy_from_slice(&ecdh_ciphertext),
+            ml_kem_ciphertext: ml_kem_ciphertext.into(),
+            sym_alg,
+            session_key: aes_kw::wrap(&*kek, session_key)?.into(),
+        })
+    }
+
     /// GnuPG's name for the curve, and the point as it keeps it.
     pub(crate) fn gnupg_curve(&self) -> Option<(&'static str, Vec<u8>)> {
         Some(match self.curve? {
@@ -231,6 +284,19 @@ fn ml_kem_public(secret: &[u8]) -> Result<Vec<u8>> {
         let secret = secret.try_into().map_err(invalid_ml_kem)?;
         let key = DecapsulationKey::<Set>::from_expanded(secret).map_err(invalid_ml_kem)?;
         key.encapsulation_key().to_bytes().to_vec()
+    }))
+}
+
+/// The ciphertext and the share.
+fn ml_kem_encapsulate<R: CryptoRng + ?Sized>(
+    rng: &mut R,
+    public: &[u8],
+) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>)> {
+    Ok(ml_kem!(public.len() == 1184, Set => {
+        let public = public.try_into().map_err(invalid_ml_kem)?;
+        let key = EncapsulationKey::<Set>::new(public).map_err(invalid_ml_kem)?;
+        let (ciphertext, share) = key.encapsulate_with_rng(rng);
+        (ciphertext.to_vec(), Zeroizing::new(share.to_vec()))
     }))
 }
 

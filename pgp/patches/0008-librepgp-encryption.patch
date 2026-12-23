@@ -1,0 +1,354 @@
+LibrePGP: encryption to version 5 keys, ECDH and Kyber (draft-koch-librepgp-05, sections 13.5 and 14.1.5)
+
+diff --git a/src/crypto/ecdh.rs b/src/crypto/ecdh.rs
+index d33b6c0..787d374 100644
+--- a/src/crypto/ecdh.rs
++++ b/src/crypto/ecdh.rs
+@@ -687,7 +687,16 @@ pub fn encrypt<R: CryptoRng + ?Sized>(
+     );
+ 
+     let (encoded_public, shared_secret, hash, alg_sym) = match &params.curve_params {
+-        EcdhPublicParamsCurve::Curve25519Legacy { p } => {
++        EcdhPublicParamsCurve::X448 { p } => {
++            let our_secret = x448::StaticSecret::random_from_rng(rng);
++            (
++                x448::PublicKey::from(&our_secret).as_bytes().to_vec(),
++                our_secret.diffie_hellman(p).as_bytes().to_vec(),
++                params.hash,
++                params.alg_sym,
++            )
++        }
++        EcdhPublicParamsCurve::Curve25519Legacy { p } | EcdhPublicParamsCurve::Curve25519 { p } => {
+             let their_public = p;
+             let mut our_secret_key_bytes =
+                 Zeroizing::new([0u8; ECCCurve::Curve25519Legacy.secret_key_length()]);
+@@ -764,7 +773,8 @@ pub fn encrypt<R: CryptoRng + ?Sized>(
+     let encrypted_session_key = aes_kw::wrap(&z, &plain_padded)?;
+ 
+     Ok(PkeskBytes::Ecdh {
+-        public_point: Mpi::from_slice(&encoded_public),
++        // X448's is an octet string, the others don't begin with zeros.
++        public_point: Mpi::from_raw(encoded_public.into()),
+         encrypted_session_key: encrypted_session_key.into(),
+     })
+ }
+diff --git a/src/crypto/librepgp_kyber.rs b/src/crypto/librepgp_kyber.rs
+index ad6cd1a..b557904 100644
+--- a/src/crypto/librepgp_kyber.rs
++++ b/src/crypto/librepgp_kyber.rs
+@@ -10,10 +10,12 @@ use cshake::{
+     CShake256,
+     digest::{ExtendableOutput, Update, XofReader},
+ };
++use elliptic_curve::Generate;
+ use ml_kem::{
+     DecapsulationKey, EncapsulationKey, MlKem768, MlKem1024,
+-    kem::{Decapsulate, KeyExport},
++    kem::{Decapsulate, Encapsulate, KeyExport},
+ };
++use rand::CryptoRng;
+ use zeroize::{ZeroizeOnDrop, Zeroizing};
+ 
+ use crate::{
+@@ -62,6 +64,27 @@ impl Curve {
+         })
+     }
+ 
++    /// A new secret, as key packets hold it.
++    fn scalar<R: CryptoRng + ?Sized>(self, rng: &mut R) -> Zeroizing<Vec<u8>> {
++        let mut any = |len| {
++            let mut scalar = Zeroizing::new(vec![0; len]);
++            rng.fill_bytes(&mut scalar);
++            scalar
++        };
++        match self {
++            Self::X25519 => any(32),
++            Self::X448 => any(56),
++            Self::BrainpoolP256r1 => {
++                let secret = bp256::r1::SecretKey::generate_from_rng(rng);
++                Zeroizing::new(secret.to_bytes().to_vec())
++            }
++            Self::BrainpoolP384r1 => {
++                let secret = bp384::r1::SecretKey::generate_from_rng(rng);
++                Zeroizing::new(secret.to_bytes().to_vec())
++            }
++        }
++    }
++
+     /// The product of `secret`, as key packets hold it, and `point`, or of the curve's base point.
+     fn multiply(self, secret: &[u8], point: Option<&[u8]>) -> Result<Zeroizing<Vec<u8>>> {
+         Ok(match self {
+@@ -165,6 +188,36 @@ impl KyberPublicParams {
+         self.curve.is_some()
+     }
+ 
++    /// Encrypts a session key for `sym_alg` to the key with this `fingerprint` (section 14.1.5).
++    pub fn encrypt<R: CryptoRng + ?Sized>(
++        &self,
++        rng: &mut R,
++        sym_alg: SymmetricKeyAlgorithm,
++        session_key: &[u8],
++        fingerprint: &Fingerprint,
++    ) -> Result<PkeskBytes> {
++        ensure_eq!(session_key.len(), sym_alg.key_size(), "session key size");
++        let curve = self.curve()?;
++        let ephemeral = curve.scalar(rng);
++        let ecdh_ciphertext = curve.multiply(&ephemeral, None)?;
++        let shared = curve.multiply(&ephemeral, Some(&self.point))?;
++        let (ml_kem_ciphertext, ml_kem_share) = ml_kem_encapsulate(rng, &self.ml_kem)?;
++        let kek = key_encryption_key(
++            &ecdh_share(curve, &shared, &ecdh_ciphertext, &self.point)?,
++            &ecdh_ciphertext,
++            &ml_kem_share,
++            &ml_kem_ciphertext,
++            sym_alg,
++            fingerprint,
++        )?;
++        Ok(PkeskBytes::Kyber {
++            ecdh_ciphertext: Bytes::copy_from_slice(&ecdh_ciphertext),
++            ml_kem_ciphertext: ml_kem_ciphertext.into(),
++            sym_alg,
++            session_key: aes_kw::wrap(&*kek, session_key)?.into(),
++        })
++    }
++
+     /// GnuPG's name for the curve, and the point as it keeps it.
+     pub(crate) fn gnupg_curve(&self) -> Option<(&'static str, Vec<u8>)> {
+         Some(match self.curve? {
+@@ -234,6 +287,19 @@ fn ml_kem_public(secret: &[u8]) -> Result<Vec<u8>> {
+     }))
+ }
+ 
++/// The ciphertext and the share.
++fn ml_kem_encapsulate<R: CryptoRng + ?Sized>(
++    rng: &mut R,
++    public: &[u8],
++) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>)> {
++    Ok(ml_kem!(public.len() == 1184, Set => {
++        let public = public.try_into().map_err(invalid_ml_kem)?;
++        let key = EncapsulationKey::<Set>::new(public).map_err(invalid_ml_kem)?;
++        let (ciphertext, share) = key.encapsulate_with_rng(rng);
++        (ciphertext.to_vec(), Zeroizing::new(share.to_vec()))
++    }))
++}
++
+ #[allow(deprecated)] // packets have the expanded form
+ fn ml_kem_decapsulate(secret: &[u8], ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+     Ok(ml_kem!(secret.len() == 2400, Set => {
+diff --git a/src/packet/key/public.rs b/src/packet/key/public.rs
+index 70d1e40..0dcd89c 100644
+--- a/src/packet/key/public.rs
++++ b/src/packet/key/public.rs
+@@ -22,7 +22,7 @@ use crate::{
+     types::{
+         EddsaLegacyPublicParams, EncryptionKey, EskType, Fingerprint, Imprint, KeyDetails, KeyId,
+         KeyVersion, Mpi, Password, PkeskBytes, PublicParams, SignatureBytes, SigningKey, Tag,
+-        Timestamp, VerifyingKey, ecdh::EcdhPublicParamsCurve, pad_key,
++        Timestamp, VerifyingKey, ecdh::EcdhPublicParamsCurve, librepgp, pad_key,
+     },
+ };
+ 
+@@ -506,6 +506,10 @@ pub(crate) fn encrypt<R: CryptoRng + ?Sized, K: KeyDetails>(
+     plain: &[u8],
+     typ: EskType,
+ ) -> Result<PkeskBytes> {
++    ensure!(
++        key.version() != KeyVersion::V5 || matches!(typ, EskType::V3_4),
++        "v5 keys take v3 PKESKs only"
++    );
+     match key.public_params() {
+         PublicParams::RSA(params) => crypto::rsa::encrypt(rng, &params.key, plain),
+         PublicParams::EdDSALegacy { .. } => bail!("EdDSALegacy is only used for signing"),
+@@ -533,7 +537,12 @@ pub(crate) fn encrypt<R: CryptoRng + ?Sized, K: KeyDetails>(
+                     }
+                 }
+ 
+-                crypto::ecdh::encrypt(rng, params, key.fingerprint().as_bytes(), plain)
++                if key.version() == KeyVersion::V5 {
++                    librepgp::check_ecdh_kdf(params)?;
++                }
++
++                let fingerprint = key.fingerprint();
++                crypto::ecdh::encrypt(rng, params, librepgp::ecdh_fingerprint(&fingerprint), plain)
+             }
+         },
+         PublicParams::X25519(params) => {
+@@ -662,7 +671,12 @@ pub(crate) fn encrypt<R: CryptoRng + ?Sized, K: KeyDetails>(
+             bail!("SLH DSA Shake 256s is only used for signing")
+         }
+         #[cfg(feature = "pqc")]
+-        PublicParams::Kyber(_) => unimplemented_err!("encryption with LibrePGP's Kyber"),
++        PublicParams::Kyber(params) => {
++            let Some((&sym_alg, plain)) = plain.split_first() else {
++                bail!("plain may not be empty");
++            };
++            params.encrypt(rng, sym_alg.into(), plain, &key.fingerprint())
++        }
+         PublicParams::Unknown { .. } => bail!("Unknown algorithm"),
+     }
+ }
+diff --git a/src/packet/public_key_encrypted_session_key.rs b/src/packet/public_key_encrypted_session_key.rs
+index 4bbc4bf..86f713a 100644
+--- a/src/packet/public_key_encrypted_session_key.rs
++++ b/src/packet/public_key_encrypted_session_key.rs
+@@ -155,7 +155,9 @@ impl PublicKeyEncryptedSessionKey {
+         match pp {
+             PublicParams::X25519(_) | PublicParams::X448(_) => {}
+             #[cfg(feature = "pqc")]
+-            PublicParams::MlKem768X25519(_) | PublicParams::MlKem1024X448(_) => {}
++            PublicParams::MlKem768X25519(_)
++            | PublicParams::MlKem1024X448(_)
++            | PublicParams::Kyber(_) => {}
+             _ => data.extend_from_slice(&checksum::calculate_simple(sk.as_ref()).to_be_bytes()),
+         }
+ 
+diff --git a/src/types/params/librepgp.rs b/src/types/params/librepgp.rs
+index 2a57721..8942578 100644
+--- a/src/types/params/librepgp.rs
++++ b/src/types/params/librepgp.rs
+@@ -48,6 +48,28 @@ pub(crate) fn ecdh_fingerprint(fingerprint: &Fingerprint) -> &[u8] {
+     }
+ }
+ 
++/// Messages mustn't be encrypted to a version 5 key whose ECDH parameters aren't its curve's
++/// (section 13.5.1). For the 384-bit curves the draft has AES-192, but GnuPG makes and takes keys
++/// with AES-256.
++pub(crate) fn check_ecdh_kdf(params: &EcdhPublicParams) -> Result<()> {
++    use SymmetricKeyAlgorithm::{AES128, AES256};
++    let expected = match &params.curve_params {
++        EcdhPublicParamsCurve::Curve25519 { .. } => (HashAlgorithm::Sha256, AES128),
++        EcdhPublicParamsCurve::X448 { .. } => (HashAlgorithm::Sha512, AES256),
++        EcdhPublicParamsCurve::P384 { .. } | EcdhPublicParamsCurve::Brainpool384 { .. }
++            if params.alg_sym == AES256 =>
++        {
++            (HashAlgorithm::Sha384, AES256)
++        }
++        params => (params.curve().hash_algo()?, params.curve().sym_algo()?),
++    };
++    ensure!(
++        (params.hash, params.alg_sym) == expected,
++        "unsupported KDF or KEK of a version 5 key"
++    );
++    Ok(())
++}
++
+ /// Reads an octet string, with its leading zeros.
+ pub(crate) fn read_sos<B: io::BufRead>(mut i: B) -> Result<Mpi> {
+     let bits = i.read_be_u16()?;
+diff --git a/tests/librepgp.rs b/tests/librepgp.rs
+index 453c8a2..ad530c4 100644
+--- a/tests/librepgp.rs
++++ b/tests/librepgp.rs
+@@ -12,8 +12,9 @@
+ use pgp::{
+     composed::{
+         CleartextSignedMessage, DecryptionOptions, Deserializable, DetachedSignature, Message,
+-        SignedPublicKey, SignedSecretKey, TheRing,
++        MessageBuilder, SignedPublicKey, SignedSecretKey, TheRing,
+     },
++    crypto::sym::SymmetricKeyAlgorithm,
+     packet::SignatureVersion,
+     ser::Serialize,
+     types::{KeyDetails, KeyVersion, Password, VerifyingKey},
+@@ -509,6 +510,80 @@ fn damaged_session_keys_dont_decrypt() {
+     }
+ }
+ 
++/// The plan as OpenPGP has it for every key (a version 3 session key packet and
++/// SEIPD version 1), but for what only the recipient's subkey takes. GnuPG
++/// 2.4.9 and 2.5.25 decrypt the same.
++fn encrypt(keys: &[&pgp::packet::PublicSubkey], sym_alg: SymmetricKeyAlgorithm) -> Vec<u8> {
++    let plan = std::fs::read("tests/librepgp/plan.txt").unwrap();
++    let mut rng = rand::rng();
++    let mut builder = MessageBuilder::from_bytes("", plan).seipd_v1(&mut rng, sym_alg);
++    for key in keys {
++        builder.encrypt_to_key(&mut rng, key).unwrap();
++    }
++    builder.to_vec(&mut rng).unwrap()
++}
++
++/// Encrypts to each encryption subkey of `names` and to all, and decrypts.
++fn encrypt_to(names: &[&str], secret: impl Fn(&str) -> SignedSecretKey) {
++    let plan = std::fs::read("tests/librepgp/plan.txt").unwrap();
++    let keys: Vec<_> = names.iter().map(|name| public(name)).collect();
++    let mut all = Vec::new();
++    for (key, name) in keys.iter().zip(names) {
++        for subkey in &key.public_subkeys {
++            if !subkey.signatures[0].key_flags().encrypt_comms() {
++                continue;
++            }
++            all.push(&subkey.key);
++            for sym_alg in [SymmetricKeyAlgorithm::AES128, SymmetricKeyAlgorithm::AES256] {
++                let message = encrypt(&[&subkey.key], sym_alg);
++                let mut opened = decrypt(&message, &secret(name)).unwrap();
++                assert_eq!(opened.as_data_vec().unwrap(), plan, "{name}");
++            }
++            // Only GnuPG's own version 3 packets, not RFC 9580's.
++            let session_key = SymmetricKeyAlgorithm::AES256.new_session_key(&mut rand::rng());
++            let v6 = pgp::packet::PublicKeyEncryptedSessionKey::from_session_key_v6(
++                &mut rand::rng(),
++                &session_key,
++                &subkey.key,
++                false,
++            );
++            assert_eq!(v6.is_err(), subkey.version() == KeyVersion::V5);
++        }
++    }
++    let message = encrypt(&all, SymmetricKeyAlgorithm::AES256);
++    for name in names {
++        let mut opened = decrypt(&message, &secret(name)).unwrap();
++        assert_eq!(opened.as_data_vec().unwrap(), plan, "{name}");
++    }
++}
++
++#[test]
++fn messages_encrypted_to_version_5_keys_decrypt() {
++    encrypt_to(&["vera", "walt", "xena", "yuri", "zoe"], unlocked);
++}
++
++/// Nor is anything encrypted to a key whose ECDH parameters aren't its curve's.
++#[test]
++fn other_ecdh_parameters_arent_encrypted_to() {
++    let key = public("walt");
++    let mut subkey = key.public_subkeys[0].key.to_bytes().unwrap();
++    let kdf = subkey.len() - 2;
++    assert_eq!(subkey[kdf..], [10, 9]); // SHA-512, AES-256
++    for (at, value) in [(kdf, 8), (kdf + 1, 7)] {
++        let intact = std::mem::replace(&mut subkey[at], value);
++        let header = pgp::packet::PacketHeader::new_fixed(
++            pgp::types::Tag::PublicSubkey,
++            subkey.len() as u32,
++        );
++        let key = pgp::packet::PublicSubkey::try_from_reader(header, &subkey[..]).unwrap();
++        let mut rng = rand::rng();
++        let mut builder = MessageBuilder::from_bytes("", &b"plan"[..])
++            .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
++        assert!(builder.encrypt_to_key(&mut rng, &key).is_err());
++        subkey[at] = intact;
++    }
++}
++
+ #[cfg(feature = "pqc")]
+ mod kyber {
+     use super::*;
+@@ -622,6 +697,20 @@ mod kyber {
+         ("to-pia-1", "pia"),
+     ];
+ 
++    #[test]
++    fn messages_encrypted_to_it_decrypt() {
++        encrypt_to(&["kim", "lou", "mia", "pia"], opened);
++        let ned = public("ned");
++        let mut rng = rand::rng();
++        let mut builder = MessageBuilder::from_bytes("", &b"plan"[..])
++            .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
++        assert!(
++            builder
++                .encrypt_to_key(&mut rng, &ned.public_subkeys[0].key)
++                .is_err()
++        );
++    }
++
+     /// ML-KEM-768 with X25519 and Brainpool P-256, ML-KEM-1024 with X448 and
+     /// Brainpool P-384; alone and beside other recipients.
+     #[test]

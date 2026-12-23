@@ -155,7 +155,9 @@ impl PublicKeyEncryptedSessionKey {
         match pp {
             PublicParams::X25519(_) | PublicParams::X448(_) => {}
             #[cfg(feature = "pqc")]
-            PublicParams::MlKem768X25519(_) | PublicParams::MlKem1024X448(_) => {}
+            PublicParams::MlKem768X25519(_)
+            | PublicParams::MlKem1024X448(_)
+            | PublicParams::Kyber(_) => {}
             _ => data.extend_from_slice(&checksum::calculate_simple(sk.as_ref()).to_be_bytes()),
         }
 
