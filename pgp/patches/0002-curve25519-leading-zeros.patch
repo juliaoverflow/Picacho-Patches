@@ -1,0 +1,52 @@
+Curve25519Legacy ECDH secrets whose scalar ends in zero octets (an unclamped key) are read and written with the MPI's leading zeros left out.
+
+diff --git a/src/crypto/ecdh.rs b/src/crypto/ecdh.rs
+index 73f02c9..716bbd0 100644
+--- a/src/crypto/ecdh.rs
++++ b/src/crypto/ecdh.rs
+@@ -60,8 +60,8 @@ impl Curve25519Legacy {
+ 
+     /// Reads the value in the reverse order (little endian), because..PGP screwed up
+     pub fn try_from_bytes_rev(bytes: &[u8]) -> Result<Self> {
+-        let rev: Vec<u8> = bytes.iter().rev().copied().collect();
+-        let secret_raw = pad_key::<32>(&rev)?;
++        let mut secret_raw = pad_key::<32>(bytes)?;
++        secret_raw.reverse();
+         let secret = x25519_dalek::StaticSecret::from(secret_raw);
+         Ok(Self(secret))
+     }
+@@ -274,7 +274,7 @@ impl SecretKey {
+ 
+                 // create scalar and reverse to little endian
+                 // https://www.rfc-editor.org/rfc/rfc9580.html#name-curve25519legacy-ecdh-secre
+-                Mpi::from_raw(bytes.to_vec().into())
++                Mpi::from_slice(&bytes)
+             }
+             Self::P256 { secret, .. } => Mpi::from_slice(&secret.to_bytes()),
+             Self::P384 { secret, .. } => Mpi::from_slice(&secret.to_bytes()),
+@@ -803,6 +803,25 @@ mod tests {
+         assert!(encrypt(&mut rng, &params, &[0u8; 20], &[0u8; 16]).is_err());
+     }
+ 
++    /// The scalar of an unclamped key can end in zero octets, which its MPI leaves out.
++    #[test]
++    fn curve25519_legacy_mpi_leaves_out_leading_zeros() {
++        for zeros in 0..3 {
++            let mut scalar = [7u8; 32];
++            scalar[32 - zeros..].fill(0);
++            let key = SecretKey::Curve25519Legacy(Curve25519Legacy(StaticSecret::from(scalar)));
++            let params = EcdhPublicParams::try_from(&key).unwrap();
++
++            let mut bytes = Vec::new();
++            key.to_mpi().to_writer(&mut bytes).unwrap();
++            let mut expected = vec![0, (8 * (32 - zeros) - 5) as u8];
++            expected.resize(2 + 32 - zeros, 7);
++            assert_eq!(bytes, expected);
++            let mpi = Mpi::try_from_reader(&mut &bytes[..]).unwrap();
++            assert_eq!(SecretKey::try_from_mpi(&params, mpi).unwrap(), key);
++        }
++    }
++
+     #[test]
+     #[ignore]
+     fn test_encrypt_decrypt() {
