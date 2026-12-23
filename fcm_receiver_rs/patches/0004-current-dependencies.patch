@@ -1,0 +1,521 @@
+reqwest 0.13 (0.11 brings h2 0.3, RUSTSEC-2026-0258), p256 0.14 and the RustCrypto crates that go with it (0.13 brings crypto-bigint 0.5, RUSTSEC-2026-0387), thiserror 2, base64 0.23, rand 0.10; unused dependencies dropped. The API and what is sent stay as they were. Adds a decryption vector and registration tests.
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 8b73eb0..923fa25 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -9,31 +9,25 @@ repository = "https://github.com/agusibrahim/fcm_receiver.rs"
+ 
+ [dependencies]
+ regex = "1"
+-base64 = "0.22"
++base64 = "0.23"
+ serde = { version = "1", features = ["derive"] }
+ serde_json = "1"
+-reqwest = { version = "0.11", features = ["blocking", "json", "gzip", "deflate"] }
++reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "native-tls", "system-proxy"] }
+ url = "2"
+-rand = "0.8"
+-p256 = { version = "0.13", features = ["pkcs8", "ecdh"] }
+-sha2 = "0.10"
+-hkdf = "0.12"
+-hmac = "0.12"
+-aes-gcm = { version = "0.10", features = ["aes"] }
+-hex = "0.4"
+-bytes = "1"
+-time = "0.3"
+-parking_lot = "0.12"
+-thiserror = "1"
+-anyhow = "1"
++rand = "0.10"
++p256 = { version = "0.14", features = ["pkcs8", "ecdh"] }
++sha2 = "0.11"
++hkdf = "0.13"
++hmac = "0.13"
++aes-gcm = { version = "0.11", features = ["aes"] }
++thiserror = "2"
+ log = "0.4"
+-simplelog = "0.12"
+ native-tls = "0.2"
+-getrandom = "0.2"
+-prost = "0.12"
+-prost-types = "0.12"
+ ece = "2.3"
+ 
++[dev-dependencies]
++openssl = "0.10"
++
+ [lib]
+ name = "fcm_receiver_rs"
+ path = "src/lib.rs"
+diff --git a/src/client.rs b/src/client.rs
+index 3430098..44448cc 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -4,7 +4,7 @@ use std::time::Duration;
+ 
+ use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
+ use base64::Engine;
+-use rand::Rng;
++use rand::RngExt;
+ use reqwest::blocking::Client as HttpClient;
+ 
+ use crate::crypto::{create_keys, decode_private_key, encode_private_key, public_key_bytes};
+@@ -662,8 +662,8 @@ impl FcmClient {
+     }
+ 
+     fn generate_kid() -> String {
+-        let mut rng = rand::thread_rng();
+-        let value: u32 = rng.gen_range(1..1_000_000);
++        let mut rng = rand::rng();
++        let value: u32 = rng.random_range(1..1_000_000);
+         format!("|ID|{}|", value)
+     }
+ }
+@@ -873,4 +873,66 @@ mod tests {
+         first.remove_persistent_id("0:9");
+         assert_eq!(second.persistent_ids(), vec!["0:8".to_string()]);
+     }
++
++    /// The example of draft-ietf-webpush-encryption-04, section 5 ("aesgcm",
++    /// what FCM delivers web pushes in), with the receiver's key as p256
++    /// 0.13 wrote it, so keys saved by earlier versions keep working.
++    #[test]
++    fn a_web_push_is_decrypted_with_saved_keys() {
++        let mut client = FcmClient::with_http_client(
++            "key".into(),
++            "app".into(),
++            "project".into(),
++            HttpClient::new(),
++        );
++        let saved_key = "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg9FWl15/QUQAWDaD3k3l50ZBZQJ4au27F1V4F0uLSD/OhRANCAAQhJAY8y/GdwvqItkO6BObdjafqe6LIxi4Pd6lD9ML6kU9tRBFsn9HEA0HGpEDKs+IUCmDkN4pdpzWXLeB4AFEF";
++        client.load_keys(saved_key, "R29vIGdvbyBnJyBqb29iIQ==").unwrap();
++        assert_eq!(
++            URL_SAFE_NO_PAD.encode(public_key_bytes(client.public_key.as_ref().unwrap())),
++            "BCEkBjzL8Z3C-oi2Q7oE5t2Np-p7osjGLg93qUP0wvqRT21EEWyf0cQDQcakQMqz4hQKYOQ3il2nNZct4HgAUQU"
++        );
++        let written = encode_private_key(client.private_key.as_ref().unwrap()).unwrap();
++        assert_eq!(BASE64_STANDARD.encode(written), saved_key);
++
++        let push = |body: &str| ManualDataMessageStanza {
++            persistent_id: Some("0:7".into()),
++            raw_data: Some(URL_SAFE_NO_PAD.decode(body).unwrap()),
++            app_data: vec![
++                ManualAppData {
++                    key: "crypto-key".into(),
++                    value: "p256ecdsa=AAAA;dh=BNoRDbb84JGm8g5Z5CFxurSqsXWJ11ItfXEWYVLE85Y7CYkDjXsIEc4aqxYaQ1G8BqkXCJ6DPpDrWtdWj_mugHU".into(),
++                },
++                ManualAppData {
++                    key: "encryption".into(),
++                    value: "salt=lngarbyKfMoi9Z75xYXmkg".into(),
++                },
++            ],
++            ..Default::default()
++        };
++        let opened: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
++        let heard = opened.clone();
++        let on_data: Option<Arc<dyn Fn(Vec<u8>) + Send + Sync>> =
++            Some(Arc::new(move |plain| heard.lock().unwrap().push(plain)));
++        let deliver = |message| {
++            FcmClient::deliver(message, &on_data, &None, &client.auth_secret, &client.private_key)
++        };
++        deliver(push("6nqAQUME8hNqw5J3kl8cpVVJylXKYqZOeseZG8UueKpA")).unwrap();
++        assert_eq!(*opened.lock().unwrap(), vec![b"I am the walrus".to_vec()]);
++        // Changed on the way: refused.
++        assert!(deliver(push("6nqAQUME8hNqw5J3kl8cpVVJylXKYqZOeseZG8UueKpB")).is_err());
++        assert_eq!(opened.lock().unwrap().len(), 1);
++    }
++
++    #[test]
++    fn new_keys_load_again() {
++        let new = || {
++            FcmClient::with_http_client("k".into(), "a".into(), "p".into(), HttpClient::new())
++        };
++        let mut made = new();
++        let (key, auth) = made.create_new_keys().unwrap();
++        let mut loaded = new();
++        loaded.load_keys(&key, &auth).unwrap();
++        assert_eq!(made.public_key, loaded.public_key);
++        assert_eq!(loaded.auth_secret.as_ref().map(Vec::len), Some(16));
++    }
+ }
+diff --git a/src/crypto.rs b/src/crypto.rs
+index ccad444..ca5c906 100644
+--- a/src/crypto.rs
++++ b/src/crypto.rs
+@@ -3,17 +3,18 @@ use aes_gcm::{Aes128Gcm, Nonce};
+ use hkdf::Hkdf;
+ use hmac::{Hmac, Mac};
+ use p256::ecdh::diffie_hellman;
+-use p256::elliptic_curve::sec1::ToEncodedPoint;
++use p256::elliptic_curve::sec1::ToSec1Point;
++use p256::elliptic_curve::Generate;
+ use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey};
+-use p256::{EncodedPoint, PublicKey, SecretKey};
+-use rand::rngs::OsRng;
+-use rand::RngCore;
++use p256::{PublicKey, SecretKey};
++use rand::rngs::SysRng;
++use rand::TryRng;
+ use sha2::Sha256;
+ 
+ use crate::error::{Error, Result};
+ 
+ pub fn create_keys() -> Result<(SecretKey, PublicKey, Vec<u8>)> {
+-    let private_key = SecretKey::random(&mut OsRng);
++    let private_key = SecretKey::generate();
+     let public_key = private_key.public_key();
+     let auth_secret = create_auth_secret()?;
+     Ok((private_key, public_key, auth_secret))
+@@ -21,7 +22,9 @@ pub fn create_keys() -> Result<(SecretKey, PublicKey, Vec<u8>)> {
+ 
+ pub fn create_auth_secret() -> Result<Vec<u8>> {
+     let mut secret = vec![0u8; 16];
+-    OsRng.fill_bytes(&mut secret);
++    SysRng
++        .try_fill_bytes(&mut secret)
++        .map_err(|err| Error::Crypto(format!("no randomness from the system: {err}")))?;
+     Ok(secret)
+ }
+ 
+@@ -39,7 +42,7 @@ pub fn decode_private_key(bytes: &[u8]) -> Result<SecretKey> {
+ }
+ 
+ pub fn public_key_bytes(key: &PublicKey) -> Vec<u8> {
+-    key.to_encoded_point(false).as_bytes().to_vec()
++    key.to_sec1_point(false).as_bytes().to_vec()
+ }
+ 
+ pub fn decrypt_message(
+@@ -50,9 +53,7 @@ pub fn decrypt_message(
+     private_key: &SecretKey,
+     public_key: &PublicKey,
+ ) -> Result<Vec<u8>> {
+-    let remote_point = EncodedPoint::from_bytes(crypto_key)
+-        .map_err(|_| Error::InvalidData("invalid dh public key"))?;
+-    let remote_public = PublicKey::from_sec1_bytes(remote_point.as_bytes())
++    let remote_public = PublicKey::from_sec1_bytes(crypto_key)
+         .map_err(|_| Error::InvalidData("invalid dh public key"))?;
+ 
+     let shared_secret = diffie_hellman(private_key.to_nonzero_scalar(), remote_public.as_affine());
+@@ -63,7 +64,7 @@ pub fn decrypt_message(
+     let hkdf_salt = Hkdf::<Sha256>::new(Some(encryption_salt), prk_key.as_slice());
+ 
+     let client_public = public_key_bytes(public_key);
+-    let server_public = remote_public.to_encoded_point(false).as_bytes().to_vec();
++    let server_public = public_key_bytes(&remote_public);
+ 
+     let context = build_context(&client_public, &server_public);
+     let mut cek_info = Vec::with_capacity(24 + context.len());
+@@ -88,10 +89,10 @@ pub fn decrypt_message(
+ 
+     let cipher = Aes128Gcm::new_from_slice(&cek)
+         .map_err(|_| Error::Crypto("failed to init AES key".into()))?;
+-    let nonce = Nonce::from_slice(&nonce_bytes);
++    let nonce = Nonce::from(nonce_bytes);
+ 
+     let plaintext = cipher
+-        .decrypt(nonce, raw_data)
++        .decrypt(&nonce, raw_data)
+         .map_err(|_| Error::Crypto("failed to decrypt message".into()))?;
+ 
+     Ok(plaintext)
+@@ -114,7 +115,7 @@ fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> Result<[u8; 32]> {
+         salt.to_vec()
+     };
+ 
+-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&key_material)
++    let mut mac = Hmac::<Sha256>::new_from_slice(&key_material)
+         .map_err(|_| Error::Crypto("invalid hmac key".into()))?;
+     mac.update(ikm);
+     let result = mac.finalize().into_bytes();
+diff --git a/src/http_client.rs b/src/http_client.rs
+index 554ad58..b83bfb7 100644
+--- a/src/http_client.rs
++++ b/src/http_client.rs
+@@ -84,7 +84,12 @@ pub struct FcmRegisterRequest<'a> {
+ }
+ 
+ pub fn build_default_http_client() -> Result<Client> {
+-    let client = Client::builder().build()?;
++    let client = Client::builder()
++        // As with reqwest 0.11, whatever features the app's other crates
++        // turn on: the system's certificates, over HTTP/1.1.
++        .tls_backend_native()
++        .http1_only()
++        .build()?;
+     Ok(client)
+ }
+ 
+diff --git a/src/util.rs b/src/util.rs
+index 017a9c6..516dc38 100644
+--- a/src/util.rs
++++ b/src/util.rs
+@@ -1,13 +1,15 @@
+-use crate::error::Result;
++use crate::error::{Error, Result};
+ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+ use base64::Engine;
+-use rand::rngs::OsRng;
+-use rand::RngCore;
++use rand::rngs::SysRng;
++use rand::TryRng;
+ use regex::Regex;
+ 
+ pub fn generate_firebase_fid() -> Result<String> {
+     let mut fid = [0u8; 17];
+-    OsRng.fill_bytes(&mut fid);
++    SysRng
++        .try_fill_bytes(&mut fid)
++        .map_err(|err| Error::Crypto(format!("no randomness from the system: {err}")))?;
+     fid[0] = 0b0111_0000 | (fid[0] & 0b0000_1111);
+     let mut encoded = URL_SAFE_NO_PAD.encode(fid);
+     encoded.truncate(22);
+diff --git b/tests/register.rs b/tests/register.rs
+new file mode 100644
+index 0000000..ad6486f
+--- /dev/null
++++ b/tests/register.rs
+@@ -0,0 +1,242 @@
++//! `FcmClient::register` against a loopback HTTPS server standing in for
++//! Google's hosts: what is sent, and how the answers are read.
++
++use std::collections::HashMap;
++use std::io::{BufRead, BufReader, Read, Write};
++use std::net::TcpListener;
++use std::sync::mpsc;
++
++use fcm_receiver_rs::client::{AndroidApp, FcmClient};
++use fcm_receiver_rs::http_client::build_endpoint_url;
++use fcm_receiver_rs::proto::{ProtoEncoder, WireType};
++use fcm_receiver_rs::Error;
++use openssl::asn1::Asn1Time;
++use openssl::hash::MessageDigest;
++use openssl::pkey::PKey;
++use openssl::rsa::Rsa;
++use openssl::x509::{X509NameBuilder, X509};
++
++const ANDROID_ID: u64 = 0x3a5c_0123_4567_89ab;
++const SECURITY_TOKEN: u64 = 0xfedc_ba98_7654_3210;
++const HOSTS: [&str; 3] = [
++    "android.clients.google.com",
++    "firebaseinstallations.googleapis.com",
++    "fcmregistrations.googleapis.com",
++];
++
++struct Request {
++    line: String,
++    headers: HashMap<String, String>,
++    body: Vec<u8>,
++}
++
++impl Request {
++    fn form(&self) -> HashMap<String, String> {
++        url::form_urlencoded::parse(&self.body).into_owned().collect()
++    }
++
++    fn json(&self) -> serde_json::Value {
++        serde_json::from_slice(&self.body).unwrap()
++    }
++}
++
++fn identity() -> native_tls::Identity {
++    let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
++    let mut name = X509NameBuilder::new().unwrap();
++    name.append_entry_by_text("CN", "loopback").unwrap();
++    let name = name.build();
++    let mut cert = X509::builder().unwrap();
++    cert.set_version(2).unwrap();
++    cert.set_subject_name(&name).unwrap();
++    cert.set_issuer_name(&name).unwrap();
++    cert.set_pubkey(&key).unwrap();
++    cert.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
++    cert.set_not_after(&Asn1Time::days_from_now(2).unwrap()).unwrap();
++    cert.sign(&key, MessageDigest::sha256()).unwrap();
++    native_tls::Identity::from_pkcs8(
++        &cert.build().to_pem().unwrap(),
++        &key.private_key_to_pem_pkcs8().unwrap(),
++    )
++    .unwrap()
++}
++
++/// Answers one request per connection with `answers` in turn, and hands on
++/// what was asked.
++fn serve(answers: Vec<(&'static str, Vec<u8>)>) -> (reqwest::blocking::Client, mpsc::Receiver<Request>) {
++    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
++    let address = listener.local_addr().unwrap();
++    let acceptor = native_tls::TlsAcceptor::new(identity()).unwrap();
++    let (tx, rx) = mpsc::channel();
++    std::thread::spawn(move || {
++        for (status, answer) in answers {
++            let (stream, _) = listener.accept().unwrap();
++            let mut stream = BufReader::new(acceptor.accept(stream).unwrap());
++            let mut line = String::new();
++            stream.read_line(&mut line).unwrap();
++            let mut headers = HashMap::new();
++            loop {
++                let mut header = String::new();
++                stream.read_line(&mut header).unwrap();
++                let Some((name, value)) = header.trim_end().split_once(':') else {
++                    break;
++                };
++                headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
++            }
++            let mut body = vec![0; headers["content-length"].parse().unwrap()];
++            stream.read_exact(&mut body).unwrap();
++            let head = format!(
++                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
++                answer.len()
++            );
++            let stream = stream.get_mut();
++            stream.write_all(head.as_bytes()).unwrap();
++            stream.write_all(&answer).unwrap();
++            stream.flush().unwrap();
++            let _ = stream.shutdown();
++            let line = line.trim_end().to_owned();
++            let _ = tx.send(Request { line, headers, body });
++        }
++    });
++    let mut client = reqwest::blocking::Client::builder()
++        .tls_backend_native()
++        .http1_only()
++        .no_proxy()
++        .tls_danger_accept_invalid_certs(true);
++    for host in HOSTS {
++        client = client.resolve(host, address);
++    }
++    (client.build().unwrap(), rx)
++}
++
++fn check_in_answer() -> Vec<u8> {
++    let mut out = ProtoEncoder::new();
++    out.encode_bool(1, true);
++    out.encode_int64(3, 1_790_000_000_000);
++    out.encode_fixed64(7, ANDROID_ID);
++    out.encode_fixed64(8, SECURITY_TOKEN);
++    // A field this crate doesn't know.
++    out.encode_field_number(11, WireType::LengthDelimited);
++    out.encode_varint_value(2);
++    let mut out = out.into_bytes();
++    out.extend_from_slice(b"ok");
++    out
++}
++
++fn client(http: reqwest::blocking::Client) -> FcmClient {
++    let mut client = FcmClient::with_http_client(
++        "api-key".into(),
++        "1:1234:web:abcd".into(),
++        "project".into(),
++        http,
++    );
++    client.create_new_keys().unwrap();
++    client
++}
++
++fn login() -> String {
++    format!("AidLogin {ANDROID_ID}:{SECURITY_TOKEN}")
++}
++
++#[test]
++fn android_tokens_are_registered_against_the_installation() {
++    let (http, asked) = serve(vec![
++        ("200 OK", check_in_answer()),
++        (
++            "200 OK",
++            br#"{"name":"projects/1234/installations/given","fid":"given-installation-id0","refreshToken":"r","authToken":{"token":"install-auth","expiresIn":"604800s"}}"#.to_vec(),
++        ),
++        ("200 OK", b"token=given-installation-id0:APA91b_token".to_vec()),
++    ]);
++    let mut client = client(http);
++    client.android_app = Some(AndroidApp {
++        gcm_sender_id: "1234".into(),
++        android_package: "com.example.mail".into(),
++        android_package_cert: "AB12".into(),
++    });
++    let (fcm, gcm, android_id, security_token) = client.register().unwrap();
++    assert_eq!(fcm, "given-installation-id0:APA91b_token");
++    assert_eq!(gcm, "");
++    assert_eq!((android_id, security_token), (ANDROID_ID, SECURITY_TOKEN));
++
++    let check_in = asked.recv().unwrap();
++    assert_eq!(check_in.line, "POST /checkin HTTP/1.1");
++    assert_eq!(check_in.headers["content-type"], "application/x-protobuf");
++    assert!(!check_in.body.is_empty());
++
++    let install = asked.recv().unwrap();
++    assert_eq!(install.line, "POST /v1/projects/project/installations HTTP/1.1");
++    assert_eq!(install.headers["x-goog-api-key"], "api-key");
++    assert_eq!(install.headers["x-android-package"], "com.example.mail");
++    assert_eq!(install.headers["x-android-cert"], "AB12");
++    let body = install.json();
++    assert_eq!(body["appId"], "1:1234:web:abcd");
++    assert_eq!(body["sdkVersion"], "a:17.0.0");
++    let fid = body["fid"].as_str().unwrap();
++    assert_eq!(fid.len(), 22);
++    assert!(matches!(fid.as_bytes()[0], b'c'..=b'f'), "a Firebase installation id: {fid}");
++
++    let register = asked.recv().unwrap();
++    assert_eq!(register.line, "POST /c2dm/register3 HTTP/1.1");
++    assert_eq!(register.headers["authorization"], login());
++    let form = register.form();
++    assert_eq!(form["X-appid"], "given-installation-id0");
++    assert_eq!(form["X-Goog-Firebase-Installations-Auth"], "install-auth");
++    assert_eq!(form["app"], "com.example.mail");
++    assert_eq!(form["cert"], "AB12");
++    assert_eq!(form["sender"], "1234");
++    assert_eq!(form["X-subtype"], "1234");
++    assert_eq!(form["device"], ANDROID_ID.to_string());
++}
++
++#[test]
++fn web_push_tokens_carry_the_keys() {
++    let (http, asked) = serve(vec![
++        ("200 OK", check_in_answer()),
++        ("200 OK", b"token=gcm-token".to_vec()),
++        ("200 OK", br#"{"authToken":{"token":"install-auth"}}"#.to_vec()),
++        (
++            "200 OK",
++            br#"{"name":"projects/1234/registrations/x","token":"fcm-token","web":{}}"#.to_vec(),
++        ),
++    ]);
++    let mut client = client(http);
++    client.vapid_key = "vapid".into();
++    let (fcm, gcm, ..) = client.register().unwrap();
++    assert_eq!((fcm.as_str(), gcm.as_str()), ("fcm-token", "gcm-token"));
++
++    asked.recv().unwrap();
++    let register = asked.recv().unwrap();
++    assert_eq!(register.headers["authorization"], login());
++    let form = register.form();
++    assert_eq!(form["app"], "org.chromium.linux");
++    assert!(!form.contains_key("X-appid"));
++    assert_eq!(asked.recv().unwrap().json()["sdkVersion"], "w:0.6.4");
++    let web = asked.recv().unwrap();
++    assert_eq!(web.line, "POST /v1/projects/project/registrations HTTP/1.1");
++    assert_eq!(web.headers["x-goog-firebase-installations-auth"], "install-auth");
++    let web = web.json();
++    assert_eq!(web["web"]["applicationPubKey"], "vapid");
++    assert_eq!(web["web"]["endpoint"], build_endpoint_url("gcm-token"));
++    // An uncompressed P-256 point and 16 bytes, base64url without padding.
++    assert_eq!(web["web"]["p256dh"].as_str().unwrap().len(), 87);
++    assert_eq!(web["web"]["auth"].as_str().unwrap().len(), 22);
++}
++
++#[test]
++fn refusals_are_errors() {
++    let refused = |answers| {
++        let (http, _asked) = serve(answers);
++        let mut client = client(http);
++        client.register().unwrap_err()
++    };
++    let e = refused(vec![
++        ("200 OK", check_in_answer()),
++        ("200 OK", b"Error=PHONE_REGISTRATION_ERROR".to_vec()),
++    ]);
++    assert!(matches!(&e, Error::Other(m) if m == "PHONE_REGISTRATION_ERROR"), "{e}");
++    let e = refused(vec![("503 Service Unavailable", b"later".to_vec())]);
++    assert!(e.to_string().contains("503"), "{e}");
++    // The connection breaks off: a network error, which callers retry.
++    let e = refused(vec![]);
++    assert!(matches!(e, Error::Http(_)), "{e}");
++}

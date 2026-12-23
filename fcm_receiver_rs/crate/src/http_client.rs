@@ -84,7 +84,12 @@ pub struct FcmRegisterRequest<'a> {
 }
 
 pub fn build_default_http_client() -> Result<Client> {
-    let client = Client::builder().build()?;
+    let client = Client::builder()
+        // As with reqwest 0.11, whatever features the app's other crates
+        // turn on: the system's certificates, over HTTP/1.1.
+        .tls_backend_native()
+        .http1_only()
+        .build()?;
     Ok(client)
 }
 

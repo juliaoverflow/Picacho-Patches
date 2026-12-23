@@ -1,10 +1,10 @@
-Left and Right move the way they point in the text's own direction
+Left and Right move the way they point in the text's own direction (needs gpui's 0002, whose layouts have a private field: a test fills one in)
 
 diff --git a/src/input/base/movement.rs b/src/input/base/movement.rs
-index 35193e2..f1ffc5d 100644
+index 35193e2..3e3c633 100644
 --- a/src/input/base/movement.rs
 +++ b/src/input/base/movement.rs
-@@ -316,37 +316,36 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -316,37 +316,40 @@ impl<M: InputModeKind> InputBaseState<M> {
          );
      }
  
@@ -23,8 +23,10 @@ index 35193e2..f1ffc5d 100644
 +    /// The paragraph's direction is its text's: that of its first letter
 +    /// (skipping isolated runs), as the text is laid out, so the arrows move
 +    /// the way they point in Hebrew text in a left-to-right window and in
-+    /// English text in a right-to-left one. A line without letters takes
-+    /// the layout's direction: this crate's, or the window's (GPUI's).
++    /// English text in a right-to-left one. A line without letters (digits,
++    /// punctuation) is laid out left to right; only an empty one, which has
++    /// nothing to point along, takes the layout's direction: this crate's,
++    /// or the window's (GPUI's).
      pub(super) fn arrows_mirrored(&self, cx: &App) -> bool {
 -        crate::LayoutDirection::global(cx).is_rtl()
 -            && !self.is_code_editor()
@@ -64,16 +66,125 @@ index 35193e2..f1ffc5d 100644
 +            unicode_bidi::Direction::Rtl => true,
 +            unicode_bidi::Direction::Ltr => false,
 +            unicode_bidi::Direction::Mixed => {
-+                crate::LayoutDirection::global(cx).is_rtl() || cx.layout_direction().is_rtl()
++                line.trim_end_matches('\r').is_empty()
++                    && (crate::LayoutDirection::global(cx).is_rtl()
++                        || cx.layout_direction().is_rtl())
 +            }
 +        }
      }
  
      pub(super) fn left(&mut self, _: &MoveLeft, window: &mut Window, cx: &mut Context<Self>) {
-@@ -548,3 +547,6 @@ impl<M: InputModeKind> InputBaseState<M> {
+@@ -548,3 +551,6 @@ impl<M: InputModeKind> InputBaseState<M> {
          );
      }
  }
 +
 +/// How many characters of a line are read for its direction.
 +const PARAGRAPH_DIRECTION_SCAN: usize = 4096;
+diff --git a/src/input/base/state.rs b/src/input/base/state.rs
+index 72a1bc6..ccdd7c4 100644
+--- a/src/input/base/state.rs
++++ b/src/input/base/state.rs
+@@ -15866,11 +15866,54 @@ mod tests {
+         });
+         assert_eq!(selection(&mut cx).2, text.find(' ').unwrap());
+ 
+-        // Left to right keeps the logical meaning.
++        // A left-to-right layout draws the paragraph right to left all the
++        // same, so the arrows still move the way they point. (Upstream
++        // expects 6 here, the logical move: its arrows follow the layout.)
+         cx.update(|_, cx| crate::LayoutDirection::Ltr.set_global(cx));
+         place(&mut cx, 4);
+         cx.update(|window, cx| input.update(cx, |s, cx| s.right(&MoveRight, window, cx)));
+-        assert_eq!(selection(&mut cx).2, 6);
++        assert_eq!(selection(&mut cx).2, 2);
++    }
++
++    /// An empty line has nothing to point along: the arrows cross it the way
++    /// the layout reads, so Left walks down a right-to-left text through it.
++    #[gpui::test]
++    fn test_arrows_cross_empty_lines_in_the_layouts_direction(cx: &mut TestAppContext) {
++        let view = multi_line(cx);
++        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
++        let input = view.input;
++        let text = "אב\n\nגד";
++        let walk = |cx: &mut VisualTestContext, from: usize, left: bool| {
++            cx.update(|window, cx| {
++                input.update(cx, |state, cx| {
++                    state.set_value(text, window, cx);
++                    let id = state.selections.generate_id();
++                    state
++                        .selections
++                        .replace_all(vec![CursorSelection::new(id, from, from)]);
++                    for _ in 0..2 {
++                        if left {
++                            state.left(&MoveLeft, window, cx);
++                        } else {
++                            state.right(&MoveRight, window, cx);
++                        }
++                    }
++                })
++            });
++            input.read_with(cx, |state, _| state.active_selection().cursor_offset())
++        };
++        let (end_of_first, start_of_last) = (4, 6);
++
++        cx.update(|_, cx| crate::LayoutDirection::Rtl.set_global(cx));
++        assert_eq!(walk(&mut cx, end_of_first, true), start_of_last);
++        assert_eq!(walk(&mut cx, start_of_last, false), end_of_first);
++
++        // The window's direction (GPUI's) counts as this crate's does.
++        cx.update(|_, cx| {
++            crate::LayoutDirection::Ltr.set_global(cx);
++            cx.set_layout_direction(gpui::LayoutDirection::RightToLeft);
++        });
++        assert_eq!(walk(&mut cx, end_of_first, true), start_of_last);
+     }
+ 
+     #[gpui::test]
+diff --git a/src/text_selection.rs b/src/text_selection.rs
+index ef6a325..6418016 100644
+--- a/src/text_selection.rs
++++ b/src/text_selection.rs
+@@ -5237,24 +5237,25 @@ mod tests {
+             is_emoji: false,
+         })
+         .collect();
+-        let wrapped = Arc::new(WrappedLineLayout {
+-            unwrapped_layout: Arc::new(LineLayout {
+-                font_size: px(16.),
+-                width: px(56.),
+-                ascent: px(12.),
+-                descent: px(4.),
+-                runs: vec![ShapedRun {
+-                    font_id: gpui::FontId(0),
+-                    glyphs,
+-                }],
+-                len: text.len(),
+-            }),
+-            wrap_boundaries: smallvec::smallvec![WrapBoundary {
+-                run_ix: 0,
+-                glyph_ix: 4,
++        // GPUI's patched layout has a private field, so it is filled in.
++        let mut wrapped = WrappedLineLayout::default();
++        wrapped.unwrapped_layout = Arc::new(LineLayout {
++            font_size: px(16.),
++            width: px(56.),
++            ascent: px(12.),
++            descent: px(4.),
++            runs: vec![ShapedRun {
++                font_id: gpui::FontId(0),
++                glyphs,
+             }],
+-            wrap_width: Some(px(32.)),
++            len: text.len(),
+         });
++        wrapped.wrap_boundaries = smallvec::smallvec![WrapBoundary {
++            run_ix: 0,
++            glyph_ix: 4,
++        }];
++        wrapped.wrap_width = Some(px(32.));
++        let wrapped = Arc::new(wrapped);
+         let lines = [wrapped];
+         let layout = SelectionLayout {
+             lines: &lines,
