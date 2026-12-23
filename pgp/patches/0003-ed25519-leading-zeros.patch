@@ -1,0 +1,635 @@
+Unlocked secret keys are checked against the sum of the octets read: GnuPG keeps the leading zeros of a version 4 Ed25519 secret, and 1 in 256 failed with "Invalid checksum".
+
+diff --git a/Cargo.toml b/Cargo.toml
+index da209b7..56f550a 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -92,6 +92,10 @@ path = "tests/backward-compat.rs"
+ name = "carol"
+ path = "tests/carol.rs"
+ 
++[[test]]
++name = "ed25519_leading_zeros"
++path = "tests/ed25519_leading_zeros.rs"
++
+ [[test]]
+ name = "evn"
+ path = "tests/evn.rs"
+diff --git a/src/types/params/plain_secret.rs b/src/types/params/plain_secret.rs
+index 3312f3d..eb605be 100644
+--- a/src/types/params/plain_secret.rs
++++ b/src/types/params/plain_secret.rs
+@@ -1,9 +1,5 @@
+-use std::{
+-    hash::Hasher,
+-    io::{self, BufRead},
+-};
++use std::io::{self, BufRead};
+ 
+-use byteorder::{BigEndian, ByteOrder};
+ use bytes::{BufMut, Bytes, BytesMut};
+ use hkdf::Hkdf;
+ use log::debug;
+@@ -280,16 +276,27 @@ impl PlainSecretParams {
+         alg: PublicKeyAlgorithm,
+         public_params: &PublicParams,
+     ) -> Result<Self> {
+-        let params = Self::try_from_reader_inner(&mut i, alg, public_params)?;
+-        if version == KeyVersion::V3 || version == KeyVersion::V4 {
+-            let checksum = i.read_arr::<2>()?;
+-            params.compare_checksum_simple(&checksum)?;
+-            ensure!(
+-                !i.has_remaining()?,
+-                "failed to process full secret key material"
+-            );
++        if version != KeyVersion::V3 && version != KeyVersion::V4 {
++            return Self::try_from_reader_inner(&mut i, alg, public_params);
+         }
+ 
++        // The checksum is of the octets as they are, not as they'd be written: GnuPG keeps the
++        // leading zeros of an EdDSA secret, which an MPI of it hasn't.
++        let data = Zeroizing::new(i.rest()?.to_vec());
++        let mut rest = &data[..];
++        let params = Self::try_from_reader_inner(&mut rest, alg, public_params)?;
++        let checksum = rest.read_arr::<2>()?;
++        ensure!(
++            rest.is_empty(),
++            "failed to process full secret key material"
++        );
++        let secret = data.split_last_chunk::<2>().map_or(&[][..], |(s, _)| s);
++        ensure_eq!(
++            u16::from_be_bytes(checksum),
++            checksum::calculate_simple(secret),
++            "Invalid checksum"
++        );
++
+         Ok(params)
+     }
+ 
+@@ -692,17 +699,6 @@ impl PlainSecretParams {
+         sum
+     }
+ 
+-    fn compare_checksum_simple(&self, other: &[u8]) -> Result<()> {
+-        let mut hasher = checksum::SimpleChecksum::default();
+-        self.to_writer_raw(&mut hasher)?;
+-        ensure_eq!(
+-            BigEndian::read_u16(other),
+-            hasher.finish() as u16,
+-            "Invalid checksum"
+-        );
+-        Ok(())
+-    }
+-
+     fn to_writer_raw<W: io::Write>(&self, writer: &mut W) -> Result<()> {
+         match self {
+             PlainSecretParams::RSA(key) => {
+@@ -999,4 +995,89 @@ mod tests {
+             prop_assert_eq!(secret_params, new_params);
+         }
+     }
++
++    /// A secret that starts with zero octets: with them, as GnuPG writes it, and without, as an
++    /// MPI has it (the native formats aren't MPIs, and always have all octets).
++    #[test]
++    fn secrets_with_leading_zeros() {
++        use crate::{composed::KeyType, types::PublicParams};
++
++        let mpis = [
++            KeyType::Ed25519Legacy,
++            KeyType::ECDH(ECCCurve::Curve25519Legacy),
++            KeyType::ECDH(ECCCurve::P256),
++            KeyType::ECDH(ECCCurve::BrainpoolP384r1),
++            KeyType::ECDSA(ECCCurve::P256),
++            KeyType::ECDSA(ECCCurve::P521),
++        ];
++        let native = [
++            KeyType::Ed25519,
++            KeyType::X25519,
++            KeyType::Ed448,
++            KeyType::X448,
++        ];
++        let with_checksum = |mut secret: Vec<u8>| {
++            secret.extend(checksum::calculate_simple(&secret).to_be_bytes());
++            secret
++        };
++        for (typ, is_mpi) in mpis
++            .iter()
++            .map(|typ| (typ, true))
++            .chain(native.iter().map(|typ| (typ, false)))
++        {
++            let (public, generated) = typ.generate(&mut rand::rng()).unwrap();
++            let crate::types::SecretParams::Plain(generated) = &generated else {
++                panic!("made without a password")
++            };
++            let size = match generated {
++                PlainSecretParams::EdDSALegacy(_) => 32,
++                PlainSecretParams::ECDH(key) => key.curve().secret_key_length(),
++                PlainSecretParams::ECDSA(key) => key.curve().secret_key_length(),
++                native => native.write_len_raw(),
++            };
++            for zeros in 1..=2 {
++                // Such that clamping X25519's and X448's changes nothing.
++                let mut secret = vec![0x78; size];
++                secret[..zeros].fill(0);
++                if matches!(typ, KeyType::X448) {
++                    secret[size - 1] = 0xf8;
++                }
++                let (padded, written) = if is_mpi {
++                    let bits = u16::try_from(8 * size).unwrap();
++                    let stripped = Mpi::from_slice(&secret).to_bytes().unwrap();
++                    assert_eq!(stripped.len(), 2 + size - zeros);
++                    ([&bits.to_be_bytes()[..], &secret].concat(), stripped)
++                } else {
++                    (secret.clone(), secret)
++                };
++                let written = with_checksum(written);
++                let read = |data: &[u8]| {
++                    let version = KeyVersion::V4;
++                    PlainSecretParams::try_from_reader(data, version, typ.to_alg(), &public)
++                };
++                let key = read(&with_checksum(padded.clone())).unwrap();
++                assert!(read(&written).unwrap() == key, "{typ:?}");
++                let mut out = Vec::new();
++                key.to_writer(&mut out, KeyVersion::V4).unwrap();
++                assert_eq!(out, written, "{typ:?}");
++                assert_eq!(key.write_len(KeyVersion::V4), out.len());
++                assert_eq!(key.checksum_simple(), out[out.len() - 2..]);
++
++                // As in a locked key, which has no such checksum.
++                let locked = PlainSecretParams::try_from_reader_no_checksum(
++                    &padded[..],
++                    KeyVersion::V4,
++                    typ.to_alg(),
++                    &public,
++                );
++                assert!(locked.unwrap() == key);
++                // The public key has the size it has to, whatever its octets.
++                let public = PublicParams::try_from(&key).unwrap();
++                let mut out = Vec::new();
++                public.to_writer(&mut out).unwrap();
++                let again = PublicParams::try_from_reader(typ.to_alg(), None, &out[..]).unwrap();
++                assert_eq!(again, public);
++            }
++        }
++    }
+ }
+diff --git b/tests/ed25519_leading_zeros/note.txt b/tests/ed25519_leading_zeros/note.txt
+new file mode 100644
+index 0000000..487c4a0
+--- /dev/null
++++ b/tests/ed25519_leading_zeros/note.txt
+@@ -0,0 +1 @@
++Meet at noon.
+diff --git b/tests/ed25519_leading_zeros/public1.pub.asc b/tests/ed25519_leading_zeros/public1.pub.asc
+new file mode 100644
+index 0000000..94f9f8c
+--- /dev/null
++++ b/tests/ed25519_leading_zeros/public1.pub.asc
+@@ -0,0 +1,9 @@
++-----BEGIN PGP PUBLIC KEY BLOCK-----
++
++mDMEaVunwBYJKwYBBAHaRw8BAQdAAI0lRAKR0C+zAlR1wV5V0XhxazPknXsUEDQs
++T+lO8X20BGsxODaIkAQTFgoAOBYhBPzCQp7QSAvHIZWuJQmiHiMw3PlXBQJpW6fA
++AhsDBQsJCAcCBhUKCQgLAgQWAgMBAh4BAheAAAoJEAmiHiMw3PlXJZ8A/1FBeCAE
++sCdHMXNzhuLLH00k6lTZSkIWK1NnPOPI43J0AP9CLOHJpub1cxEm7EvdlS+ynptI
++U0aGgWWIuosGT9NzBA==
++=KwZt
++-----END PGP PUBLIC KEY BLOCK-----
+diff --git b/tests/ed25519_leading_zeros/public1.sec.asc b/tests/ed25519_leading_zeros/public1.sec.asc
+new file mode 100644
+index 0000000..f5c88b4
+--- /dev/null
++++ b/tests/ed25519_leading_zeros/public1.sec.asc
+@@ -0,0 +1,10 @@
++-----BEGIN PGP PRIVATE KEY BLOCK-----
++
++lFgEaVunwBYJKwYBBAHaRw8BAQdAAI0lRAKR0C+zAlR1wV5V0XhxazPknXsUEDQs
++T+lO8X0AAP0Q0JyWVBtPr9e2gPqOtUyHAoHYkrCODaT+2E2UYaG7vhKntARrMTg2
++iJAEExYKADgWIQT8wkKe0EgLxyGVriUJoh4jMNz5VwUCaVunwAIbAwULCQgHAgYV
++CgkICwIEFgIDAQIeAQIXgAAKCRAJoh4jMNz5VyWfAP9RQXggBLAnRzFzc4biyx9N
++JOpU2UpCFitTZzzjyONydAD/Qizhyabm9XMRJuxL3ZUvsp6bSFNGhoFliLqLBk/T
++cwQ=
++=f4Lr
++-----END PGP PRIVATE KEY BLOCK-----
+diff --git b/tests/ed25519_leading_zeros/public1.sig.asc b/tests/ed25519_leading_zeros/public1.sig.asc
+new file mode 100644
+index 0000000..3ac3007
+--- /dev/null
++++ b/tests/ed25519_leading_zeros/public1.sig.asc
+@@ -0,0 +1,7 @@
++-----BEGIN PGP SIGNATURE-----
++
++iHUEABYKAB0WIQT8wkKe0EgLxyGVriUJoh4jMNz5VwUCaVunwAAKCRAJoh4jMNz5
++V820AQDvVPtupJqMcG3wPQ6ebT5lT2+EIU2vL7/7wf6Xh+jZ7wD+P9uHjNH2YYph
++lAjfiHdk5UR/oWCG2IlFS+oo6PJc+QA=
++=N9HG
++-----END PGP SIGNATURE-----
+diff --git b/tests/ed25519_leading_zeros/public2.pub.asc b/tests/ed25519_leading_zeros/public2.pub.asc
+new file mode 100644
+index 0000000..918ad10
+--- /dev/null
++++ b/tests/ed25519_leading_zeros/public2.pub.asc
+@@ -0,0 +1,9 @@
++-----BEGIN PGP PUBLIC KEY BLOCK-----
++
++mDMEaVunwBYJKwYBBAHaRw8BAQdAAAAcdJSMQ33WXHVv6LSRVM1eqzcOcIOAfzVh
++zHOv3TK0Ams5iJAEExYKADgWIQStdlHrAUb90N9Fh2fglBroNJ+XvwUCaVunwAIb
++AwULCQgHAgYVCgkICwIEFgIDAQIeAQIXgAAKCRDglBroNJ+Xv2nnAP0TQlgNaz9p
++n6ebynwvt9R+exckzVZg1xqhQEhUE/MUbAEA6Q1ZQsb65ZG5BMjn7e/r+Cn8rVLO
++l6+FzXZzk13kDwk=
++=bCK2
++-----END PGP PUBLIC KEY BLOCK-----
+diff --git b/tests/ed25519_leading_zeros/public2.sec.asc b/tests/ed25519_leading_zeros/public2.sec.asc
+new file mode 100644
+index 0000000..22ba38e
+--- /dev/null
++++ b/tests/ed25519_leading_zeros/public2.sec.asc
+@@ -0,0 +1,9 @@
++-----BEGIN PGP PRIVATE KEY BLOCK-----
++
++lFgEaVunwBYJKwYBBAHaRw8BAQdAAAAcdJSMQ33WXHVv6LSRVM1eqzcOcIOAfzVh
++zHOv3TIAAP9bCKGo4Mvj1Stpp7RRJdf+JSmE+J6TFYKUyrmhBA9Y2BHVtAJrOYiQ
++BBMWCgA4FiEErXZR6wFG/dDfRYdn4JQa6DSfl78FAmlbp8ACGwMFCwkIBwIGFQoJ
++CAsCBBYCAwECHgECF4AACgkQ4JQa6DSfl79p5wD9E0JYDWs/aZ+nm8p8L7fUfnsX
++JM1WYNcaoUBIVBPzFGwBAOkNWULG+uWRuQTI5+3v6/gp/K1Szpevhc12c5Nd5A8J
++=9UPK
++-----END PGP PRIVATE KEY BLOCK-----
+diff --git b/tests/ed25519_leading_zeros/public2.sig.asc b/tests/ed25519_leading_zeros/public2.sig.asc
+new file mode 100644
+index 0000000..3be250d
+--- /dev/null
++++ b/tests/ed25519_leading_zeros/public2.sig.asc
+@@ -0,0 +1,7 @@
++-----BEGIN PGP SIGNATURE-----
++
++iHUEABYKAB0WIQStdlHrAUb90N9Fh2fglBroNJ+XvwUCaVunwAAKCRDglBroNJ+X
++v9ExAQCgyO9vKpHY4ZE4SVLWpimpFUDZvWx6OMhn5+yLNXcf0wD/dJ7LzO4Psw+b
++26H7p9V2THUbPRhCjSWdHHt4VwRvTQ8=
++=9WH4
++-----END PGP SIGNATURE-----
+diff --git b/tests/ed25519_leading_zeros/secret1.locked.sec.asc b/tests/ed25519_leading_zeros/secret1.locked.sec.asc
+new file mode 100644
+index 0000000..88864a0
+--- /dev/null
++++ b/tests/ed25519_leading_zeros/secret1.locked.sec.asc
+@@ -0,0 +1,10 @@
++-----BEGIN PGP PRIVATE KEY BLOCK-----
++
++lIYEaVunwBYJKwYBBAHaRw8BAQdADRunLgdcNL/X0YVvDxJNQJPUUUGhSEAqCAuv
++WUVnFDv+BwMC+Cz8osKDIKn/RYC1QrhdmzqAoCEU+pEr4V9yhHUIjcVr7M2Vu5ZD
++En7xiJefOL5PCdxYaDT9HnHqqS6HLg9rhonOV5IqSEAkiJYL/S5mOrQCazeIkAQT
++FgoAOBYhBEHPOU3F9oJ2dmHj5X3HP4JSsAqvBQJpW6fAAhsDBQsJCAcCBhUKCQgL
++AgQWAgMBAh4BAheAAAoJEH3HP4JSsAqvxgEA/05BHwSVMQEvAu3HOB73osT5l+rr
++mwWoeKL6l122Q6XFAQCgvg359ZOPh+FSY0b2bJtvPjjVXhFrVSyDFt1NU5hBAQ==
++=HDhm
++-----END PGP PRIVATE KEY BLOCK-----
+diff --git b/tests/ed25519_leading_zeros/secret1.pub.asc b/tests/ed25519_leading_zeros/secret1.pub.asc
+new file mode 100644
+index 0000000..f56b080
+--- /dev/null
++++ b/tests/ed25519_leading_zeros/secret1.pub.asc
+@@ -0,0 +1,9 @@
++-----BEGIN PGP PUBLIC KEY BLOCK-----
++
++mDMEaVunwBYJKwYBBAHaRw8BAQdADRunLgdcNL/X0YVvDxJNQJPUUUGhSEAqCAuv
++WUVnFDu0Ams3iJAEExYKADgWIQRBzzlNxfaCdnZh4+V9xz+CUrAKrwUCaVunwAIb
++AwULCQgHAgYVCgkICwIEFgIDAQIeAQIXgAAKCRB9xz+CUrAKr8YBAP9OQR8ElTEB
++LwLtxzge96LE+Zfq65sFqHii+pddtkOlxQEAoL4N+fWTj4fhUmNG9mybbz441V4R
++a1UsgxbdTVOYQQE=
++=X+RJ
++-----END PGP PUBLIC KEY BLOCK-----
+diff --git b/tests/ed25519_leading_zeros/secret1.sec.asc b/tests/ed25519_leading_zeros/secret1.sec.asc
+new file mode 100644
+index 0000000..e628c25
+--- /dev/null
++++ b/tests/ed25519_leading_zeros/secret1.sec.asc
+@@ -0,0 +1,9 @@
++-----BEGIN PGP PRIVATE KEY BLOCK-----
++
++lFgEaVunwBYJKwYBBAHaRw8BAQdADRunLgdcNL/X0YVvDxJNQJPUUUGhSEAqCAuv
++WUVnFDsAAQAALvLJSA25YYnEoLKY0n0ImXuhtiLKaP1xcwmCzfI1vhDEtAJrN4iQ
++BBMWCgA4FiEEQc85TcX2gnZ2YePlfcc/glKwCq8FAmlbp8ACGwMFCwkIBwIGFQoJ
++CAsCBBYCAwECHgECF4AACgkQfcc/glKwCq/GAQD/TkEfBJUxAS8C7cc4HveixPmX
++6uubBah4ovqXXbZDpcUBAKC+Dfn1k4+H4VJjRvZsm28+ONVeEWtVLIMW3U1TmEEB
++=VENT
++-----END PGP PRIVATE KEY BLOCK-----
+diff --git b/tests/ed25519_leading_zeros/secret1.sig.asc b/tests/ed25519_leading_zeros/secret1.sig.asc
+new file mode 100644
+index 0000000..2e07f0f
+--- /dev/null
++++ b/tests/ed25519_leading_zeros/secret1.sig.asc
+@@ -0,0 +1,7 @@
++-----BEGIN PGP SIGNATURE-----
++
++iHUEABYKAB0WIQRBzzlNxfaCdnZh4+V9xz+CUrAKrwUCaVunwAAKCRB9xz+CUrAK
++r3NlAQDn4TmhGK/Vb2aGGaIMM9PjhVYZEQ6dLDh/BjDuw+sYEwD/duyR8YMeJS9f
++4cQtyFjUaBw0sK1yjIFnpA5aYfgTfwE=
++=Pa3N
++-----END PGP SIGNATURE-----
+diff --git b/tests/ed25519_leading_zeros/secret2.locked.sec.asc b/tests/ed25519_leading_zeros/secret2.locked.sec.asc
+new file mode 100644
+index 0000000..58a110a
+--- /dev/null
++++ b/tests/ed25519_leading_zeros/secret2.locked.sec.asc
+@@ -0,0 +1,10 @@
++-----BEGIN PGP PRIVATE KEY BLOCK-----
++
++lIYEaVunwBYJKwYBBAHaRw8BAQdAgLKRcXYlhDRaLHKbkBKAnF6SPbetfwN7Pih4
++7+fGp4D+BwMC8OkcuGyHot7/hLy3Wa3s513AUHodhJPtfqvH3pOTRKvXdOSaHz0C
++yplmhig+9bGCTR1WXs+WbidJPIncLUHaPyabHWU45mQ4ABktKkCsFbQEazIxN4iQ
++BBMWCgA4FiEEVY0wyCAJ8ORb2NDB+6RWc4/5q4AFAmlbp8ACGwMFCwkIBwIGFQoJ
++CAsCBBYCAwECHgECF4AACgkQ+6RWc4/5q4Ax3AEA5IVsbCz54RBuOmnhk+bDd50n
++rC9HnxswbVwAguVgPG4A/jb4zJ3+tKPah1cjS57VbfXv7xTYYzuqp+ZHt3ZI9lcG
++=RjGA
++-----END PGP PRIVATE KEY BLOCK-----
+diff --git b/tests/ed25519_leading_zeros/secret2.pub.asc b/tests/ed25519_leading_zeros/secret2.pub.asc
+new file mode 100644
+index 0000000..108c710
+--- /dev/null
++++ b/tests/ed25519_leading_zeros/secret2.pub.asc
+@@ -0,0 +1,9 @@
++-----BEGIN PGP PUBLIC KEY BLOCK-----
++
++mDMEaVunwBYJKwYBBAHaRw8BAQdAgLKRcXYlhDRaLHKbkBKAnF6SPbetfwN7Pih4
++7+fGp4C0BGsyMTeIkAQTFgoAOBYhBFWNMMggCfDkW9jQwfukVnOP+auABQJpW6fA
++AhsDBQsJCAcCBhUKCQgLAgQWAgMBAh4BAheAAAoJEPukVnOP+auAMdwBAOSFbGws
+++eEQbjpp4ZPmw3edJ6wvR58bMG1cAILlYDxuAP42+Myd/rSj2odXI0ue1W317+8U
++2GM7qqfmR7d2SPZXBg==
++=1Iru
++-----END PGP PUBLIC KEY BLOCK-----
+diff --git b/tests/ed25519_leading_zeros/secret2.sec.asc b/tests/ed25519_leading_zeros/secret2.sec.asc
+new file mode 100644
+index 0000000..6aca051
+--- /dev/null
++++ b/tests/ed25519_leading_zeros/secret2.sec.asc
+@@ -0,0 +1,10 @@
++-----BEGIN PGP PRIVATE KEY BLOCK-----
++
++lFgEaVunwBYJKwYBBAHaRw8BAQdAgLKRcXYlhDRaLHKbkBKAnF6SPbetfwN7Pih4
++7+fGp4AAAQAAAEWnVIjr7j44mInRMKEiRUwX69iUx2TtVlnoNgb9PA8gtARrMjE3
++iJAEExYKADgWIQRVjTDIIAnw5FvY0MH7pFZzj/mrgAUCaVunwAIbAwULCQgHAgYV
++CgkICwIEFgIDAQIeAQIXgAAKCRD7pFZzj/mrgDHcAQDkhWxsLPnhEG46aeGT5sN3
++nSesL0efGzBtXACC5WA8bgD+NvjMnf60o9qHVyNLntVt9e/vFNhjO6qn5ke3dkj2
++VwY=
++=FkIv
++-----END PGP PRIVATE KEY BLOCK-----
+diff --git b/tests/ed25519_leading_zeros/secret2.sig.asc b/tests/ed25519_leading_zeros/secret2.sig.asc
+new file mode 100644
+index 0000000..49722ab
+--- /dev/null
++++ b/tests/ed25519_leading_zeros/secret2.sig.asc
+@@ -0,0 +1,7 @@
++-----BEGIN PGP SIGNATURE-----
++
++iHUEABYKAB0WIQRVjTDIIAnw5FvY0MH7pFZzj/mrgAUCaVunwAAKCRD7pFZzj/mr
++gP9tAQDx5jsnzmXJazvZqFba4+u+Sbj3+fpd5Vza5X0I2BZtXQD/R3NP02zFP+J7
++KSkIaU+kj9ZUXYebFISriPilPayF4A8=
++=OrDL
++-----END PGP SIGNATURE-----
+diff --git b/tests/ed25519_leading_zeros/subkey1.locked.sec.asc b/tests/ed25519_leading_zeros/subkey1.locked.sec.asc
+new file mode 100644
+index 0000000..8d417ca
+--- /dev/null
++++ b/tests/ed25519_leading_zeros/subkey1.locked.sec.asc
+@@ -0,0 +1,18 @@
++-----BEGIN PGP PRIVATE KEY BLOCK-----
++
++lIYEaVunwBYJKwYBBAHaRw8BAQdAGqJ2CgFxPlNIws+VLFydTR3L1zDZ75T60fdI
++1vLOkA/+BwMCayCGktO08jv/RTZj/ylKBfhmPa6kMe8/8uVyPbax/w/66tRj2vZk
++znodUxQ10TTmOds2rXPBOxOTY92cFU7Z+CiJgjGXVbs48GDEceOpHrQDazMziJAE
++ExYKADgWIQTa0wejIK/qMyhIm/P798L+3WW2bwUCaVunwAIbAwULCQgHAgYVCgkI
++CwIEFgIDAQIeAQIXgAAKCRD798L+3WW2b/2gAP9PiVdHA2DAPyWivHxv+FbERZ0k
++YoZMDrET5yyBM0bdOAEAxJ/ylJmQ9AA3JXLkKIcQPvTXFDPp08o+seS1HoyyVACc
++hgRpW6fAFgkrBgEEAdpHDwEBB0D3YlwBVgLRfP12RQOzWjwJvbUgD9RD0eEqMZ2z
++GPq6Dv4HAwL8w4hoJMhOe/9lY1VeE2fYK3DELF+eEvtxz4nuNDfQ1byvYDTSmzL3
++wSQO56iXBj8TyQoooR6KwdLjXFVPI46Qy0bUlMT6oAtudRFm8VppiO8EGBYKACAW
++IQTa0wejIK/qMyhIm/P798L+3WW2bwUCaVunwAIbAgCBCRD798L+3WW2b3YgBBkW
++CgAdFiEEbdNsqxKqKQLgINqRSlzmDmuTH34FAmlbp8AACgkQSlzmDmuTH34PvAD9
++GqJ9TdcYyIH/ca7FEQCGsTtJkiqP8Ys63EiX5shSKhEBANYBnX6tsilxSW769RsQ
++h+n2ms8aj5Rbp2zFjf1y6aYPgkEA/RPcdNOriTSqWab5v95uWuPyOYVyQN5tC6VW
++j9J+VoLaAQCM6Ol9qCLbU4KRlINgaAMvSWV6AMynYZ8s4Inu25HADw==
++=llUx
++-----END PGP PRIVATE KEY BLOCK-----
+diff --git b/tests/ed25519_leading_zeros/subkey1.pub.asc b/tests/ed25519_leading_zeros/subkey1.pub.asc
+new file mode 100644
+index 0000000..21f0210
+--- /dev/null
++++ b/tests/ed25519_leading_zeros/subkey1.pub.asc
+@@ -0,0 +1,15 @@
++-----BEGIN PGP PUBLIC KEY BLOCK-----
++
++mDMEaVunwBYJKwYBBAHaRw8BAQdAGqJ2CgFxPlNIws+VLFydTR3L1zDZ75T60fdI
++1vLOkA+0A2szM4iQBBMWCgA4FiEE2tMHoyCv6jMoSJvz+/fC/t1ltm8FAmlbp8AC
++GwMFCwkIBwIGFQoJCAsCBBYCAwECHgECF4AACgkQ+/fC/t1ltm/9oAD/T4lXRwNg
++wD8lorx8b/hWxEWdJGKGTA6xE+csgTNG3TgBAMSf8pSZkPQANyVy5CiHED701xQz
++6dPKPrHktR6MslQAuDMEaVunwBYJKwYBBAHaRw8BAQdA92JcAVYC0Xz9dkUDs1o8
++Cb21IA/UQ9HhKjGdsxj6ug6I7wQYFgoAIBYhBNrTB6Mgr+ozKEib8/v3wv7dZbZv
++BQJpW6fAAhsCAIEJEPv3wv7dZbZvdiAEGRYKAB0WIQRt02yrEqopAuAg2pFKXOYO
++a5MffgUCaVunwAAKCRBKXOYOa5Mffg+8AP0aon1N1xjIgf9xrsURAIaxO0mSKo/x
++izrcSJfmyFIqEQEA1gGdfq2yKXFJbvr1GxCH6faazxqPlFunbMWN/XLppg+CQQD9
++E9x006uJNKpZpvm/3m5a4/I5hXJA3m0LpVaP0n5WgtoBAIzo6X2oIttTgpGUg2Bo
++Ay9JZXoAzKdhnyzgie7bkcAP
++=rkJE
++-----END PGP PUBLIC KEY BLOCK-----
+diff --git b/tests/ed25519_leading_zeros/subkey1.sec.asc b/tests/ed25519_leading_zeros/subkey1.sec.asc
+new file mode 100644
+index 0000000..403f5dd
+--- /dev/null
++++ b/tests/ed25519_leading_zeros/subkey1.sec.asc
+@@ -0,0 +1,16 @@
++-----BEGIN PGP PRIVATE KEY BLOCK-----
++
++lFgEaVunwBYJKwYBBAHaRw8BAQdAGqJ2CgFxPlNIws+VLFydTR3L1zDZ75T60fdI
++1vLOkA8AAQDwzg3tb8dl1LYIboOYIRiFCV8quOfTob7UuvtZy3yUexHItANrMzOI
++kAQTFgoAOBYhBNrTB6Mgr+ozKEib8/v3wv7dZbZvBQJpW6fAAhsDBQsJCAcCBhUK
++CQgLAgQWAgMBAh4BAheAAAoJEPv3wv7dZbZv/aAA/0+JV0cDYMA/JaK8fG/4VsRF
++nSRihkwOsRPnLIEzRt04AQDEn/KUmZD0ADclcuQohxA+9NcUM+nTyj6x5LUejLJU
++AJxYBGlbp8AWCSsGAQQB2kcPAQEHQPdiXAFWAtF8/XZFA7NaPAm9tSAP1EPR4Sox
++nbMY+roOAAEAAMXQTbn4155Wggp/OEFcd7/3CXKLPxfgwo6oklu32ZIQr4jvBBgW
++CgAgFiEE2tMHoyCv6jMoSJvz+/fC/t1ltm8FAmlbp8ACGwIAgQkQ+/fC/t1ltm92
++IAQZFgoAHRYhBG3TbKsSqikC4CDakUpc5g5rkx9+BQJpW6fAAAoJEEpc5g5rkx9+
++D7wA/RqifU3XGMiB/3GuxREAhrE7SZIqj/GLOtxIl+bIUioRAQDWAZ1+rbIpcUlu
+++vUbEIfp9prPGo+UW6dsxY39cummD4JBAP0T3HTTq4k0qlmm+b/eblrj8jmFckDe
++bQulVo/SflaC2gEAjOjpfagi21OCkZSDYGgDL0llegDMp2GfLOCJ7tuRwA8=
++=4TD+
++-----END PGP PRIVATE KEY BLOCK-----
+diff --git b/tests/ed25519_leading_zeros/subkey1.sig.asc b/tests/ed25519_leading_zeros/subkey1.sig.asc
+new file mode 100644
+index 0000000..4bd0167
+--- /dev/null
++++ b/tests/ed25519_leading_zeros/subkey1.sig.asc
+@@ -0,0 +1,7 @@
++-----BEGIN PGP SIGNATURE-----
++
++iHUEABYKAB0WIQRt02yrEqopAuAg2pFKXOYOa5MffgUCaVunwAAKCRBKXOYOa5Mf
++fkc6AQC22jwmjIkYqFl2ColL78Xai5QB8T+1yvemQjnlhsOlKAEA+AoaYsqdqx7W
++O5e09kg/5dVQv3dDTBkSg3Aj76opsgY=
++=C0C9
++-----END PGP SIGNATURE-----
+diff --git b/tests/ed25519_leading_zeros.rs b/tests/ed25519_leading_zeros.rs
+new file mode 100644
+index 0000000..1cae8e3
+--- /dev/null
++++ b/tests/ed25519_leading_zeros.rs
+@@ -0,0 +1,160 @@
++//! Ed25519 keys in the format of version 4 keys (`EdDSALegacy`) whose secret
++//! starts with zero octets, as 1 in 256 does. An MPI has none in front, but
++//! GnuPG keeps them, and its checksum of an unlocked secret covers them and
++//! the bit count that goes with them.
++//!
++//! GnuPG 2.4.9 made the keys in `ed25519_leading_zeros/`, picked from 41,000:
++//! `secret1` and `secret2` have one and two such octets, `subkey1` one in its
++//! signing subkey, and `public1` and `public2` have them in the public point,
++//! after its prefix. The locked copies have the password "1234", and each key
++//! signed `note.txt`.
++
++use pgp::{
++    composed::{Deserializable, DetachedSignature, SignedPublicKey, SignedSecretKey},
++    crypto::hash::HashAlgorithm,
++    ser::Serialize,
++    types::{KeyDetails, Password, SigningKey},
++};
++
++/// Each key, its fingerprint and its subkey's.
++const KEYS: [(&str, &[&str]); 5] = [
++    ("secret1", &["41cf394dc5f682767661e3e57dc73f8252b00aaf"]),
++    ("secret2", &["558d30c82009f0e45bd8d0c1fba456738ff9ab80"]),
++    (
++        "subkey1",
++        &[
++            "dad307a320afea3328489bf3fbf7c2fedd65b66f",
++            "6dd36cab12aa2902e020da914a5ce60e6b931f7e",
++        ],
++    ),
++    ("public1", &["fcc2429ed0480bc72195ae2509a21e2330dcf957"]),
++    ("public2", &["ad7651eb0146fdd0df458767e0941ae8349f97bf"]),
++];
++const LOCKED: [&str; 3] = ["secret1", "secret2", "subkey1"];
++
++fn read(name: &str) -> String {
++    std::fs::read_to_string(format!("tests/ed25519_leading_zeros/{name}")).unwrap()
++}
++
++fn secret(name: &str) -> SignedSecretKey {
++    let (key, _) = SignedSecretKey::from_string(&read(&format!("{name}.sec.asc"))).unwrap();
++    key
++}
++
++fn remove_password(key: &mut SignedSecretKey, password: &Password) {
++    key.primary_key.remove_password(password).unwrap();
++    for subkey in &mut key.secret_subkeys {
++        subkey.key.remove_password(password).unwrap();
++    }
++}
++
++/// The key is `name`, with its fingerprints and bindings; it signs, and made
++/// GnuPG's signature.
++fn check(key: &SignedSecretKey, name: &str, password: &Password) {
++    let (_, fingerprints) = KEYS.iter().find(|(n, _)| *n == name).unwrap();
++    let mut found = vec![key.primary_key.fingerprint().to_string()];
++    found.extend(
++        key.secret_subkeys
++            .iter()
++            .map(|k| k.fingerprint().to_string()),
++    );
++    assert_eq!(&found, fingerprints);
++    key.verify_bindings().unwrap();
++
++    let public = key.to_public_key();
++    let (exported, _) = SignedPublicKey::from_string(&read(&format!("{name}.pub.asc"))).unwrap();
++    assert_eq!(public.to_bytes().unwrap(), exported.to_bytes().unwrap());
++    let note = read("note.txt");
++    let verifies = |signature: &DetachedSignature| {
++        signature
++            .verify(&public.primary_key, note.as_bytes())
++            .is_ok()
++            || public
++                .public_subkeys
++                .iter()
++                .any(|k| signature.verify(&k.key, note.as_bytes()).is_ok())
++    };
++    let (by_gnupg, _) = DetachedSignature::from_string(&read(&format!("{name}.sig.asc"))).unwrap();
++    assert!(verifies(&by_gnupg));
++    let sign = |key: &dyn SigningKey| {
++        DetachedSignature::sign_binary_data(
++            &mut rand::rng(),
++            &Box::new(key),
++            password,
++            HashAlgorithm::Sha256,
++            note.as_bytes(),
++        )
++        .unwrap()
++    };
++    assert!(verifies(&sign(&key.primary_key)));
++    for subkey in &key.secret_subkeys {
++        assert!(verifies(&sign(&subkey.key)));
++    }
++}
++
++#[test]
++fn unlocked_keys_are_read_and_written() {
++    for (name, _) in KEYS {
++        let key = secret(name);
++        check(&key, name, &Password::empty());
++
++        // Written as an MPI has to be, which rPGP has always read, and GnuPG
++        // reads too. Without zeros in front that's what GnuPG wrote.
++        let bytes = key.to_bytes().unwrap();
++        let again = SignedSecretKey::from_bytes(&bytes[..]).unwrap();
++        check(&again, name, &Password::empty());
++        assert_eq!(again.to_bytes().unwrap(), bytes);
++        let mut original = Vec::new();
++        let armored = read(&format!("{name}.sec.asc"));
++        let mut armor = pgp::armor::Dearmor::new(armored.as_bytes());
++        std::io::Read::read_to_end(&mut armor, &mut original).unwrap();
++        let zeros = match name {
++            "secret1" | "subkey1" => 1,
++            "secret2" => 2,
++            _ => 0,
++        };
++        assert_eq!(bytes.len(), original.len() - zeros, "{name}");
++        assert_eq!(bytes == original, zeros == 0);
++    }
++}
++
++#[test]
++fn locked_keys_are_opened_and_locked_again() {
++    let mut rng = rand::rng();
++    let old = Password::from("1234");
++    let new = Password::from("changed");
++    for name in LOCKED {
++        let unlocked = secret(name).to_bytes().unwrap();
++        let mut key = secret(&format!("{name}.locked"));
++        check(&key, name, &old);
++        remove_password(&mut key, &old);
++        assert_eq!(key.to_bytes().unwrap(), unlocked);
++
++        key.primary_key.set_password(&mut rng, &new).unwrap();
++        for subkey in &mut key.secret_subkeys {
++            subkey.key.set_password(&mut rng, &new).unwrap();
++        }
++        let mut again = SignedSecretKey::from_bytes(&key.to_bytes().unwrap()[..]).unwrap();
++        check(&again, name, &new);
++        remove_password(&mut again, &new);
++        assert_eq!(again.to_bytes().unwrap(), unlocked);
++    }
++}
++
++/// The checksum still finds a secret that changed.
++#[test]
++fn a_wrong_checksum_is_an_error() {
++    let mut data = secret("secret1").primary_key.to_bytes().unwrap();
++    let header = pgp::packet::PacketHeader::new_fixed(
++        pgp::types::Tag::SecretKey,
++        data.len().try_into().unwrap(),
++    );
++    let read = |data: &[u8]| pgp::packet::SecretKey::try_from_reader(header, data);
++    assert!(read(&data).is_ok());
++    for back in 1..=33 {
++        let at = data.len() - back;
++        data[at] ^= 1;
++        assert!(read(&data).is_err(), "{back}");
++        data[at] ^= 1;
++    }
++}

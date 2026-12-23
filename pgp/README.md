@@ -42,6 +42,31 @@ Remove when upstream reads and writes such keys.
 The other secret numbers (RSA's `d` and `u`, DSA, ECDSA, the other ECDH
 curves, Elgamal) are written without leading zeros upstream.
 
+### 0003 Ed25519 leading zeros
+
+GnuPG keeps the leading zero octets of a version 4 key's Ed25519 secret
+(`EdDSALegacy`), which 1 key in 256 has, though an MPI has none. The checksum
+of an unlocked secret covers them, but reading such a key compared it with one
+over the secret as rPGP would write it: "Invalid checksum", in 0.22 too, and a
+subkey like that kept the whole key from being read. Keys GnuPG locks weren't
+affected, as their checksum is a SHA-1 of what was read; the old way of locking
+with this checksum was. `PlainSecretParams::try_from_reader`
+(`src/types/params/plain_secret.rs`) now sums the octets it read, whatever the
+algorithm.
+
+Such a key is written without the zeros, as before: GnuPG 2.4.9, rPGP 0.22.1
+and unpatched 0.23.0 read it, locked and unlocked.
+
+`tests/ed25519_leading_zeros.rs` has GnuPG's keys with one and two such octets
+in the secret, a subkey's secret and the public point. A test beside the code
+does the same with secrets of the other elliptic curve keys: those that are
+MPIs (ECDH, ECDSA) now read with or without zeros, and the native ones
+(Ed25519, X25519, Ed448, X448) have a fixed size and never had the mistake.
+Of GnuPG's own keys only Ed25519's had it: 2,100 with Ed25519, X25519, NIST
+P-256 and Brainpool curves were tried.
+
+Remove when upstream reads such keys.
+
 ## Tests
 
 ```sh

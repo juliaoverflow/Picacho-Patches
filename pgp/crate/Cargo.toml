@@ -93,6 +93,10 @@ name = "carol"
 path = "tests/carol.rs"
 
 [[test]]
+name = "ed25519_leading_zeros"
+path = "tests/ed25519_leading_zeros.rs"
+
+[[test]]
 name = "evn"
 path = "tests/evn.rs"
 

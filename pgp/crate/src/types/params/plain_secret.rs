@@ -1,9 +1,5 @@
-use std::{
-    hash::Hasher,
-    io::{self, BufRead},
-};
+use std::io::{self, BufRead};
 
-use byteorder::{BigEndian, ByteOrder};
 use bytes::{BufMut, Bytes, BytesMut};
 use hkdf::Hkdf;
 use log::debug;
@@ -280,15 +276,26 @@ impl PlainSecretParams {
         alg: PublicKeyAlgorithm,
         public_params: &PublicParams,
     ) -> Result<Self> {
-        let params = Self::try_from_reader_inner(&mut i, alg, public_params)?;
-        if version == KeyVersion::V3 || version == KeyVersion::V4 {
-            let checksum = i.read_arr::<2>()?;
-            params.compare_checksum_simple(&checksum)?;
-            ensure!(
-                !i.has_remaining()?,
-                "failed to process full secret key material"
-            );
+        if version != KeyVersion::V3 && version != KeyVersion::V4 {
+            return Self::try_from_reader_inner(&mut i, alg, public_params);
         }
+
+        // The checksum is of the octets as they are, not as they'd be written: GnuPG keeps the
+        // leading zeros of an EdDSA secret, which an MPI of it hasn't.
+        let data = Zeroizing::new(i.rest()?.to_vec());
+        let mut rest = &data[..];
+        let params = Self::try_from_reader_inner(&mut rest, alg, public_params)?;
+        let checksum = rest.read_arr::<2>()?;
+        ensure!(
+            rest.is_empty(),
+            "failed to process full secret key material"
+        );
+        let secret = data.split_last_chunk::<2>().map_or(&[][..], |(s, _)| s);
+        ensure_eq!(
+            u16::from_be_bytes(checksum),
+            checksum::calculate_simple(secret),
+            "Invalid checksum"
+        );
 
         Ok(params)
     }
@@ -692,17 +699,6 @@ impl PlainSecretParams {
         sum
     }
 
-    fn compare_checksum_simple(&self, other: &[u8]) -> Result<()> {
-        let mut hasher = checksum::SimpleChecksum::default();
-        self.to_writer_raw(&mut hasher)?;
-        ensure_eq!(
-            BigEndian::read_u16(other),
-            hasher.finish() as u16,
-            "Invalid checksum"
-        );
-        Ok(())
-    }
-
     fn to_writer_raw<W: io::Write>(&self, writer: &mut W) -> Result<()> {
         match self {
             PlainSecretParams::RSA(key) => {
@@ -997,6 +993,91 @@ mod tests {
             let public_params = PublicParams::try_from(&secret_params)?;
             let new_params = PlainSecretParams::try_from_reader(&mut &buf[..], KeyVersion::V6, alg, &public_params)?;
             prop_assert_eq!(secret_params, new_params);
+        }
+    }
+
+    /// A secret that starts with zero octets: with them, as GnuPG writes it, and without, as an
+    /// MPI has it (the native formats aren't MPIs, and always have all octets).
+    #[test]
+    fn secrets_with_leading_zeros() {
+        use crate::{composed::KeyType, types::PublicParams};
+
+        let mpis = [
+            KeyType::Ed25519Legacy,
+            KeyType::ECDH(ECCCurve::Curve25519Legacy),
+            KeyType::ECDH(ECCCurve::P256),
+            KeyType::ECDH(ECCCurve::BrainpoolP384r1),
+            KeyType::ECDSA(ECCCurve::P256),
+            KeyType::ECDSA(ECCCurve::P521),
+        ];
+        let native = [
+            KeyType::Ed25519,
+            KeyType::X25519,
+            KeyType::Ed448,
+            KeyType::X448,
+        ];
+        let with_checksum = |mut secret: Vec<u8>| {
+            secret.extend(checksum::calculate_simple(&secret).to_be_bytes());
+            secret
+        };
+        for (typ, is_mpi) in mpis
+            .iter()
+            .map(|typ| (typ, true))
+            .chain(native.iter().map(|typ| (typ, false)))
+        {
+            let (public, generated) = typ.generate(&mut rand::rng()).unwrap();
+            let crate::types::SecretParams::Plain(generated) = &generated else {
+                panic!("made without a password")
+            };
+            let size = match generated {
+                PlainSecretParams::EdDSALegacy(_) => 32,
+                PlainSecretParams::ECDH(key) => key.curve().secret_key_length(),
+                PlainSecretParams::ECDSA(key) => key.curve().secret_key_length(),
+                native => native.write_len_raw(),
+            };
+            for zeros in 1..=2 {
+                // Such that clamping X25519's and X448's changes nothing.
+                let mut secret = vec![0x78; size];
+                secret[..zeros].fill(0);
+                if matches!(typ, KeyType::X448) {
+                    secret[size - 1] = 0xf8;
+                }
+                let (padded, written) = if is_mpi {
+                    let bits = u16::try_from(8 * size).unwrap();
+                    let stripped = Mpi::from_slice(&secret).to_bytes().unwrap();
+                    assert_eq!(stripped.len(), 2 + size - zeros);
+                    ([&bits.to_be_bytes()[..], &secret].concat(), stripped)
+                } else {
+                    (secret.clone(), secret)
+                };
+                let written = with_checksum(written);
+                let read = |data: &[u8]| {
+                    let version = KeyVersion::V4;
+                    PlainSecretParams::try_from_reader(data, version, typ.to_alg(), &public)
+                };
+                let key = read(&with_checksum(padded.clone())).unwrap();
+                assert!(read(&written).unwrap() == key, "{typ:?}");
+                let mut out = Vec::new();
+                key.to_writer(&mut out, KeyVersion::V4).unwrap();
+                assert_eq!(out, written, "{typ:?}");
+                assert_eq!(key.write_len(KeyVersion::V4), out.len());
+                assert_eq!(key.checksum_simple(), out[out.len() - 2..]);
+
+                // As in a locked key, which has no such checksum.
+                let locked = PlainSecretParams::try_from_reader_no_checksum(
+                    &padded[..],
+                    KeyVersion::V4,
+                    typ.to_alg(),
+                    &public,
+                );
+                assert!(locked.unwrap() == key);
+                // The public key has the size it has to, whatever its octets.
+                let public = PublicParams::try_from(&key).unwrap();
+                let mut out = Vec::new();
+                public.to_writer(&mut out).unwrap();
+                let again = PublicParams::try_from_reader(typ.to_alg(), None, &out[..]).unwrap();
+                assert_eq!(again, public);
+            }
         }
     }
 }
