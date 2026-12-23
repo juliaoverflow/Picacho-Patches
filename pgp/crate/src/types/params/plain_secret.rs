@@ -8,8 +8,8 @@ use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 #[cfg(feature = "pqc")]
 use crate::crypto::{
-    ml_dsa65_ed25519, ml_dsa87_ed448, ml_kem768_x25519, ml_kem1024_x448, slh_dsa_shake128f,
-    slh_dsa_shake128s, slh_dsa_shake256s,
+    librepgp_kyber, ml_dsa65_ed25519, ml_dsa87_ed448, ml_kem768_x25519, ml_kem1024_x448,
+    slh_dsa_shake128f, slh_dsa_shake128s, slh_dsa_shake256s,
 };
 use crate::{
     composed::{PlainSessionKey, RawSessionKey},
@@ -56,6 +56,9 @@ pub enum PlainSecretParams {
     SlhDsaShake128f(slh_dsa_shake128f::SecretKey),
     #[cfg(feature = "pqc")]
     SlhDsaShake256s(slh_dsa_shake256s::SecretKey),
+    /// In version 5 keys only (LibrePGP)
+    #[cfg(feature = "pqc")]
+    Kyber(librepgp_kyber::SecretKey),
     Unknown {
         #[zeroize(skip)]
         alg: PublicKeyAlgorithm,
@@ -617,6 +620,29 @@ impl PlainSecretParams {
                     Ok(PlainSessionKey::V6 { key })
                 };
             }
+            #[cfg(feature = "pqc")]
+            (
+                PlainSecretParams::Kyber(priv_key),
+                PkeskBytes::Kyber {
+                    ecdh_ciphertext,
+                    ml_kem_ciphertext,
+                    sym_alg,
+                    session_key,
+                },
+            ) => {
+                let data = librepgp_kyber::EncryptionFields {
+                    ecdh_ciphertext,
+                    ml_kem_ciphertext,
+                    sym_alg: *sym_alg,
+                    encrypted_session_key: session_key,
+                    fingerprint: &recipient.fingerprint(),
+                };
+                let key = priv_key.decrypt(data)?.into();
+                return Ok(PlainSessionKey::V3_4 {
+                    key,
+                    sym_alg: *sym_alg,
+                });
+            }
             (PlainSecretParams::Ed25519(_), _) => bail!("Ed25519 is only used for signing"),
             _ => unimplemented_err!(
                 "Unsupported: PlainSecretParams {:?}, PkeskBytes {:?}",
@@ -755,6 +781,10 @@ impl PlainSecretParams {
                 key.to_writer(writer)?;
             }
             #[cfg(feature = "pqc")]
+            PlainSecretParams::Kyber(key) => {
+                key.to_writer(writer)?;
+            }
+            #[cfg(feature = "pqc")]
             PlainSecretParams::SlhDsaShake256s(key) => {
                 key.to_writer(writer)?;
             }
@@ -792,6 +822,8 @@ impl PlainSecretParams {
             PlainSecretParams::SlhDsaShake128f(key) => key.write_len(),
             #[cfg(feature = "pqc")]
             PlainSecretParams::SlhDsaShake256s(key) => key.write_len(),
+            #[cfg(feature = "pqc")]
+            PlainSecretParams::Kyber(key) => key.write_len(),
             PlainSecretParams::Unknown { data, .. } => data.len(),
         }
     }

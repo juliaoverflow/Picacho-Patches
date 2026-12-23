@@ -5,7 +5,7 @@ use bytes::Bytes;
 #[cfg(test)]
 use proptest::prelude::*;
 
-use super::Mpi;
+use super::{Mpi, params::librepgp};
 use crate::{
     crypto::{public_key::PublicKeyAlgorithm, sym::SymmetricKeyAlgorithm},
     errors::{InvalidInputSnafu, Result, unsupported_err},
@@ -70,6 +70,18 @@ pub enum PkeskBytes {
         session_key: Bytes,
         /// Set for v3 PKESK only (the sym_alg is not encrypted with the session key for X448)
         sym_alg: Option<SymmetricKeyAlgorithm>,
+    },
+    /// LibrePGP's, in v3 PKESKs only
+    Kyber {
+        /// ECDH's ephemeral point
+        #[debug("{}", hex::encode(ecdh_ciphertext))]
+        ecdh_ciphertext: Bytes,
+        #[debug("{}", hex::encode(ml_kem_ciphertext))]
+        ml_kem_ciphertext: Bytes,
+        sym_alg: SymmetricKeyAlgorithm,
+        /// Wrapped session key
+        #[debug("{}", hex::encode(session_key))]
+        session_key: Bytes,
     },
     Other {
         #[debug("{}", hex::encode(key))]
@@ -173,6 +185,15 @@ impl PkeskBytes {
                 // we don't know the format of this data
                 let key = i.rest()?.freeze();
                 Ok(PkeskBytes::Other { key })
+            }
+            #[cfg(feature = "pqc")]
+            PublicKeyAlgorithm::Kyber => {
+                let key = i.rest()?.freeze();
+                // One that can't be read is one of an unknown algorithm: there may be others.
+                match crate::crypto::librepgp_kyber::read_esk(&key) {
+                    Ok(esk) if version == 3 => Ok(esk),
+                    _ => Ok(PkeskBytes::Other { key }),
+                }
             }
             #[cfg(feature = "pqc")]
             PublicKeyAlgorithm::MlKem768X25519 => {
@@ -380,6 +401,19 @@ impl Serialize for PkeskBytes {
 
                 writer.write_all(session_key)?; // encrypted session key
             }
+            PkeskBytes::Kyber {
+                ecdh_ciphertext,
+                ml_kem_ciphertext,
+                sym_alg,
+                session_key,
+            } => {
+                librepgp::sos(ecdh_ciphertext).to_writer(writer)?;
+                writer.write_all(&u32::try_from(ml_kem_ciphertext.len())?.to_be_bytes())?;
+                writer.write_all(ml_kem_ciphertext)?;
+                writer.write_u8((*sym_alg).into())?;
+                writer.write_u8(session_key.len().try_into()?)?;
+                writer.write_all(session_key)?;
+            }
             PkeskBytes::Other { key } => {
                 writer.write_all(key)?;
             }
@@ -493,6 +527,16 @@ impl Serialize for PkeskBytes {
                     // For v6 PKESK, sym_alg is None, and the algorithm is not written here
                 }
                 sum += session_key.len(); // encrypted session key
+            }
+            PkeskBytes::Kyber {
+                ecdh_ciphertext,
+                ml_kem_ciphertext,
+                session_key,
+                ..
+            } => {
+                sum += 2 + ecdh_ciphertext.len();
+                sum += 4 + ml_kem_ciphertext.len();
+                sum += 1 + 1 + session_key.len();
             }
             PkeskBytes::Other { key } => {
                 sum += key.len();

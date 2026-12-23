@@ -27,6 +27,8 @@ pub mod x448;
 // PQC
 
 #[cfg(feature = "pqc")]
+pub mod librepgp_kyber;
+#[cfg(feature = "pqc")]
 pub mod ml_dsa65_ed25519;
 #[cfg(feature = "pqc")]
 pub mod ml_dsa87_ed448;

@@ -55,6 +55,8 @@ pub use self::{
     slh_dsa_shake256s::SlhDsaShake256sPublicParams,
 };
 use super::PlainSecretParams;
+#[cfg(feature = "pqc")]
+pub use crate::crypto::librepgp_kyber::KyberPublicParams;
 
 /// Raw public key material for any algorithm.
 #[derive(PartialEq, Eq, Clone, derive_more::Debug)]
@@ -83,6 +85,9 @@ pub enum PublicParams {
     SlhDsaShake128f(SlhDsaShake128fPublicParams),
     #[cfg(feature = "pqc")]
     SlhDsaShake256s(SlhDsaShake256sPublicParams),
+    /// In version 5 keys only (LibrePGP)
+    #[cfg(feature = "pqc")]
+    Kyber(KyberPublicParams),
     Unknown {
         #[debug("{}", hex::encode(data))]
         data: Bytes,
@@ -116,6 +121,8 @@ impl TryFrom<&PlainSecretParams> for PublicParams {
             PlainSecretParams::SlhDsaShake128f(p) => Ok(Self::SlhDsaShake128f(p.into())),
             #[cfg(feature = "pqc")]
             PlainSecretParams::SlhDsaShake256s(p) => Ok(Self::SlhDsaShake256s(p.into())),
+            #[cfg(feature = "pqc")]
+            PlainSecretParams::Kyber(p) => Ok(Self::Kyber(p.public().clone())),
             PlainSecretParams::X448(p) => Ok(Self::X448(p.into())),
             PlainSecretParams::Ed448(p) => Ok(Self::Ed448(p.into())),
             PlainSecretParams::Unknown { pub_params, .. } => Ok(Self::Unknown {
@@ -214,6 +221,9 @@ impl PublicParams {
                 let params = SlhDsaShake256sPublicParams::try_from_reader(i)?;
                 Ok(PublicParams::SlhDsaShake256s(params))
             }
+            // In other than version 5 keys (see `librepgp::read_v5_public`)
+            #[cfg(feature = "pqc")]
+            PublicKeyAlgorithm::Kyber => unknown(i, len),
             PublicKeyAlgorithm::DiffieHellman
             | PublicKeyAlgorithm::Private100
             | PublicKeyAlgorithm::Private101
@@ -271,9 +281,9 @@ impl PublicParams {
             | PublicParams::Unknown { .. } => HashAlgorithm::Sha256,
 
             #[cfg(feature = "pqc")]
-            PublicParams::MlKem768X25519(_) | PublicParams::MlKem1024X448(_) => {
-                HashAlgorithm::Sha256
-            }
+            PublicParams::MlKem768X25519(_)
+            | PublicParams::MlKem1024X448(_)
+            | PublicParams::Kyber(_) => HashAlgorithm::Sha256,
         }
     }
 }
@@ -350,6 +360,10 @@ impl Serialize for PublicParams {
             PublicParams::SlhDsaShake256s(params) => {
                 params.to_writer(writer)?;
             }
+            #[cfg(feature = "pqc")]
+            PublicParams::Kyber(params) => {
+                params.to_writer(writer)?;
+            }
             PublicParams::Unknown { data } => {
                 writer.write_all(data)?;
             }
@@ -417,6 +431,10 @@ impl Serialize for PublicParams {
             }
             #[cfg(feature = "pqc")]
             PublicParams::SlhDsaShake256s(params) => {
+                sum += params.write_len();
+            }
+            #[cfg(feature = "pqc")]
+            PublicParams::Kyber(params) => {
                 sum += params.write_len();
             }
             PublicParams::Unknown { data } => {

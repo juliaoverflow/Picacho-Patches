@@ -21,7 +21,7 @@ index e73e9dd..d33b6c0 100644
                  bail!("unsupported ECDH curve {:?}", curve);
              }
 diff --git a/src/types/params/librepgp.rs b/src/types/params/librepgp.rs
-index c37a2ac..0d13bc1 100644
+index 4acdee4..302eaf6 100644
 --- a/src/types/params/librepgp.rs
 +++ b/src/types/params/librepgp.rs
 @@ -21,8 +21,8 @@ use crate::{

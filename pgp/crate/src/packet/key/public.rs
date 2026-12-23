@@ -661,6 +661,8 @@ pub(crate) fn encrypt<R: CryptoRng + ?Sized, K: KeyDetails>(
         PublicParams::SlhDsaShake256s(_) => {
             bail!("SLH DSA Shake 256s is only used for signing")
         }
+        #[cfg(feature = "pqc")]
+        PublicParams::Kyber(_) => unimplemented_err!("encryption with LibrePGP's Kyber"),
         PublicParams::Unknown { .. } => bail!("Unknown algorithm"),
     }
 }
@@ -992,6 +994,8 @@ impl VerifyingKey for PubKeyInner {
             PublicParams::MlKem1024X448(_) => {
                 bail!("ML KEM 1024 X448 can not be used for verify operations");
             }
+            #[cfg(feature = "pqc")]
+            PublicParams::Kyber(_) => bail!("Kyber can not be used for verify operations"),
             PublicParams::ECDH(ecdh) => match &ecdh.curve_params {
                 EcdhPublicParamsCurve::Curve25519Legacy { .. }
                 | EcdhPublicParamsCurve::Curve25519 { .. }

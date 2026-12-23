@@ -46,6 +46,7 @@ draft-wussler-openpgp-forwarding = []
 large-rsa = []
 malformed-artifact-compat = []
 pqc = [
+    "dep:cshake",
     "dep:ml-kem",
     "dep:ml-dsa",
     "dep:slh-dsa",
@@ -272,6 +273,11 @@ version = "3.2"
 version = "0.7.11"
 features = ["alloc"]
 default-features = false
+
+[dependencies.cshake]
+version = "0.2"
+features = ["zeroize"]
+optional = true
 
 [dependencies.curve25519-dalek]
 version = "5.1"

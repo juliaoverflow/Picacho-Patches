@@ -72,6 +72,10 @@ pub(crate) fn read_v5_public(alg: PublicKeyAlgorithm, data: &[u8]) -> Result<Pub
                 .map_err(|_| format_err!("invalid Ed448 public key"))?;
             PublicParams::EdDSALegacy(EddsaLegacyPublicParams::Ed448 { key })
         }
+        #[cfg(feature = "pqc")]
+        (PublicKeyAlgorithm::Kyber, _) => {
+            PublicParams::Kyber(super::KyberPublicParams::try_from_slice(data)?)
+        }
         (
             PublicKeyAlgorithm::RSA
             | PublicKeyAlgorithm::RSAEncrypt
@@ -145,6 +149,13 @@ pub(super) fn read_v5_secret(
         );
         SecretParams::Plain(read_v5_plain(alg, public_params, &secret)?)
     } else {
+        #[cfg(feature = "pqc")]
+        if super::gnupg_sexp::is_sexp(&s2k_params)
+            && let Some(plain) = super::gnupg_sexp::read_unlocked(public_params, &secret)?
+        {
+            ensure!(i.is_empty(), "failed to process full secret key material");
+            return Ok(SecretParams::Plain(plain));
+        }
         SecretParams::Encrypted(EncryptedSecretParams::new(
             Bytes::copy_from_slice(&secret),
             s2k_params,
@@ -190,7 +201,23 @@ fn read_s2k_params(usage: S2kUsage, mut i: &[u8]) -> Result<S2kParams> {
                 nonce,
             }
         }
-        S2kUsage::LegacyCfb(_) | S2kUsage::MalleableCfb => {
+        #[cfg(feature = "pqc")]
+        S2kUsage::MalleableCfb => {
+            let params = S2kParams::MalleableCfb {
+                sym_alg: i.read_u8().map(SymmetricKeyAlgorithm::from)?,
+                s2k: StringToKey::try_from_reader(&mut i)?,
+                iv: Bytes::copy_from_slice(i),
+            };
+            // The draft rules it out, GnuPG uses it for this.
+            ensure!(
+                super::gnupg_sexp::is_sexp(&params),
+                "S2K usage 255 in a version 5 key"
+            );
+            params
+        }
+        #[cfg(not(feature = "pqc"))]
+        S2kUsage::MalleableCfb => unsupported_err!("S2K usage 255 in a version 5 key"),
+        S2kUsage::LegacyCfb(_) => {
             unsupported_err!("S2K usage {:?} in a version 5 key", usage)
         }
     })
@@ -224,6 +251,12 @@ fn read_v5_plain(
             PlainSecretParams::EdDSALegacy(eddsa_legacy::SecretKey::Ed448(
                 crate::crypto::ed448::SecretKey::try_from_bytes(*secret)?,
             ))
+        }
+        #[cfg(feature = "pqc")]
+        PublicParams::Kyber(public) => {
+            return Ok(PlainSecretParams::Kyber(
+                crate::crypto::librepgp_kyber::SecretKey::try_from_slice(data, public)?,
+            ));
         }
         _ => {
             return PlainSecretParams::try_from_reader_no_checksum(
@@ -260,6 +293,15 @@ fn v5_plain(params: &PlainSecretParams) -> Result<Zeroizing<Vec<u8>>> {
 pub(super) fn write_v5_secret<W: io::Write>(params: &SecretParams, writer: &mut W) -> Result<()> {
     match params {
         SecretParams::Plain(plain) => {
+            #[cfg(feature = "pqc")]
+            if let PlainSecretParams::Kyber(key) = plain
+                && let Some(secret) = super::gnupg_sexp::write(key)?
+            {
+                writer.write_all(&super::gnupg_sexp::HEADER)?;
+                writer.write_u32::<BigEndian>(secret.len().try_into()?)?;
+                writer.write_all(&secret)?;
+                return Ok(());
+            }
             let secret = v5_plain(plain)?;
             writer.write_all(&[0, 0])?;
             writer.write_u32::<BigEndian>(secret.len().try_into()?)?;
@@ -269,7 +311,8 @@ pub(super) fn write_v5_secret<W: io::Write>(params: &SecretParams, writer: &mut 
         SecretParams::Encrypted(locked) => {
             let mut fields = Vec::new();
             match locked.string_to_key_params() {
-                S2kParams::Cfb { sym_alg, s2k, iv } => {
+                S2kParams::Cfb { sym_alg, s2k, iv }
+                | S2kParams::MalleableCfb { sym_alg, s2k, iv } => {
                     fields.push(u8::from(*sym_alg));
                     s2k.to_writer(&mut fields)?;
                     fields.extend_from_slice(iv);
@@ -350,6 +393,10 @@ pub(super) fn unlock_v5(
                 .and_then(|()| read_v5_plain(pub_key.algorithm(), pub_key.public_params(), &plain));
             zeroize::Zeroize::zeroize(&mut plain[..]);
             opened
+        }
+        #[cfg(feature = "pqc")]
+        params if super::gnupg_sexp::is_sexp(params) => {
+            super::gnupg_sexp::unlock(pub_key.public_params(), &secret, password)
         }
         params => unsupported_err!("{:?} in a version 5 key", params),
     }

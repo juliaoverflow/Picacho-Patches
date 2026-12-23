@@ -107,6 +107,27 @@ decrypts what GnuPG encrypted to X25519 under both OIDs, X448, NIST P-521,
 Brainpool P-384 and RSA subkeys, and damages it.
 Brainpool P-512 isn't supported, as in version 4 keys.
 
+### 0007 LibrePGP: Kyber
+
+Public-key algorithm 8, ML-KEM-768 or -1024 with ECDH over X25519, X448 or
+Brainpool P-256 and P-384, in version 5 subkeys of version 4 and 5 keys, with
+the `pqc` feature (`src/crypto/librepgp_kyber.rs`). Kyber keys over another
+curve (Brainpool P-512, which RustCrypto lacks, and NIST's) are read and kept,
+but can't be used (`KyberPublicParams::is_supported`).
+KMAC256 is SP 800-185's framing around RustCrypto's `cshake`, the one new
+dependency, checked with NIST's samples.
+
+Where the draft and GnuPG 2.5.25 differ, this follows GnuPG: over Brainpool
+curves the key share is a hash of the whole point, not of its x coordinate.
+And GnuPG exports Kyber secret keys only as the S-expressions its agent keeps,
+locked or not, and can't read them in the draft's form (its limit for such a
+field is lower than ML-KEM's secret keys are long), so
+`src/types/params/gnupg_sexp.rs` reads and writes those. The draft's form is
+read too.
+
+`PublicKeyAlgorithm::can_encrypt` doesn't count Kyber, so programs that choose
+a subkey by it don't begin to encrypt in LibrePGP's format.
+
 ## Tests
 
 ```sh

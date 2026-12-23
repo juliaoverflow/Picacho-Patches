@@ -655,6 +655,8 @@ fn create_signature(
         PlainSecretParams::MlKem1024X448 { .. } => {
             bail!("ML KEM 1024 X448 can not be used for signing operations")
         }
+        #[cfg(feature = "pqc")]
+        PlainSecretParams::Kyber(_) => bail!("Kyber can not be used for signing operations"),
         PlainSecretParams::X448(_) => {
             bail!("X448 can not be used for signing operations")
         }

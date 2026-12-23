@@ -11,6 +11,13 @@ pub enum PublicKeyAlgorithm {
     RSAEncrypt = 2,
     /// DEPRECATED: RSA (Sign-Only)
     RSASign = 3,
+    /// LibrePGP's ML-KEM with ECDH, in version 5 subkeys.
+    ///
+    /// [`Self::can_encrypt`] doesn't count it: only LibrePGP reads what is encrypted with it, so
+    /// choosing such a subkey is up to the application.
+    #[cfg(feature = "pqc")]
+    #[cfg_attr(test, proptest(skip))]
+    Kyber = 8,
     /// Elgamal (Encrypt-Only)
     #[cfg_attr(test, proptest(skip))]
     ElgamalEncrypt = 16,
@@ -96,7 +103,8 @@ impl PublicKeyAlgorithm {
     pub fn is_pqc(&self) -> bool {
         match self {
             #[cfg(feature = "pqc")]
-            Self::MlDsa65Ed25519
+            Self::Kyber
+            | Self::MlDsa65Ed25519
             | Self::MlDsa87Ed448
             | Self::SlhDsaShake128s
             | Self::SlhDsaShake128f
