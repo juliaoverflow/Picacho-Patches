@@ -24,6 +24,7 @@ use crate::{
     types::{
         EddsaLegacyPublicParams, EncryptedSecretParams, EskType, KeyDetails, KeyVersion, Mpi,
         PkeskBytes, PublicParams, S2kParams, StringToKey, Tag, ecdh::EcdhPublicParamsCurve,
+        librepgp,
     },
     util::TeeWriter,
 };
@@ -462,7 +463,7 @@ impl PlainSecretParams {
 
                 // The fingerprint to use in the KDF
                 #[allow(unused_mut)]
-                let mut fingerprint = recipient_fp.as_bytes(); // normally: the recipient fp
+                let mut fingerprint = librepgp::ecdh_fingerprint(&recipient_fp); // normally: the recipient fp
 
                 #[cfg(feature = "draft-wussler-openpgp-forwarding")]
                 if let crate::types::EcdhKdfType::Replaced {

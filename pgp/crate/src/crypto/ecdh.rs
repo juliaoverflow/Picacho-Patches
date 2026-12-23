@@ -401,7 +401,14 @@ impl Decryptor for SecretKey {
             SecretKey::BrainpoolP384 { secret, .. } => derive_shared_secret_decryption::<
                 bp384::r1::BrainpoolP384r1,
             >(data.public_point, secret, 97)?,
-            SecretKey::X448(_) => unsupported_err!("X448 for ECDH"),
+            SecretKey::X448(secret) => {
+                let their_public = pad_key::<56>(data.public_point.as_ref())?;
+                let Some(their_public) = x448::PublicKey::from_bytes(&their_public) else {
+                    bail!("invalid public point");
+                };
+                let our_secret = x448::StaticSecret::from(**secret);
+                our_secret.diffie_hellman(&their_public).as_bytes().to_vec()
+            }
             SecretKey::Unsupported { curve, .. } => {
                 bail!("unsupported ECDH curve {:?}", curve);
             }

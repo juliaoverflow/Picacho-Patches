@@ -99,6 +99,14 @@ set where the signature is read, so `verify` needs nothing more.
 message, beside a version 4 signature), and the same changed, cut, taken from
 one place to another, or checked with another key.
 
+### 0006 LibrePGP: decryption with version 5 keys
+
+ECDH with X448 (algorithm 18, not RFC 9580's X448), and the first 20 octets
+of a version 5 fingerprint in ECDH's key derivation. `tests/librepgp.rs`
+decrypts what GnuPG encrypted to X25519 under both OIDs, X448, NIST P-521,
+Brainpool P-384 and RSA subkeys, and damages it.
+Brainpool P-512 isn't supported, as in version 4 keys.
+
 ## Tests
 
 ```sh

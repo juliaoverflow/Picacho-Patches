@@ -1,0 +1,348 @@
+LibrePGP: messages to version 5 keys (draft-koch-librepgp-05, section 13.5)
+
+diff --git a/src/crypto/ecdh.rs b/src/crypto/ecdh.rs
+index e73e9dd..d33b6c0 100644
+--- a/src/crypto/ecdh.rs
++++ b/src/crypto/ecdh.rs
+@@ -401,7 +401,14 @@ impl Decryptor for SecretKey {
+             SecretKey::BrainpoolP384 { secret, .. } => derive_shared_secret_decryption::<
+                 bp384::r1::BrainpoolP384r1,
+             >(data.public_point, secret, 97)?,
+-            SecretKey::X448(_) => unsupported_err!("X448 for ECDH"),
++            SecretKey::X448(secret) => {
++                let their_public = pad_key::<56>(data.public_point.as_ref())?;
++                let Some(their_public) = x448::PublicKey::from_bytes(&their_public) else {
++                    bail!("invalid public point");
++                };
++                let our_secret = x448::StaticSecret::from(**secret);
++                our_secret.diffie_hellman(&their_public).as_bytes().to_vec()
++            }
+             SecretKey::Unsupported { curve, .. } => {
+                 bail!("unsupported ECDH curve {:?}", curve);
+             }
+diff --git a/src/types/params/librepgp.rs b/src/types/params/librepgp.rs
+index c37a2ac..0d13bc1 100644
+--- a/src/types/params/librepgp.rs
++++ b/src/types/params/librepgp.rs
+@@ -21,8 +21,8 @@ use crate::{
+     ser::Serialize,
+     types::{
+         EcdhKdfType, EcdhPublicParams, EcdhPublicParamsCurve, EddsaLegacyPublicParams,
+-        EncryptedSecretParams, KeyDetails, KeyVersion, Mpi, PlainSecretParams, PublicParams,
+-        S2kParams, S2kUsage, SecretParams, StringToKey, Tag, pad_key,
++        EncryptedSecretParams, Fingerprint, KeyDetails, KeyVersion, Mpi, PlainSecretParams,
++        PublicParams, S2kParams, S2kUsage, SecretParams, StringToKey, Tag, pad_key,
+     },
+ };
+ 
+@@ -39,6 +39,15 @@ pub(crate) fn sos(octets: &[u8]) -> Mpi {
+     Mpi::from_raw(Bytes::copy_from_slice(octets))
+ }
+ 
++/// What ECDH's key derivation takes of the recipient's fingerprint: of a version 5 key's the first
++/// 20 octets, as many as a version 4 key's has (section 13.5).
++pub(crate) fn ecdh_fingerprint(fingerprint: &Fingerprint) -> &[u8] {
++    match fingerprint {
++        Fingerprint::V5(octets) => octets.first_chunk::<20>().expect("32 octets"),
++        fingerprint => fingerprint.as_bytes(),
++    }
++}
++
+ /// Reads an octet string, with its leading zeros.
+ pub(crate) fn read_sos<B: io::BufRead>(mut i: B) -> Result<Mpi> {
+     let bits = i.read_be_u16()?;
+diff --git a/src/types/params/plain_secret.rs b/src/types/params/plain_secret.rs
+index eb605be..012e0ac 100644
+--- a/src/types/params/plain_secret.rs
++++ b/src/types/params/plain_secret.rs
+@@ -24,6 +24,7 @@ use crate::{
+     types::{
+         EddsaLegacyPublicParams, EncryptedSecretParams, EskType, KeyDetails, KeyVersion, Mpi,
+         PkeskBytes, PublicParams, S2kParams, StringToKey, Tag, ecdh::EcdhPublicParamsCurve,
++        librepgp,
+     },
+     util::TeeWriter,
+ };
+@@ -462,7 +463,7 @@ impl PlainSecretParams {
+ 
+                 // The fingerprint to use in the KDF
+                 #[allow(unused_mut)]
+-                let mut fingerprint = recipient_fp.as_bytes(); // normally: the recipient fp
++                let mut fingerprint = librepgp::ecdh_fingerprint(&recipient_fp); // normally: the recipient fp
+ 
+                 #[cfg(feature = "draft-wussler-openpgp-forwarding")]
+                 if let crate::types::EcdhKdfType::Replaced {
+diff --git b/tests/librepgp/to-all.asc b/tests/librepgp/to-all.asc
+new file mode 100644
+index 0000000..ba57666
+--- /dev/null
++++ b/tests/librepgp/to-all.asc
+@@ -0,0 +1,23 @@
++-----BEGIN PGP MESSAGE-----
++
++hHUDCH+o+Kpn1nsSAcDsourprnOhjm4x4AGYJyb/VkhzOVK/3fAT4imkuneoUxGw
++MT1t/KRfqe4ZOCDCwf6xY8bZ4IHrWjBJUl80EWIC7bZThYFn+3KQv0ZCwGAokWgK
++BAMSVnQrV4eUU3NuXk8hqFkTu79Un3yEngOSYtpXpgQ2jhIDAwRpvjhDO3anCtZO
++xCQFum14EPtLUiYeiiYCE0QBgiufUk0M+jj96oVNK3TidbvsuRMp8KwUQGv/w8yq
++RMaNlZ1KYowYDgMVGCDP1zIoc+pRUxy5wl7AXjlVNBPdTug0pC0wAQaJaljiTd04
++C+LFOzt9Fc6FG1gooRHnT1/M7hd+DLUF1LNdYAUP7SK032Vb5aIvhHUDlxGbYiZT
++BPoSAcCeJbKNoYbdsibpon4t2rqFLiCutO4U2F8+2ziXsRieW8LadxbcHCXSyxvj
++M3NpbLj/42wNSao6tzDpv/1lrL1nFBt6PI+dNXgbQvTfx4X/9mUY8yr0Nm6wLWjU
++y4RX4ZXJK8UFlRpHoACFAQwDhY3DBVnc8CEBB/0UH/gxThQ2j+BpC3uM4DUGvFgM
++abZqSfeGPa5Ety9ndYhTGiOH+XxCe9ceSakiHmBH2V3N8/mddmsN71DH5x9rHrM9
++tvczO7FzXJUehdxSO+5fXk3e1IV4QQJ/yjD7y+afkiCyXxTgk/QI9lj926Chcl9T
++kprDXlqVvsiksIirjtCpgeOkgUoRTp3CXJOhuEUGeTTTQMPXX1xAndY0SyGc4llk
++V06GV8WyfatfZWY9u0UiKUnY/RBx+C9i78nWMK+FMkmh+9jlOwj5CPHY7cbkp8Vb
++iE6Gjtebp9PFEYtXAgE9X66AywrAjpHq0kAgSus1uiBH/A7SoBbEXwxoWIhxhF4D
++HNiR4YCW3hoSAQdAIydbgDyESJYMPEHHQ48gvRFezDEbW+iA9v+5Cm5N7icwbZcb
++wTSMD4qPC7mp3V8T8ruHAg/Ldq5UH1e1cEtLXDpsvPa4SmWBFt4JRwnEn9qf1H8B
++CQIQ3Pu4xtVg+/VCmtpHj9QDXl+ON1HlLRGI7sgoUfB8/V12s++vg+YxT5fcMWTi
++qbkSlz2jUB+p3Fnnu18WfXH/nd/TYunWsFytlvcT1cJtKQkvRYerDCu95gQ2wN3o
++Q89pO2YdYTrzEvogpoC+dEBP9SH8u8sU3EQOULPL
++=Sv6H
++-----END PGP MESSAGE-----
+diff --git b/tests/librepgp/to-hidden.asc b/tests/librepgp/to-hidden.asc
+new file mode 100644
+index 0000000..b533c0b
+--- /dev/null
++++ b/tests/librepgp/to-hidden.asc
+@@ -0,0 +1,9 @@
++-----BEGIN PGP MESSAGE-----
++
++hF4DAAAAAAAAAAASAQdAHxb15uvbFcwjm4KniP31LoBK+cTY0YR/PZYMSOxTPmkw
++nRKOQnGSWy7Z6ZEqvjqPwOo7YwFlVEr3jID5wHDp9J5zvX0S6+DEWTdDhbkgGA1k
++1H8BCQIQt+KiA6BDDN3OzM1dRryHA8M1767fsIVDFbwMPWqIoYxsD4EgAx68B3Th
+++uc5a9MQrDcZunjgJI0zKZBu1KQCxeaXwgoMbsP7JXt3zrF4jfBAwG7MrxwyI05k
++z85VEOgjaLamwua3EX3N+2ZVbkA1hGzPOMtX7EdYG47Z
++=yUCN
++-----END PGP MESSAGE-----
+diff --git b/tests/librepgp/to-vera.asc b/tests/librepgp/to-vera.asc
+new file mode 100644
+index 0000000..e302b9d
+--- /dev/null
++++ b/tests/librepgp/to-vera.asc
+@@ -0,0 +1,12 @@
++-----BEGIN PGP MESSAGE-----
++
++hF4DHNiR4YCW3hoSAQdAqXutsD3YpgmCbG5rek+Ll5YaJc2IVIeIKxKeGt/pDjYw
++MVAbc1pQkOeMzbG7WkiE7nVA8SFXX+Y6jJf80j5fZlVEivE7FH1DFA4R3dyaUexN
++1MBWAQkCEDwJ27ikYKZ+Xn2/PwCYmyTlh4/QkHNyr9aT6Ql4WmPvkIuI8+5nSJwB
++v4FWjJnGh9hRgfumpPQA5h9Xe97jIK9JtadnN117J32PXSvTaghygNq01wh7GkCV
++RZx/Qlg3zcOlV0Z1jVblUd38QGDMiE6XJqVSRQQ9k7nuiqYzpt5e/47nxMGbzZUX
++kifBRu4ecoEsRDJoMLCWg8a4EGCvYypAY18yQY6i7X7eivgptTCoI+sq/99M/cYe
++4FFMHLKOdFTJFIfoZWQeZSyQWYO8UKqBNsH57J3xFpWGpqzs/3kP/47JYEqlzG7N
++82t3y/HKZSfiomoH3y3ss0b8uFNWQ1CWYv+vyaoBV5zWpNhO9Rlmzi4=
++=/eOZ
++-----END PGP MESSAGE-----
+diff --git b/tests/librepgp/to-walt.asc b/tests/librepgp/to-walt.asc
+new file mode 100644
+index 0000000..a3d6ab1
+--- /dev/null
++++ b/tests/librepgp/to-walt.asc
+@@ -0,0 +1,15 @@
++-----BEGIN PGP MESSAGE-----
++
++hHUDCH+o+Kpn1nsSAcDlo6a5mzZJorv9/oQMLh2JbrMZnlpNydKQ9EtLU3spapoZ
++n6hlUjCu1pnAlGD+36VFgocSwT0wsDCBh/rfYB3tBf8QJYmiVsGuKOy798n7fwTt
++LOJnMtr3LcIwMRvK3mIOCpQ8cZoVdizUwKgBCQIQeWexLb96VnsIohE9AtoVyGjW
++pdE17uO7dOhRG7/l2cB372AlwAtHdasR3GgQjopxGg0OFXN37g+9EhK+NA2gPsS7
++WGs+oMCehzkue2e6tPQCYmWu8YDzZ6pHgLRl6lS3BkWUvMkXNA0h98M+EXBxl1jr
++zwL9YK3JueyhtoGrv0mGFLQxBUwLOa7bwdgMLqQAwcffYrQFIimvlKMXXn787KVI
++GyK5Tey0KUAqfSChdpXe3aA+tuT8EXyPRLlk250kN9dnLoOV3A9fQtf6vA1Wi5LD
++W+wTKoncxGxQJcF/qMLNTvFA8zeiPQqaCDAWIlFpXqbBbAXY2o6eVYwv/5SBPQSn
++G2gfEDjyt8Mc7+A+gichujfLcn2s29rxdy5BkIr9ibVWWk9PSDbsHo7QS+s9DkNR
++KV1HxZtDoThHRPKRG61UawNhimXa9aswfYB1uMGKOK8QePRd62oEN79zFgeqzAbB
++i6w=
++=S9P1
++-----END PGP MESSAGE-----
+diff --git b/tests/librepgp/to-xena-1.asc b/tests/librepgp/to-xena-1.asc
+new file mode 100644
+index 0000000..6cd5653
+--- /dev/null
++++ b/tests/librepgp/to-xena-1.asc
+@@ -0,0 +1,11 @@
++-----BEGIN PGP MESSAGE-----
++
++hJ4DkmLaV6YENo4SAwMEXcckKKLUM4DTTF1fbRc+Exf6Fa80JFnnA2hbs2BkLfT8
++jVMANaf9w/Bthm44jsOaHUmk03M7o411gDFIrvl2HggrmXi7CGvLioTTJSqyD3nY
++dDAWKGh558D4DjEMQgy/MD2RSgf76anBfaXl24asqjO/dlhbN7zWJFd23GIOCiJJ
++T4eyanPHlZqIM/A0e/lANtR/AQkCEGVKyOiZ3Si1anEwYWDLg6XW5SktMXl/5BgG
++ZJH94WTulQ4l7nDSV/B3D9RUFruLXrRXf+1wkmRnHq8SL3cCA4nnZNyO4jTo0j/a
++GhxTuxbhbAqRZqIXcWC4eey9286NgG289646URLj1htbhjRCBpNktvxQJ0fJED4t
++Bw==
++=+5Nv
++-----END PGP MESSAGE-----
+diff --git b/tests/librepgp/to-xena-2.asc b/tests/librepgp/to-xena-2.asc
+new file mode 100644
+index 0000000..419a7aa
+--- /dev/null
++++ b/tests/librepgp/to-xena-2.asc
+@@ -0,0 +1,9 @@
++-----BEGIN PGP MESSAGE-----
++
++hF4DG7fC2tyzeHwSAQdA7eZLA3IVwQ75qwQjes309wLgQCbwRGxYYXh/PY8Pl10w
++331tNAOR1O4Rzi/EDwfHWiK2cETZQciPeRIAPDfcFE8UWmg27GPn0tI8HdkTN8J6
++1H8BCQIQRd3bwDxD9wZo5BKKK3Ak31dlr7vWM3nmsMb6sICLdNO6Cri/oAbbOjAd
++p9FreUMmsAkR86oURHHPkroQrWhpaZ/zrbcw+v4TIbX3Utz3NCbn/9Z94TlfCiHp
++h3bqLm29vcyHBPf01lLhsbOSDw8c8Dzrc3aq4/P2hFAC
++=ieyR
++-----END PGP MESSAGE-----
+diff --git b/tests/librepgp/to-xena-3.asc b/tests/librepgp/to-xena-3.asc
+new file mode 100644
+index 0000000..f421b76
+--- /dev/null
++++ b/tests/librepgp/to-xena-3.asc
+@@ -0,0 +1,11 @@
++-----BEGIN PGP MESSAGE-----
++
++hMIDEmX/quFZbWUSBCMEALkwChueSW2n/vaqLL9oSDBbfl87OBm3Ck6f5N9yHtXT
++GCy8+2qeaz4Dnd7mBPXYT7hVO+HPN3EV4kY4vQvZ3CF/AHz7YeJe67QNT4j+NbQi
++BWS6WGyeTqtgVQi1pEcWjy2DEsCaoXt8wnU6UKpekoq42ELyo9FMA+FW3b+75GJl
++KKTRMM6Gt2xvtP1CaFNIW49tlGQqCYMEbUx+wrnLfhvqH1KSsUa9A9sGbxOop+PH
++8/2LX9R/AQkCEKjlnSZlkyamE7rLPEkHqtj12t1pT9DFKe5oF7Hch5woS1ADcpZa
++hs7H3JEriLkNPI3p2tQWjK7wBGf0Ot5tvvm/ad3lnuA7MuyraozYuKZcelV3WOQe
++Fci1vXMKc+Z4URGcoFbL84kGuztdjiOjMtRvaOm/7LcC2Sctag==
++=qnAE
++-----END PGP MESSAGE-----
+diff --git b/tests/librepgp/to-yuri.asc b/tests/librepgp/to-yuri.asc
+new file mode 100644
+index 0000000..e864a0b
+--- /dev/null
++++ b/tests/librepgp/to-yuri.asc
+@@ -0,0 +1,10 @@
++-----BEGIN PGP MESSAGE-----
++
++hHUDlxGbYiZTBPoSAb9NTotk0I+2kb6MB71p7J05FQpZSx+0ZcMBSGvNNm91FtO/
++cO6Dtd8mznwKsRl/+gpTFk6roYelNzBqdoWKdutlc2L30CSJ3lsUQy6JJCP9kZSq
++payOxvduFQdS0DP8lD6oQxWJ0/YgdObUfwEJAhBoD4nvJr3REUzFDKs4EbBi4agN
++EhODzwhknqH8KtoYsccPeEkSmLooOPsVcLVGfDdRfTYaxOIbzf2AC5BcLTgh7WPw
++ang+tM7mLSX0dgm2h4wo/IfdF9p21mbO+ruPdXwniwQ8Jh6+B7dEWR7pFp0IiePo
++not/qazTfS4=
++=hMEs
++-----END PGP MESSAGE-----
+diff --git b/tests/librepgp/to-zoe.asc b/tests/librepgp/to-zoe.asc
+new file mode 100644
+index 0000000..9ebefa3
+--- /dev/null
++++ b/tests/librepgp/to-zoe.asc
+@@ -0,0 +1,13 @@
++-----BEGIN PGP MESSAGE-----
++
++hQEMA4WNwwVZ3PAhAQf9H92X1Ie2dzqB7dgst/Kg2iLBLn8TAoFxcAsGOoM71+Zd
++OmfCUZ9JM6SSSBW5lU9btxS4otP2tjZgpVS7LHvQMDS252rQlaG7jQIe2HWeqXu8
++/HEWkN5jL5rRkQBZ3OPDqaZzbuRomEy2ewmaw5bheeDrh4w9oMUOBryQmnWewYwf
++F79em01rG6a/phd4bcnhxXJ4kfI8cPtiFntzpZItkpTRZPjx6Hhhf5Rb2bdTMC9B
++5G/SuqkrLab8/HxprvBeBgLRZdarF+daMlR/LqoNa1uvRnCAaY8pRNRI0yT89JWg
++Bu/GZaR+Q2QhiwbHD9EJIbyDpQklAIqvuRG1sjEa+9R/AQkCELmKK72nS3xOyO5R
++qXU6b/WmapNHcYXqK4RxhjH4lv59DKPrixN9OOIVPAWFT6xYt72vRw1ox2DIQpkP
++bIGI8dC3mVbs/SoR/O9gc7JE2X26HP+14uUxckt4lH6G8SiF/tgk0HPDx4MMVXcI
++/AhyM9W5VIkAw+B64LVb0A==
++=4tho
++-----END PGP MESSAGE-----
+diff --git a/tests/librepgp.rs b/tests/librepgp.rs
+index b716ec0..5ed1bf9 100644
+--- a/tests/librepgp.rs
++++ b/tests/librepgp.rs
+@@ -8,8 +8,8 @@
+ 
+ use pgp::{
+     composed::{
+-        CleartextSignedMessage, Deserializable, DetachedSignature, Message, SignedPublicKey,
+-        SignedSecretKey,
++        CleartextSignedMessage, DecryptionOptions, Deserializable, DetachedSignature, Message,
++        SignedPublicKey, SignedSecretKey, TheRing,
+     },
+     packet::SignatureVersion,
+     ser::Serialize,
+@@ -417,3 +417,91 @@ fn damaged_version_5_signatures_dont_verify() {
+         }
+     }
+ }
++
++fn unlocked(name: &str) -> SignedSecretKey {
++    let mut key = secret(name);
++    unlock(&mut key, PASSWORD).unwrap();
++    key
++}
++
++/// `message` decrypted with `key`, and decompressed.
++fn decrypt<'a>(message: &'a [u8], key: &SignedSecretKey) -> pgp::errors::Result<Message<'a>> {
++    let password = Password::empty();
++    let ring = TheRing {
++        secret_keys: vec![key],
++        key_passwords: vec![&password],
++        decrypt_options: DecryptionOptions::new().enable_gnupg_aead(),
++        ..Default::default()
++    };
++    let (message, _) = Message::from_bytes(message)?.decrypt_the_ring(ring, true)?;
++    message.decompress()
++}
++
++const ENCRYPTED: [(&str, &str); 6] = [
++    ("to-vera", "vera"),
++    ("to-walt", "walt"),
++    ("to-xena-1", "xena"),
++    ("to-xena-2", "xena"),
++    ("to-xena-3", "xena"),
++    ("to-yuri", "yuri"),
++];
++
++/// ECDH over the curves GnuPG has (but Brainpool's P-512) and RSA, for version 5
++/// subkeys of version 4 and 5 keys.
++#[test]
++fn messages_to_version_5_keys_decrypt() {
++    let plan = std::fs::read("tests/librepgp/plan.txt").unwrap();
++    let all = ["vera", "walt", "xena", "yuri", "zoe"].map(|name| ("to-all", name));
++    let more = [("to-hidden", "vera"), ("to-zoe", "zoe")];
++    for (file, name) in ENCRYPTED.into_iter().chain(all).chain(more) {
++        let message = dearmored(file);
++        let mut opened = decrypt(&message, &unlocked(name)).unwrap();
++        assert_eq!(opened.as_data_vec().unwrap(), plan, "{file} {name}");
++        if file == "to-vera" || file == "to-walt" {
++            let key = public(name);
++            assert!(
++                opened.verify(&key.primary_key).is_ok()
++                    || key
++                        .public_subkeys
++                        .iter()
++                        .any(|k| opened.verify(&k.key).is_ok())
++            );
++        }
++        let other = if name == "yuri" { "walt" } else { "yuri" };
++        if file != "to-all" {
++            assert!(decrypt(&message, &unlocked(other)).is_err());
++        }
++    }
++}
++
++/// The session key's packet changed or cut, or saying another key's ID.
++#[test]
++fn damaged_session_keys_dont_decrypt() {
++    for (file, name) in ENCRYPTED {
++        let whole = dearmored(file);
++        let key = unlocked(name);
++        let (packet, next) = body(&whole, 0);
++        let point = packet.start + 10;
++        for at in packet.start..next {
++            for flip in [0x01, 0x80] {
++                let mut damaged = whole.clone();
++                damaged[at] ^= flip;
++                if decrypt(&damaged, &key).is_ok() {
++                    // How many bits long a point is, and X25519's prefix and top bit,
++                    // say nothing.
++                    assert!([0, 1, 2, 34].contains(&(at - point)), "{file} {at}");
++                }
++            }
++            assert!(decrypt(&whole[..at], &key).is_err());
++        }
++
++        // Taken for a message to a key with another ID, version 4 or 5.
++        for other in ["yuri", "vera", "walt"].into_iter().filter(|o| *o != name) {
++            let other = unlocked(other);
++            let mut changed = whole.clone();
++            changed[packet.start + 1..][..8]
++                .copy_from_slice(other.secret_subkeys[0].legacy_key_id().as_ref());
++            assert!(decrypt(&changed, &other).is_err());
++        }
++    }
++}

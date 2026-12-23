@@ -21,8 +21,8 @@ use crate::{
     ser::Serialize,
     types::{
         EcdhKdfType, EcdhPublicParams, EcdhPublicParamsCurve, EddsaLegacyPublicParams,
-        EncryptedSecretParams, KeyDetails, KeyVersion, Mpi, PlainSecretParams, PublicParams,
-        S2kParams, S2kUsage, SecretParams, StringToKey, Tag, pad_key,
+        EncryptedSecretParams, Fingerprint, KeyDetails, KeyVersion, Mpi, PlainSecretParams,
+        PublicParams, S2kParams, S2kUsage, SecretParams, StringToKey, Tag, pad_key,
     },
 };
 
@@ -37,6 +37,15 @@ pub(crate) const ED448: ECCCurve = ECCCurve::Unknown(ObjectIdentifier::new_unwra
 /// `octets` as a "Strange Octet String": an MPI that keeps its leading zeros.
 pub(crate) fn sos(octets: &[u8]) -> Mpi {
     Mpi::from_raw(Bytes::copy_from_slice(octets))
+}
+
+/// What ECDH's key derivation takes of the recipient's fingerprint: of a version 5 key's the first
+/// 20 octets, as many as a version 4 key's has (section 13.5).
+pub(crate) fn ecdh_fingerprint(fingerprint: &Fingerprint) -> &[u8] {
+    match fingerprint {
+        Fingerprint::V5(octets) => octets.first_chunk::<20>().expect("32 octets"),
+        fingerprint => fingerprint.as_bytes(),
+    }
 }
 
 /// Reads an octet string, with its leading zeros.

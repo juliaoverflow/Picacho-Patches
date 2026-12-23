@@ -8,8 +8,8 @@
 
 use pgp::{
     composed::{
-        CleartextSignedMessage, Deserializable, DetachedSignature, Message, SignedPublicKey,
-        SignedSecretKey,
+        CleartextSignedMessage, DecryptionOptions, Deserializable, DetachedSignature, Message,
+        SignedPublicKey, SignedSecretKey, TheRing,
     },
     packet::SignatureVersion,
     ser::Serialize,
@@ -414,6 +414,94 @@ fn damaged_version_5_signatures_dont_verify() {
             damaged[at] ^= 0x41;
             let _ = check_inline(&damaged, &key);
             assert!(check_inline(&message[..at], &key).is_err());
+        }
+    }
+}
+
+fn unlocked(name: &str) -> SignedSecretKey {
+    let mut key = secret(name);
+    unlock(&mut key, PASSWORD).unwrap();
+    key
+}
+
+/// `message` decrypted with `key`, and decompressed.
+fn decrypt<'a>(message: &'a [u8], key: &SignedSecretKey) -> pgp::errors::Result<Message<'a>> {
+    let password = Password::empty();
+    let ring = TheRing {
+        secret_keys: vec![key],
+        key_passwords: vec![&password],
+        decrypt_options: DecryptionOptions::new().enable_gnupg_aead(),
+        ..Default::default()
+    };
+    let (message, _) = Message::from_bytes(message)?.decrypt_the_ring(ring, true)?;
+    message.decompress()
+}
+
+const ENCRYPTED: [(&str, &str); 6] = [
+    ("to-vera", "vera"),
+    ("to-walt", "walt"),
+    ("to-xena-1", "xena"),
+    ("to-xena-2", "xena"),
+    ("to-xena-3", "xena"),
+    ("to-yuri", "yuri"),
+];
+
+/// ECDH over the curves GnuPG has (but Brainpool's P-512) and RSA, for version 5
+/// subkeys of version 4 and 5 keys.
+#[test]
+fn messages_to_version_5_keys_decrypt() {
+    let plan = std::fs::read("tests/librepgp/plan.txt").unwrap();
+    let all = ["vera", "walt", "xena", "yuri", "zoe"].map(|name| ("to-all", name));
+    let more = [("to-hidden", "vera"), ("to-zoe", "zoe")];
+    for (file, name) in ENCRYPTED.into_iter().chain(all).chain(more) {
+        let message = dearmored(file);
+        let mut opened = decrypt(&message, &unlocked(name)).unwrap();
+        assert_eq!(opened.as_data_vec().unwrap(), plan, "{file} {name}");
+        if file == "to-vera" || file == "to-walt" {
+            let key = public(name);
+            assert!(
+                opened.verify(&key.primary_key).is_ok()
+                    || key
+                        .public_subkeys
+                        .iter()
+                        .any(|k| opened.verify(&k.key).is_ok())
+            );
+        }
+        let other = if name == "yuri" { "walt" } else { "yuri" };
+        if file != "to-all" {
+            assert!(decrypt(&message, &unlocked(other)).is_err());
+        }
+    }
+}
+
+/// The session key's packet changed or cut, or saying another key's ID.
+#[test]
+fn damaged_session_keys_dont_decrypt() {
+    for (file, name) in ENCRYPTED {
+        let whole = dearmored(file);
+        let key = unlocked(name);
+        let (packet, next) = body(&whole, 0);
+        let point = packet.start + 10;
+        for at in packet.start..next {
+            for flip in [0x01, 0x80] {
+                let mut damaged = whole.clone();
+                damaged[at] ^= flip;
+                if decrypt(&damaged, &key).is_ok() {
+                    // How many bits long a point is, and X25519's prefix and top bit,
+                    // say nothing.
+                    assert!([0, 1, 2, 34].contains(&(at - point)), "{file} {at}");
+                }
+            }
+            assert!(decrypt(&whole[..at], &key).is_err());
+        }
+
+        // Taken for a message to a key with another ID, version 4 or 5.
+        for other in ["yuri", "vera", "walt"].into_iter().filter(|o| *o != name) {
+            let other = unlocked(other);
+            let mut changed = whole.clone();
+            changed[packet.start + 1..][..8]
+                .copy_from_slice(other.secret_subkeys[0].legacy_key_id().as_ref());
+            assert!(decrypt(&changed, &other).is_err());
         }
     }
 }
