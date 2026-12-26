@@ -87,14 +87,38 @@ Also:
   (`GOAWAY` before it was sent, `H3_REQUEST_REJECTED`), and a connection that
   is over or closing leaves the pool.
 
-A request goes over HTTP/3 only with `Version::HTTP_3`, as upstream: nothing
-reads `Alt-Svc` or falls back to HTTP/2.
+A request goes over HTTP/3 only with `Version::HTTP_3`, as upstream, until
+patch 0005.
 
 Picacho checks certificates itself (authorities, exceptions, DANE), which it
 can't do for HTTP/3 upstream.
 
 Remove this patch when upstream has a TLS hook for each HTTP/3 connection,
 refuses proxied requests, and leaves native-tls clients alone.
+
+### 0005 HTTP/3 where it's chosen
+
+`ClientBuilder::http3_choice` (async and blocking) takes an `Http3Choice`,
+which says for each https request whether it may go over HTTP/3 and how long it
+waits for a connection. It hears each TCP answer's headers (for `Alt-Svc`) and
+how HTTP/3 connections went. It is asked under redirects and retries, so for
+each hop. Requests with a version of their own, `CONNECT`s and those a proxy
+takes stay on TCP.
+
+- Without a connection in time, a request goes over TCP, while connecting goes
+  on for later ones.
+- A request falls back to TCP only where its `HEADERS` frame wasn't all
+  written, so no server acts on it twice. Its body, streamed ones too, is then
+  untouched.
+- Connections are kept alive (answers may take longer than an idle timeout),
+  closed after half a minute without requests, given up after 20 seconds of
+  silence, and not used again once the system slept.
+
+It also mends 0004 (and upstream, where a pooled connection expires): h3
+closes a connection with its last `SendRequest`, cutting off answers still
+coming, so those hold one.
+
+Remove this patch when upstream finds and falls back from HTTP/3 itself.
 
 ## Upgrading
 

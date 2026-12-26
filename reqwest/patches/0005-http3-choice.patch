@@ -1,0 +1,698 @@
+HTTP/3 for requests that didn't ask for it, where the client's owner chooses it, falling back to TCP
+
+diff --git a/src/async_impl/client.rs b/src/async_impl/client.rs
+index b89ea6b..af56465 100644
+--- a/src/async_impl/client.rs
++++ b/src/async_impl/client.rs
+@@ -15,7 +15,10 @@ use super::Body;
+ #[cfg(feature = "http3")]
+ use crate::async_impl::h3_client::connect::{H3ClientConfig, H3Connector, H3Tls};
+ #[cfg(feature = "http3")]
+-use crate::async_impl::h3_client::H3Client;
++use crate::async_impl::h3_client::{
++    choice::{Chooser, Http3Choice},
++    H3Client,
++};
+ use crate::config::{RequestConfig, TotalTimeout};
+ #[cfg(unix)]
+ use crate::connect::uds::UnixSocketProvider;
+@@ -139,11 +142,14 @@ impl Default for Accepts {
+ #[derive(Clone)]
+ struct HyperService {
+     hyper: HyperClient,
++    // Picacho patch 0005: under redirects and retries, so each is chosen for.
++    #[cfg(feature = "http3")]
++    http3: Option<Chooser>,
+ }
+ 
+ impl Service<hyper::Request<crate::async_impl::body::Body>> for HyperService {
+     type Error = crate::Error;
+-    type Response = http::Response<hyper::body::Incoming>;
++    type Response = http::Response<super::body::ResponseBody>;
+     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send + Sync>>;
+ 
+     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+@@ -153,7 +159,24 @@ impl Service<hyper::Request<crate::async_impl::body::Body>> for HyperService {
+     fn call(&mut self, req: hyper::Request<crate::async_impl::body::Body>) -> Self::Future {
+         let clone = self.hyper.clone();
+         let mut inner = std::mem::replace(&mut self.hyper, clone);
+-        Box::pin(async move { inner.call(req).await.map_err(crate::error::request) })
++        #[cfg(feature = "http3")]
++        if let Some(http3) = self.http3.clone() {
++            // `h3`'s futures aren't `Sync`.
++            return Box::pin(sync_wrapper::SyncFuture::new(async move {
++                let req = match http3.send(req).await {
++                    Ok(result) => return result,
++                    Err(req) => req,
++                };
++                let uri = req.uri().clone();
++                let res = inner.call(req).await.map_err(crate::error::request)?;
++                http3.answered(&uri, res.headers());
++                Ok(res.map(super::body::boxed))
++            }));
++        }
++        Box::pin(async move {
++            let res = inner.call(req).await.map_err(crate::error::request)?;
++            Ok(res.map(super::body::boxed))
++        })
+     }
+ }
+ 
+@@ -248,6 +271,8 @@ struct Config {
+     #[cfg(feature = "http3")]
+     http3_tls: Option<Arc<dyn crate::tls::Http3Tls>>,
+     #[cfg(feature = "http3")]
++    http3_choice: Option<Arc<dyn Http3Choice>>,
++    #[cfg(feature = "http3")]
+     tls_enable_early_data: bool,
+     #[cfg(feature = "http3")]
+     quic_max_idle_timeout: Option<Duration>,
+@@ -380,6 +405,8 @@ impl ClientBuilder {
+                 #[cfg(feature = "http3")]
+                 http3_tls: None,
+                 #[cfg(feature = "http3")]
++                http3_choice: None,
++                #[cfg(feature = "http3")]
+                 quic_max_idle_timeout: None,
+                 #[cfg(feature = "http3")]
+                 quic_stream_receive_window: None,
+@@ -477,6 +504,17 @@ impl ClientBuilder {
+                         ));
+                     }
+ 
++                    // Picacho patch 0005: a server or network gone silent is
++                    // noticed while a request waits, and an answer may take
++                    // longer than either side's idle timeout.
++                    if config.http3_choice.is_some() {
++                        transport_config.keep_alive_interval(Some(Duration::from_secs(10)));
++                        if quic_max_idle_timeout.is_none() {
++                            transport_config
++                                .max_idle_timeout(Some(VarInt::from_u32(20_000).into()));
++                        }
++                    }
++
+                     if let Some(stream_receive_window) = quic_stream_receive_window {
+                         transport_config.stream_receive_window(stream_receive_window);
+                     }
+@@ -1045,8 +1083,23 @@ impl ClientBuilder {
+         };
+ 
+         let hyper_client = builder.build(connector_builder.build(config.connector_layers));
++        #[cfg(feature = "http3")]
++        let h3_client = h3_connector.map(|connector| {
++            H3Client::new(
++                connector,
++                config.pool_idle_timeout,
++                proxies.clone(),
++                config.tls_info,
++                config.http3_choice.is_some(),
++            )
++        });
+         let hyper_service = HyperService {
+             hyper: hyper_client,
++            #[cfg(feature = "http3")]
++            http3: h3_client
++                .clone()
++                .zip(config.http3_choice)
++                .map(|(client, choice)| Chooser::new(client, choice)),
+         };
+ 
+         let redirect_policy = {
+@@ -1093,14 +1146,8 @@ impl ClientBuilder {
+                 // Use match instead of map since config is partially moved,
+                 // and it cannot be used in closure
+                 #[cfg(feature = "http3")]
+-                h3_client: match h3_connector {
+-                    Some(h3_connector) => {
+-                        let h3_service = H3Client::new(
+-                            h3_connector,
+-                            config.pool_idle_timeout,
+-                            proxies.clone(),
+-                            config.tls_info,
+-                        );
++                h3_client: match h3_client {
++                    Some(h3_service) => {
+                         let svc = tower::retry::Retry::new(retry_policy, h3_service);
+                         #[cfg(feature = "cookies")]
+                         let svc = CookieService::new(svc, config.cookie_store);
+@@ -1629,6 +1676,19 @@ impl ClientBuilder {
+         self
+     }
+ 
++    /// Picacho patch 0005: sends requests over HTTP/3 where `choice` says to,
++    /// though they didn't ask for it, and over TCP where no HTTP/3 connection
++    /// was there in time. One that was sent isn't sent again over TCP.
++    ///
++    /// HTTP/3 connections are then kept alive, closed after half a minute
++    /// without requests, and given up after 20 seconds of silence (unless
++    /// `http3_max_idle_timeout` says otherwise).
++    #[cfg(feature = "http3")]
++    pub fn http3_choice(mut self, choice: Arc<dyn Http3Choice>) -> ClientBuilder {
++        self.config.http3_choice = Some(choice);
++        self
++    }
++
+     /// Only use HTTP/3.
+     #[cfg(feature = "http3")]
+     #[cfg_attr(docsrs, doc(cfg(all(reqwest_unstable, feature = "http3",))))]
+diff --git b/src/async_impl/h3_client/choice.rs b/src/async_impl/h3_client/choice.rs
+new file mode 100644
+index 0000000..ceed1c2
+--- /dev/null
++++ b/src/async_impl/h3_client/choice.rs
+@@ -0,0 +1,170 @@
++//! Picacho patch 0005: HTTP/3 for requests that didn't ask for it, where the
++//! client's owner chooses it, falling back to TCP while nothing was sent.
++
++use super::pool::{self, Connecting, Key, PoolClient};
++use super::H3Client;
++use crate::async_impl::body::ResponseBody;
++use crate::error::{Error, Kind};
++use crate::Body;
++use http::header::{HeaderMap, HeaderName, CONNECTION, HOST, TRANSFER_ENCODING, UPGRADE};
++use http::uri::Scheme;
++use http::{Method, Request, Response, Uri, Version};
++use log::debug;
++use std::sync::Arc;
++use std::time::Duration;
++
++/// The most a connection attempt no request waits for may take.
++const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
++
++/// Chooses which servers' requests go over HTTP/3
++/// ([`ClientBuilder::http3_choice`](crate::ClientBuilder::http3_choice)), and
++/// hears what there is to choose by. `host` is an IPv6 address without its
++/// brackets.
++pub trait Http3Choice: Send + Sync + 'static {
++    /// Whether requests to `host` and `port` may go over HTTP/3, and how long
++    /// one waits for a connection where there is none. One that waited in
++    /// vain goes over TCP, while connecting goes on for those after it.
++    fn wait(&self, host: &str, port: u16) -> Option<Duration>;
++    /// `host` answered an https request over TCP with `headers`, which may
++    /// say it has HTTP/3 (`Alt-Svc`).
++    fn answered(&self, host: &str, port: u16, headers: &HeaderMap);
++    /// An HTTP/3 connection was made.
++    fn connected(&self, host: &str, port: u16);
++    /// No HTTP/3 connection could be made, or one with a request on it went
++    /// silent.
++    fn failed(&self, host: &str, port: u16);
++}
++
++/// What `HyperService` needs to send some requests over HTTP/3.
++#[derive(Clone)]
++pub(crate) struct Chooser {
++    h3: H3Client,
++    choice: Arc<dyn Http3Choice>,
++}
++
++fn host_and_port(uri: &Uri) -> Option<(&str, u16)> {
++    if uri.scheme() != Some(&Scheme::HTTPS) {
++        return None;
++    }
++    let host = uri.host()?.trim_start_matches('[').trim_end_matches(']');
++    Some((host, uri.port_u16().unwrap_or(443)))
++}
++
++impl Chooser {
++    pub(crate) fn new(h3: H3Client, choice: Arc<dyn Http3Choice>) -> Self {
++        Self { h3, choice }
++    }
++
++    pub(crate) fn answered(&self, uri: &Uri, headers: &HeaderMap) {
++        if let Some((host, port)) = host_and_port(uri) {
++            self.choice.answered(host, port, headers);
++        }
++    }
++
++    /// The answer to `req` over HTTP/3, or `req` as it was, to go over TCP.
++    pub(crate) async fn send(
++        &self,
++        req: Request<Body>,
++    ) -> Result<Result<Response<ResponseBody>, Error>, Request<Body>> {
++        let Some((host, port)) = host_and_port(req.uri()) else {
++            return Err(req);
++        };
++        // A version asked for is kept to, and a CONNECT is for HTTP/2's own
++        // extension.
++        if req.version() != Version::HTTP_11 || req.method() == Method::CONNECT {
++            return Err(req);
++        }
++        let Some(wait) = self.choice.wait(host, port) else {
++            return Err(req);
++        };
++        if self.h3.proxied(req.uri()) {
++            return Err(req);
++        }
++        let host = host.to_owned();
++        let Ok(key) = pool::extract_domain(&mut req.uri().clone()) else {
++            return Err(req);
++        };
++        let Some(mut client) = self.connection(&key, &host, port, wait).await else {
++            return Err(req);
++        };
++        let (head, body) = req.into_parts();
++        let mut over_h3 = Request::from_parts(head.clone(), body);
++        *over_h3.version_mut() = Version::HTTP_3;
++        // RFC 9114 section 4.2: a connection's own fields aren't sent.
++        for name in [
++            CONNECTION,
++            HOST,
++            TRANSFER_ENCODING,
++            UPGRADE,
++            HeaderName::from_static("keep-alive"),
++            HeaderName::from_static("proxy-connection"),
++        ] {
++            over_h3.headers_mut().remove(name);
++        }
++        let failed = match client.send_request(over_h3).await {
++            Ok(response) => return Ok(Ok(response)),
++            Err(failed) => failed,
++        };
++        if pool::ends_connection(&failed.error) {
++            self.h3.pool.forget(&key, &client);
++        }
++        if pool::went_silent(&failed.error) {
++            self.choice.failed(&host, port);
++        }
++        match failed.unsent {
++            Some(body) => {
++                debug!("HTTP/3 request not sent, going over TCP: {}", failed.error);
++                Err(Request::from_parts(head, body))
++            }
++            None => Ok(Err(Error::new(Kind::Request, Some(failed.error)))),
++        }
++    }
++
++    /// The pool's connection, or one made within `wait`. Connecting isn't
++    /// given up with the wait.
++    async fn connection(
++        &self,
++        key: &Key,
++        host: &str,
++        port: u16,
++        wait: Duration,
++    ) -> Option<PoolClient> {
++        if let Some(client) = self.h3.pool.try_pool(key) {
++            return Some(client);
++        }
++        let waiter = match self.h3.pool.connecting(key) {
++            Connecting::InProgress(waiter) => waiter,
++            Connecting::Acquired(lock) => {
++                let waiter = lock.waiter();
++                let (mut h3, choice) = (self.h3.clone(), self.choice.clone());
++                let (key, host) = (key.clone(), host.to_owned());
++                tokio::spawn(async move {
++                    let connecting = h3.connector.connect(pool::domain_as_uri(key));
++                    match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
++                        Ok(Ok(((driver, tx), info))) => {
++                            let info = info.filter(|_| h3.tls_info);
++                            choice.connected(&host, port);
++                            h3.pool.new_connection(lock, driver, tx, info);
++                        }
++                        Ok(Err(e)) => {
++                            debug!("no HTTP/3 connection to {host}: {e}");
++                            choice.failed(&host, port);
++                        }
++                        Err(_) => {
++                            debug!("no HTTP/3 connection to {host} in time");
++                            choice.failed(&host, port);
++                        }
++                    }
++                });
++                waiter
++            }
++        };
++        if wait.is_zero() {
++            return None;
++        }
++        tokio::time::timeout(wait, waiter.receive())
++            .await
++            .ok()
++            .flatten()
++    }
++}
+diff --git a/src/async_impl/h3_client/mod.rs b/src/async_impl/h3_client/mod.rs
+index 74af628..b8c5a1e 100644
+--- a/src/async_impl/h3_client/mod.rs
++++ b/src/async_impl/h3_client/mod.rs
+@@ -1,5 +1,6 @@
+ #![cfg(feature = "http3")]
+ 
++pub(crate) mod choice;
+ pub(crate) mod connect;
+ pub(crate) mod dns;
+ mod pool;
+@@ -10,7 +11,7 @@ use crate::error::{BoxError, Error, Kind};
+ use crate::proxy::Matcher as ProxyMatcher;
+ use crate::{error, Body};
+ use connect::H3Connector;
+-use http::{Request, Response};
++use http::{Request, Response, Uri};
+ use log::trace;
+ use std::future::{self, Future};
+ use std::pin::Pin;
+@@ -34,9 +35,10 @@ impl H3Client {
+         pool_timeout: Option<Duration>,
+         proxies: Arc<Vec<ProxyMatcher>>,
+         tls_info: bool,
++        close_idle: bool,
+     ) -> Self {
+         H3Client {
+-            pool: Pool::new(pool_timeout),
++            pool: Pool::new(pool_timeout, close_idle),
+             connector,
+             proxies,
+             tls_info,
+@@ -84,22 +86,24 @@ impl H3Client {
+         // Picacho patch 0004: no further request goes on a connection that is
+         // over or that the server is closing.
+         if let Err(e) = &result {
+-            if pool::ends_connection(e) {
++            if pool::ends_connection(&e.error) {
+                 self.pool.forget(&key, &pooled);
+             }
+         }
+-        result.map_err(|e| Error::new(Kind::Request, Some(e)))
++        result.map_err(|e| Error::new(Kind::Request, Some(e.error)))
++    }
++
++    fn proxied(&self, uri: &Uri) -> bool {
++        self.proxies
++            .iter()
++            .any(|proxy| proxy.intercept(uri).is_some())
+     }
+ 
+     pub fn request(&self, mut req: Request<Body>) -> H3ResponseFuture {
+         // Picacho patch 0004: no proxy carries QUIC, and going around one
+         // would show the server who asks. Asked for each request, as a
+         // connection made before may still be open.
+-        if self
+-            .proxies
+-            .iter()
+-            .any(|proxy| proxy.intercept(req.uri()).is_some())
+-        {
++        if self.proxied(req.uri()) {
+             let error = error::request("HTTP/3 can't go through a proxy");
+             return H3ResponseFuture {
+                 inner: SyncWrapper::new(Box::pin(future::ready(Err(error)))),
+diff --git a/src/async_impl/h3_client/pool.rs b/src/async_impl/h3_client/pool.rs
+index 6b71fa5..913bee2 100644
+--- a/src/async_impl/h3_client/pool.rs
++++ b/src/async_impl/h3_client/pool.rs
+@@ -3,9 +3,9 @@ use std::collections::HashMap;
+ use std::future;
+ use std::pin::Pin;
+ use std::sync::mpsc::{Receiver, TryRecvError};
+-use std::sync::{Arc, Mutex};
++use std::sync::{Arc, Mutex, Weak};
+ use std::task::{Context, Poll};
+-use std::time::Duration;
++use std::time::{Duration, SystemTime};
+ use tokio::sync::{oneshot, watch};
+ use tokio::time::Instant;
+ 
+@@ -57,6 +57,15 @@ impl ConnectingLock {
+         Self(Some(ConnectingLockInner { key, pool }))
+     }
+ 
++    /// Picacho patch 0005: hears of the connection this lock is for.
++    pub fn waiter(&self) -> ConnectingWaiter {
++        // Unwrap is safe as above, and the lock's sender stays until it goes.
++        let ConnectingLockInner { key, pool } = self.0.as_ref().unwrap();
++        ConnectingWaiter {
++            receiver: pool.lock().unwrap().connecting[key].subscribe(),
++        }
++    }
++
+     /// Forget the lock and return corresponding Key
+     fn forget(mut self) -> Key {
+         // Unwrap is safe because the Option can be None only after dropping the
+@@ -86,12 +95,13 @@ impl ConnectingWaiter {
+ }
+ 
+ impl Pool {
+-    pub fn new(timeout: Option<Duration>) -> Self {
++    pub fn new(timeout: Option<Duration>, close_idle: bool) -> Self {
+         Self {
+             inner: Arc::new(Mutex::new(PoolInner {
+                 connecting: HashMap::new(),
+                 idle_conns: HashMap::new(),
+                 timeout,
++                close_idle,
+             })),
+         }
+     }
+@@ -129,7 +139,7 @@ impl Pool {
+         if let Some(conn) = inner.idle_conns.get(&key) {
+             // We check first if the connection still valid
+             // and if not, we remove it from the pool.
+-            if conn.is_invalid() {
++            if conn.is_invalid() || (inner.close_idle && conn.slept()) {
+                 trace!("pooled HTTP/3 connection is invalid so removing it...");
+                 inner.idle_conns.remove(&key);
+                 return None;
+@@ -185,16 +195,54 @@ impl Pool {
+         };
+ 
+         let conn = PoolConnection::new(pool_client, close_rx);
++        if inner.close_idle {
++            let pool = Arc::downgrade(&self.inner);
++            tokio::spawn(close_idle(
++                pool,
++                key.clone(),
++                Arc::downgrade(&client.connection),
++            ));
++        }
+         inner.insert(key, conn);
+ 
+         client
+     }
+ }
+ 
++/// Picacho patch 0005: how long a connection stays without a request.
++const IDLE: Duration = Duration::from_secs(30);
++
++/// Drops `connection` from the pool, which closes it, once it had no request
++/// for a while: it is kept alive (for answers that take long), so nothing
++/// else would end it.
++async fn close_idle(pool: Weak<Mutex<PoolInner>>, key: Key, connection: Weak<()>) {
++    let mut used = Instant::now();
++    loop {
++        tokio::time::sleep(IDLE / 3).await;
++        let Some(pool) = pool.upgrade() else { return };
++        let mut inner = pool.lock().unwrap();
++        let Some(kept) = inner.idle_conns.get(&key) else {
++            return;
++        };
++        if !std::ptr::eq(Arc::as_ptr(&kept.client.connection), connection.as_ptr()) {
++            return;
++        }
++        // The pool's own client is the last to know the connection.
++        if connection.strong_count() > 1 {
++            used = Instant::now();
++        } else if used.max(kept.idle_timeout).elapsed() >= IDLE {
++            inner.idle_conns.remove(&key);
++            return;
++        }
++    }
++}
++
+ struct PoolInner {
+     connecting: HashMap<Key, watch::Sender<Option<PoolClient>>>,
+     idle_conns: HashMap<Key, PoolConnection>,
+     timeout: Option<Duration>,
++    // Picacho patch 0005: connections kept alive are closed once idle.
++    close_idle: bool,
+ }
+ 
+ impl PoolInner {
+@@ -212,7 +260,9 @@ pub struct PoolClient {
+     inner: SendRequest<OpenStreams, Bytes>,
+     // Picacho patch 0004: what responses say of their connection.
+     tls_info: Option<TlsInfo>,
+-    // Which connection it is.
++    // Which connection it is. What is still under way on it holds a client
++    // too: h3 closes a connection with its last `SendRequest`, whatever
++    // answers are still coming.
+     connection: Arc<()>,
+ }
+ 
+@@ -228,7 +278,7 @@ impl PoolClient {
+     pub async fn send_request(
+         &mut self,
+         req: Request<Body>,
+-    ) -> Result<Response<ResponseBody>, BoxError> {
++    ) -> Result<Response<ResponseBody>, SendError> {
+         use hyper::body::Body as _;
+ 
+         let (head, mut req_body) = req.into_parts();
+@@ -241,10 +291,22 @@ impl PoolClient {
+             }
+         }
+ 
+-        let (mut send, mut recv) = self.inner.send_request(req).await?.split();
++        // Picacho patch 0005: it fails only before all of the request's
++        // HEADERS frame was written, without which no server acts on it.
++        let (mut send, mut recv) = match self.inner.send_request(req).await {
++            Ok(stream) => stream.split(),
++            Err(e) => {
++                return Err(SendError {
++                    error: e.into(),
++                    unsent: Some(req_body),
++                })
++            }
++        };
++        let connection = self.clone();
+ 
+         let (tx, mut rx) = oneshot::channel::<Result<(), BoxError>>();
+         tokio::spawn(async move {
++            let _connection = connection;
+             let mut req_body = Pin::new(&mut req_body);
+             loop {
+                 match std::future::poll_fn(|cx| req_body.as_mut().poll_frame(cx)).await {
+@@ -286,24 +348,42 @@ impl PoolClient {
+         });
+ 
+         tokio::select! {
+-            Ok(Err(e)) = &mut rx => Err(e),
++            Ok(Err(e)) = &mut rx => Err(e.into()),
+             resp = recv.recv_response() => {
+-                let mut resp = resp?;
++                let mut resp = resp.map_err(BoxError::from)?;
+                 if let Some(info) = &self.tls_info {
+                     resp.extensions_mut().insert(info.clone());
+                 }
+-                let resp_body = crate::async_impl::body::boxed(Incoming::new(recv, resp.headers(), rx));
++                let resp_body = crate::async_impl::body::boxed(Incoming::new(recv, resp.headers(), rx, self.clone()));
+                 Ok(resp.map(|_| resp_body))
+             }
+         }
+     }
+ }
+ 
++/// Picacho patch 0005: why a request failed, and its body where the server
++/// can't have acted on it.
++pub struct SendError {
++    pub error: BoxError,
++    pub unsent: Option<Body>,
++}
++
++impl From<BoxError> for SendError {
++    fn from(error: BoxError) -> Self {
++        Self {
++            error,
++            unsent: None,
++        }
++    }
++}
++
+ pub struct PoolConnection {
+     // This receives errors from polling h3 driver.
+     close_rx: Receiver<h3::error::ConnectionError>,
+     client: PoolClient,
+     idle_timeout: Instant,
++    // Picacho patch 0005: when it was made, by both clocks.
++    made: (Instant, SystemTime),
+ }
+ 
+ impl PoolConnection {
+@@ -312,6 +392,7 @@ impl PoolConnection {
+             close_rx,
+             client,
+             idle_timeout: Instant::now(),
++            made: (Instant::now(), SystemTime::now()),
+         }
+     }
+ 
+@@ -320,6 +401,16 @@ impl PoolConnection {
+         self.client.clone()
+     }
+ 
++    /// Picacho patch 0005: whether the system slept since the connection was
++    /// made, which the server has likely given up on: the wall clock then ran
++    /// ahead of the other. Where both count sleep, `close_idle` or QUIC's own
++    /// idle timeout ends it on waking.
++    fn slept(&self) -> bool {
++        let (monotonic, wall) = self.made;
++        let wall = wall.elapsed().unwrap_or_default();
++        wall.saturating_sub(monotonic.elapsed()) > Duration::from_secs(5)
++    }
++
+     pub fn is_invalid(&self) -> bool {
+         match self.close_rx.try_recv() {
+             Err(TryRecvError::Empty) => false,
+@@ -333,6 +424,7 @@ struct Incoming<S, B> {
+     inner: h3::client::RequestStream<S, B>,
+     content_length: Option<u64>,
+     send_rx: oneshot::Receiver<Result<(), BoxError>>,
++    _connection: PoolClient,
+ }
+ 
+ impl<S, B> Incoming<S, B> {
+@@ -340,6 +432,7 @@ impl<S, B> Incoming<S, B> {
+         stream: h3::client::RequestStream<S, B>,
+         headers: &http::header::HeaderMap,
+         send_rx: oneshot::Receiver<Result<(), BoxError>>,
++        connection: PoolClient,
+     ) -> Self {
+         Self {
+             inner: stream,
+@@ -348,6 +441,7 @@ impl<S, B> Incoming<S, B> {
+                 .and_then(|h| h.to_str().ok())
+                 .and_then(|v| v.parse().ok()),
+             send_rx,
++            _connection: connection,
+         }
+     }
+ }
+@@ -429,6 +523,18 @@ pub(super) fn ends_connection(error: &BoxError) -> bool {
+     )
+ }
+ 
++/// Picacho patch 0005: whether nothing came from the server for too long.
++pub(super) fn went_silent(error: &BoxError) -> bool {
++    use h3::error::{ConnectionError, StreamError};
++    matches!(
++        error.downcast_ref::<StreamError>(),
++        Some(StreamError::ConnectionError {
++            0: ConnectionError::Timeout { .. },
++            ..
++        })
++    )
++}
++
+ /// Indicates the remote requested the peer to stop sending data without error.
+ fn is_stop_sending(e: &h3::error::StreamError) -> bool {
+     matches!(
+diff --git a/src/blocking/client.rs b/src/blocking/client.rs
+index afeaf5f..2e20874 100644
+--- a/src/blocking/client.rs
++++ b/src/blocking/client.rs
+@@ -579,6 +579,13 @@ impl ClientBuilder {
+         self.with_inner(|inner| inner.http3_tls(tls))
+     }
+ 
++    /// Picacho patch 0005: sends requests over HTTP/3 where `choice` says to.
++    /// See [`ClientBuilder::http3_choice`](crate::ClientBuilder::http3_choice).
++    #[cfg(feature = "http3")]
++    pub fn http3_choice(self, choice: Arc<dyn crate::Http3Choice>) -> ClientBuilder {
++        self.with_inner(|inner| inner.http3_choice(choice))
++    }
++
+     /// This requires the optional `http3` feature to be
+     /// enabled.
+     #[cfg(feature = "http3")]
+diff --git a/src/lib.rs b/src/lib.rs
+index 64a2615..91844f1 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -356,6 +356,9 @@ if_hyper! {
+     pub use self::async_impl::{
+         Body, Client, ClientBuilder, Request, RequestBuilder, Response, Upgraded,
+     };
++    // Picacho patch 0005
++    #[cfg(feature = "http3")]
++    pub use self::async_impl::h3_client::choice::Http3Choice;
+     pub use self::proxy::{Proxy,NoProxy};
+     #[cfg(feature = "__tls")]
+     // Re-exports, to be removed in a future release

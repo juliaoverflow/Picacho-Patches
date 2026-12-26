@@ -579,6 +579,13 @@ impl ClientBuilder {
         self.with_inner(|inner| inner.http3_tls(tls))
     }
 
+    /// Picacho patch 0005: sends requests over HTTP/3 where `choice` says to.
+    /// See [`ClientBuilder::http3_choice`](crate::ClientBuilder::http3_choice).
+    #[cfg(feature = "http3")]
+    pub fn http3_choice(self, choice: Arc<dyn crate::Http3Choice>) -> ClientBuilder {
+        self.with_inner(|inner| inner.http3_choice(choice))
+    }
+
     /// This requires the optional `http3` feature to be
     /// enabled.
     #[cfg(feature = "http3")]

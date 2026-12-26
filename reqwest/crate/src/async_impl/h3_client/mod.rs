@@ -1,5 +1,6 @@
 #![cfg(feature = "http3")]
 
+pub(crate) mod choice;
 pub(crate) mod connect;
 pub(crate) mod dns;
 mod pool;
@@ -10,7 +11,7 @@ use crate::error::{BoxError, Error, Kind};
 use crate::proxy::Matcher as ProxyMatcher;
 use crate::{error, Body};
 use connect::H3Connector;
-use http::{Request, Response};
+use http::{Request, Response, Uri};
 use log::trace;
 use std::future::{self, Future};
 use std::pin::Pin;
@@ -34,9 +35,10 @@ impl H3Client {
         pool_timeout: Option<Duration>,
         proxies: Arc<Vec<ProxyMatcher>>,
         tls_info: bool,
+        close_idle: bool,
     ) -> Self {
         H3Client {
-            pool: Pool::new(pool_timeout),
+            pool: Pool::new(pool_timeout, close_idle),
             connector,
             proxies,
             tls_info,
@@ -84,22 +86,24 @@ impl H3Client {
         // Picacho patch 0004: no further request goes on a connection that is
         // over or that the server is closing.
         if let Err(e) = &result {
-            if pool::ends_connection(e) {
+            if pool::ends_connection(&e.error) {
                 self.pool.forget(&key, &pooled);
             }
         }
-        result.map_err(|e| Error::new(Kind::Request, Some(e)))
+        result.map_err(|e| Error::new(Kind::Request, Some(e.error)))
+    }
+
+    fn proxied(&self, uri: &Uri) -> bool {
+        self.proxies
+            .iter()
+            .any(|proxy| proxy.intercept(uri).is_some())
     }
 
     pub fn request(&self, mut req: Request<Body>) -> H3ResponseFuture {
         // Picacho patch 0004: no proxy carries QUIC, and going around one
         // would show the server who asks. Asked for each request, as a
         // connection made before may still be open.
-        if self
-            .proxies
-            .iter()
-            .any(|proxy| proxy.intercept(req.uri()).is_some())
-        {
+        if self.proxied(req.uri()) {
             let error = error::request("HTTP/3 can't go through a proxy");
             return H3ResponseFuture {
                 inner: SyncWrapper::new(Box::pin(future::ready(Err(error)))),

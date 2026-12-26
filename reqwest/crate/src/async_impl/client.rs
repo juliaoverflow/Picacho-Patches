@@ -15,7 +15,10 @@ use super::Body;
 #[cfg(feature = "http3")]
 use crate::async_impl::h3_client::connect::{H3ClientConfig, H3Connector, H3Tls};
 #[cfg(feature = "http3")]
-use crate::async_impl::h3_client::H3Client;
+use crate::async_impl::h3_client::{
+    choice::{Chooser, Http3Choice},
+    H3Client,
+};
 use crate::config::{RequestConfig, TotalTimeout};
 #[cfg(unix)]
 use crate::connect::uds::UnixSocketProvider;
@@ -139,11 +142,14 @@ impl Default for Accepts {
 #[derive(Clone)]
 struct HyperService {
     hyper: HyperClient,
+    // Picacho patch 0005: under redirects and retries, so each is chosen for.
+    #[cfg(feature = "http3")]
+    http3: Option<Chooser>,
 }
 
 impl Service<hyper::Request<crate::async_impl::body::Body>> for HyperService {
     type Error = crate::Error;
-    type Response = http::Response<hyper::body::Incoming>;
+    type Response = http::Response<super::body::ResponseBody>;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send + Sync>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
@@ -153,7 +159,24 @@ impl Service<hyper::Request<crate::async_impl::body::Body>> for HyperService {
     fn call(&mut self, req: hyper::Request<crate::async_impl::body::Body>) -> Self::Future {
         let clone = self.hyper.clone();
         let mut inner = std::mem::replace(&mut self.hyper, clone);
-        Box::pin(async move { inner.call(req).await.map_err(crate::error::request) })
+        #[cfg(feature = "http3")]
+        if let Some(http3) = self.http3.clone() {
+            // `h3`'s futures aren't `Sync`.
+            return Box::pin(sync_wrapper::SyncFuture::new(async move {
+                let req = match http3.send(req).await {
+                    Ok(result) => return result,
+                    Err(req) => req,
+                };
+                let uri = req.uri().clone();
+                let res = inner.call(req).await.map_err(crate::error::request)?;
+                http3.answered(&uri, res.headers());
+                Ok(res.map(super::body::boxed))
+            }));
+        }
+        Box::pin(async move {
+            let res = inner.call(req).await.map_err(crate::error::request)?;
+            Ok(res.map(super::body::boxed))
+        })
     }
 }
 
@@ -247,6 +270,8 @@ struct Config {
     https_only: bool,
     #[cfg(feature = "http3")]
     http3_tls: Option<Arc<dyn crate::tls::Http3Tls>>,
+    #[cfg(feature = "http3")]
+    http3_choice: Option<Arc<dyn Http3Choice>>,
     #[cfg(feature = "http3")]
     tls_enable_early_data: bool,
     #[cfg(feature = "http3")]
@@ -380,6 +405,8 @@ impl ClientBuilder {
                 #[cfg(feature = "http3")]
                 http3_tls: None,
                 #[cfg(feature = "http3")]
+                http3_choice: None,
+                #[cfg(feature = "http3")]
                 quic_max_idle_timeout: None,
                 #[cfg(feature = "http3")]
                 quic_stream_receive_window: None,
@@ -475,6 +502,17 @@ impl ClientBuilder {
                         transport_config.max_idle_timeout(Some(
                             max_idle_timeout.try_into().map_err(error::builder)?,
                         ));
+                    }
+
+                    // Picacho patch 0005: a server or network gone silent is
+                    // noticed while a request waits, and an answer may take
+                    // longer than either side's idle timeout.
+                    if config.http3_choice.is_some() {
+                        transport_config.keep_alive_interval(Some(Duration::from_secs(10)));
+                        if quic_max_idle_timeout.is_none() {
+                            transport_config
+                                .max_idle_timeout(Some(VarInt::from_u32(20_000).into()));
+                        }
                     }
 
                     if let Some(stream_receive_window) = quic_stream_receive_window {
@@ -1045,8 +1083,23 @@ impl ClientBuilder {
         };
 
         let hyper_client = builder.build(connector_builder.build(config.connector_layers));
+        #[cfg(feature = "http3")]
+        let h3_client = h3_connector.map(|connector| {
+            H3Client::new(
+                connector,
+                config.pool_idle_timeout,
+                proxies.clone(),
+                config.tls_info,
+                config.http3_choice.is_some(),
+            )
+        });
         let hyper_service = HyperService {
             hyper: hyper_client,
+            #[cfg(feature = "http3")]
+            http3: h3_client
+                .clone()
+                .zip(config.http3_choice)
+                .map(|(client, choice)| Chooser::new(client, choice)),
         };
 
         let redirect_policy = {
@@ -1093,14 +1146,8 @@ impl ClientBuilder {
                 // Use match instead of map since config is partially moved,
                 // and it cannot be used in closure
                 #[cfg(feature = "http3")]
-                h3_client: match h3_connector {
-                    Some(h3_connector) => {
-                        let h3_service = H3Client::new(
-                            h3_connector,
-                            config.pool_idle_timeout,
-                            proxies.clone(),
-                            config.tls_info,
-                        );
+                h3_client: match h3_client {
+                    Some(h3_service) => {
                         let svc = tower::retry::Retry::new(retry_policy, h3_service);
                         #[cfg(feature = "cookies")]
                         let svc = CookieService::new(svc, config.cookie_store);
@@ -1626,6 +1673,19 @@ impl ClientBuilder {
     #[cfg(feature = "http3")]
     pub fn http3_tls(mut self, tls: Arc<dyn crate::tls::Http3Tls>) -> ClientBuilder {
         self.config.http3_tls = Some(tls);
+        self
+    }
+
+    /// Picacho patch 0005: sends requests over HTTP/3 where `choice` says to,
+    /// though they didn't ask for it, and over TCP where no HTTP/3 connection
+    /// was there in time. One that was sent isn't sent again over TCP.
+    ///
+    /// HTTP/3 connections are then kept alive, closed after half a minute
+    /// without requests, and given up after 20 seconds of silence (unless
+    /// `http3_max_idle_timeout` says otherwise).
+    #[cfg(feature = "http3")]
+    pub fn http3_choice(mut self, choice: Arc<dyn Http3Choice>) -> ClientBuilder {
+        self.config.http3_choice = Some(choice);
         self
     }
 

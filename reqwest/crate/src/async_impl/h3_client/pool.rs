@@ -3,9 +3,9 @@ use std::collections::HashMap;
 use std::future;
 use std::pin::Pin;
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
@@ -57,6 +57,15 @@ impl ConnectingLock {
         Self(Some(ConnectingLockInner { key, pool }))
     }
 
+    /// Picacho patch 0005: hears of the connection this lock is for.
+    pub fn waiter(&self) -> ConnectingWaiter {
+        // Unwrap is safe as above, and the lock's sender stays until it goes.
+        let ConnectingLockInner { key, pool } = self.0.as_ref().unwrap();
+        ConnectingWaiter {
+            receiver: pool.lock().unwrap().connecting[key].subscribe(),
+        }
+    }
+
     /// Forget the lock and return corresponding Key
     fn forget(mut self) -> Key {
         // Unwrap is safe because the Option can be None only after dropping the
@@ -86,12 +95,13 @@ impl ConnectingWaiter {
 }
 
 impl Pool {
-    pub fn new(timeout: Option<Duration>) -> Self {
+    pub fn new(timeout: Option<Duration>, close_idle: bool) -> Self {
         Self {
             inner: Arc::new(Mutex::new(PoolInner {
                 connecting: HashMap::new(),
                 idle_conns: HashMap::new(),
                 timeout,
+                close_idle,
             })),
         }
     }
@@ -129,7 +139,7 @@ impl Pool {
         if let Some(conn) = inner.idle_conns.get(&key) {
             // We check first if the connection still valid
             // and if not, we remove it from the pool.
-            if conn.is_invalid() {
+            if conn.is_invalid() || (inner.close_idle && conn.slept()) {
                 trace!("pooled HTTP/3 connection is invalid so removing it...");
                 inner.idle_conns.remove(&key);
                 return None;
@@ -185,9 +195,45 @@ impl Pool {
         };
 
         let conn = PoolConnection::new(pool_client, close_rx);
+        if inner.close_idle {
+            let pool = Arc::downgrade(&self.inner);
+            tokio::spawn(close_idle(
+                pool,
+                key.clone(),
+                Arc::downgrade(&client.connection),
+            ));
+        }
         inner.insert(key, conn);
 
         client
+    }
+}
+
+/// Picacho patch 0005: how long a connection stays without a request.
+const IDLE: Duration = Duration::from_secs(30);
+
+/// Drops `connection` from the pool, which closes it, once it had no request
+/// for a while: it is kept alive (for answers that take long), so nothing
+/// else would end it.
+async fn close_idle(pool: Weak<Mutex<PoolInner>>, key: Key, connection: Weak<()>) {
+    let mut used = Instant::now();
+    loop {
+        tokio::time::sleep(IDLE / 3).await;
+        let Some(pool) = pool.upgrade() else { return };
+        let mut inner = pool.lock().unwrap();
+        let Some(kept) = inner.idle_conns.get(&key) else {
+            return;
+        };
+        if !std::ptr::eq(Arc::as_ptr(&kept.client.connection), connection.as_ptr()) {
+            return;
+        }
+        // The pool's own client is the last to know the connection.
+        if connection.strong_count() > 1 {
+            used = Instant::now();
+        } else if used.max(kept.idle_timeout).elapsed() >= IDLE {
+            inner.idle_conns.remove(&key);
+            return;
+        }
     }
 }
 
@@ -195,6 +241,8 @@ struct PoolInner {
     connecting: HashMap<Key, watch::Sender<Option<PoolClient>>>,
     idle_conns: HashMap<Key, PoolConnection>,
     timeout: Option<Duration>,
+    // Picacho patch 0005: connections kept alive are closed once idle.
+    close_idle: bool,
 }
 
 impl PoolInner {
@@ -212,7 +260,9 @@ pub struct PoolClient {
     inner: SendRequest<OpenStreams, Bytes>,
     // Picacho patch 0004: what responses say of their connection.
     tls_info: Option<TlsInfo>,
-    // Which connection it is.
+    // Which connection it is. What is still under way on it holds a client
+    // too: h3 closes a connection with its last `SendRequest`, whatever
+    // answers are still coming.
     connection: Arc<()>,
 }
 
@@ -228,7 +278,7 @@ impl PoolClient {
     pub async fn send_request(
         &mut self,
         req: Request<Body>,
-    ) -> Result<Response<ResponseBody>, BoxError> {
+    ) -> Result<Response<ResponseBody>, SendError> {
         use hyper::body::Body as _;
 
         let (head, mut req_body) = req.into_parts();
@@ -241,10 +291,22 @@ impl PoolClient {
             }
         }
 
-        let (mut send, mut recv) = self.inner.send_request(req).await?.split();
+        // Picacho patch 0005: it fails only before all of the request's
+        // HEADERS frame was written, without which no server acts on it.
+        let (mut send, mut recv) = match self.inner.send_request(req).await {
+            Ok(stream) => stream.split(),
+            Err(e) => {
+                return Err(SendError {
+                    error: e.into(),
+                    unsent: Some(req_body),
+                })
+            }
+        };
+        let connection = self.clone();
 
         let (tx, mut rx) = oneshot::channel::<Result<(), BoxError>>();
         tokio::spawn(async move {
+            let _connection = connection;
             let mut req_body = Pin::new(&mut req_body);
             loop {
                 match std::future::poll_fn(|cx| req_body.as_mut().poll_frame(cx)).await {
@@ -286,15 +348,31 @@ impl PoolClient {
         });
 
         tokio::select! {
-            Ok(Err(e)) = &mut rx => Err(e),
+            Ok(Err(e)) = &mut rx => Err(e.into()),
             resp = recv.recv_response() => {
-                let mut resp = resp?;
+                let mut resp = resp.map_err(BoxError::from)?;
                 if let Some(info) = &self.tls_info {
                     resp.extensions_mut().insert(info.clone());
                 }
-                let resp_body = crate::async_impl::body::boxed(Incoming::new(recv, resp.headers(), rx));
+                let resp_body = crate::async_impl::body::boxed(Incoming::new(recv, resp.headers(), rx, self.clone()));
                 Ok(resp.map(|_| resp_body))
             }
+        }
+    }
+}
+
+/// Picacho patch 0005: why a request failed, and its body where the server
+/// can't have acted on it.
+pub struct SendError {
+    pub error: BoxError,
+    pub unsent: Option<Body>,
+}
+
+impl From<BoxError> for SendError {
+    fn from(error: BoxError) -> Self {
+        Self {
+            error,
+            unsent: None,
         }
     }
 }
@@ -304,6 +382,8 @@ pub struct PoolConnection {
     close_rx: Receiver<h3::error::ConnectionError>,
     client: PoolClient,
     idle_timeout: Instant,
+    // Picacho patch 0005: when it was made, by both clocks.
+    made: (Instant, SystemTime),
 }
 
 impl PoolConnection {
@@ -312,12 +392,23 @@ impl PoolConnection {
             close_rx,
             client,
             idle_timeout: Instant::now(),
+            made: (Instant::now(), SystemTime::now()),
         }
     }
 
     pub fn pool(&mut self) -> PoolClient {
         self.idle_timeout = Instant::now();
         self.client.clone()
+    }
+
+    /// Picacho patch 0005: whether the system slept since the connection was
+    /// made, which the server has likely given up on: the wall clock then ran
+    /// ahead of the other. Where both count sleep, `close_idle` or QUIC's own
+    /// idle timeout ends it on waking.
+    fn slept(&self) -> bool {
+        let (monotonic, wall) = self.made;
+        let wall = wall.elapsed().unwrap_or_default();
+        wall.saturating_sub(monotonic.elapsed()) > Duration::from_secs(5)
     }
 
     pub fn is_invalid(&self) -> bool {
@@ -333,6 +424,7 @@ struct Incoming<S, B> {
     inner: h3::client::RequestStream<S, B>,
     content_length: Option<u64>,
     send_rx: oneshot::Receiver<Result<(), BoxError>>,
+    _connection: PoolClient,
 }
 
 impl<S, B> Incoming<S, B> {
@@ -340,6 +432,7 @@ impl<S, B> Incoming<S, B> {
         stream: h3::client::RequestStream<S, B>,
         headers: &http::header::HeaderMap,
         send_rx: oneshot::Receiver<Result<(), BoxError>>,
+        connection: PoolClient,
     ) -> Self {
         Self {
             inner: stream,
@@ -348,6 +441,7 @@ impl<S, B> Incoming<S, B> {
                 .and_then(|h| h.to_str().ok())
                 .and_then(|v| v.parse().ok()),
             send_rx,
+            _connection: connection,
         }
     }
 }
@@ -426,6 +520,18 @@ pub(super) fn ends_connection(error: &BoxError) -> bool {
             h3::error::StreamError::RemoteClosing { .. }
                 | h3::error::StreamError::ConnectionError { .. }
         )
+    )
+}
+
+/// Picacho patch 0005: whether nothing came from the server for too long.
+pub(super) fn went_silent(error: &BoxError) -> bool {
+    use h3::error::{ConnectionError, StreamError};
+    matches!(
+        error.downcast_ref::<StreamError>(),
+        Some(StreamError::ConnectionError {
+            0: ConnectionError::Timeout { .. },
+            ..
+        })
     )
 }
 
