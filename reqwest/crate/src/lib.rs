@@ -358,7 +358,7 @@ if_hyper! {
     };
     // Picacho patch 0005
     #[cfg(feature = "http3")]
-    pub use self::async_impl::h3_client::choice::Http3Choice;
+    pub use self::async_impl::h3_client::choice::{Http3Choice, Http3Server};
     pub use self::proxy::{Proxy,NoProxy};
     #[cfg(feature = "__tls")]
     // Re-exports, to be removed in a future release

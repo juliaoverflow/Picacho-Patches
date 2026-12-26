@@ -10,6 +10,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
 use crate::async_impl::body::ResponseBody;
+use crate::async_impl::h3_client::socks::Proxy;
 use crate::error::{BoxError, Error, Kind};
 use crate::tls::TlsInfo;
 use crate::Body;
@@ -20,7 +21,8 @@ use http::uri::{Authority, Scheme};
 use http::{Request, Response, Uri};
 use log::{error, trace};
 
-pub(super) type Key = (Scheme, Authority);
+/// The server, and the proxy its connection goes through (patch 0006).
+pub(super) type Key = (Scheme, Authority, Option<Proxy>);
 
 #[derive(Clone)]
 pub struct Pool {
@@ -479,7 +481,7 @@ where
     }
 }
 
-pub(crate) fn extract_domain(uri: &mut Uri) -> Result<Key, Error> {
+pub(super) fn extract_domain(uri: &mut Uri, proxy: Option<Proxy>) -> Result<Key, Error> {
     let uri_clone = uri.clone();
     match (uri_clone.scheme(), uri_clone.authority()) {
         (Some(scheme), Some(auth)) => {
@@ -496,13 +498,13 @@ pub(crate) fn extract_domain(uri: &mut Uri) -> Result<Key, Error> {
                     ))),
                 ));
             }
-            Ok((scheme.clone(), auth.clone()))
+            Ok((scheme.clone(), auth.clone(), proxy))
         }
         _ => Err(Error::new(Kind::Request, None::<Error>)),
     }
 }
 
-pub(crate) fn domain_as_uri((scheme, auth): Key) -> Uri {
+pub(super) fn domain_as_uri((scheme, auth, _): Key) -> Uri {
     http::uri::Builder::new()
         .scheme(scheme)
         .authority(auth)

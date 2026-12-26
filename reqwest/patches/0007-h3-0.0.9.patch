@@ -1,0 +1,20 @@
+h3 0.0.9 and h3-quinn 0.0.12
+
+diff --git a/Cargo.toml b/Cargo.toml
+index b87d70a..d0b4146 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -306,11 +306,11 @@ version = "0.4"
+ optional = true
+ 
+ [target.'cfg(not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none"))))'.dependencies.h3]
+-version = "0.0.8"
++version = "0.0.9"
+ optional = true
+ 
+ [target.'cfg(not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none"))))'.dependencies.h3-quinn]
+-version = "0.0.10"
++version = "0.0.12"
+ optional = true
+ 
+ [target.'cfg(not(all(target_arch = "wasm32", any(target_os = "unknown", target_os = "none"))))'.dependencies.hickory-resolver]

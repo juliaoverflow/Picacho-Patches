@@ -4,6 +4,7 @@ pub(crate) mod choice;
 pub(crate) mod connect;
 pub(crate) mod dns;
 mod pool;
+mod socks;
 
 use crate::async_impl::body::ResponseBody;
 use crate::async_impl::h3_client::pool::{Key, Pool, PoolClient};
@@ -13,6 +14,7 @@ use crate::{error, Body};
 use connect::H3Connector;
 use http::{Request, Response, Uri};
 use log::trace;
+use socks::Proxy;
 use std::future::{self, Future};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -28,6 +30,9 @@ pub(crate) struct H3Client {
     proxies: Arc<Vec<ProxyMatcher>>,
     tls_info: bool,
 }
+
+/// A proxy without UDP.
+struct NotCarried;
 
 impl H3Client {
     pub fn new(
@@ -54,6 +59,7 @@ impl H3Client {
         trace!("did not find connection {key:?} in pool so connecting...");
 
         let dest = pool::domain_as_uri(key.clone());
+        let proxy = key.2.clone();
 
         let lock = match self.pool.connecting(&key) {
             pool::Connecting::InProgress(waiter) => {
@@ -67,7 +73,7 @@ impl H3Client {
             pool::Connecting::Acquired(lock) => lock,
         };
         trace!("connecting to {key:?}...");
-        let ((driver, tx), info) = self.connector.connect(dest).await?;
+        let ((driver, tx), info) = self.connector.connect(dest, proxy.as_ref()).await?;
         let info = info.filter(|_| self.tls_info);
         trace!("saving new pooled connection to {key:?}");
         Ok(self.pool.new_connection(lock, driver, tx, info))
@@ -93,23 +99,26 @@ impl H3Client {
         result.map_err(|e| Error::new(Kind::Request, Some(e.error)))
     }
 
-    fn proxied(&self, uri: &Uri) -> bool {
-        self.proxies
-            .iter()
-            .any(|proxy| proxy.intercept(uri).is_some())
+    /// The proxy a request to `uri` goes through, as over TCP; an error for
+    /// one that can't carry QUIC. Going around it would show the server who
+    /// asks.
+    fn proxy_for(&self, uri: &Uri) -> Result<Option<Proxy>, NotCarried> {
+        match self.proxies.iter().find_map(|proxy| proxy.intercept(uri)) {
+            Some(proxy) => Proxy::new(&proxy).map(Some).ok_or(NotCarried),
+            None => Ok(None),
+        }
     }
 
     pub fn request(&self, mut req: Request<Body>) -> H3ResponseFuture {
-        // Picacho patch 0004: no proxy carries QUIC, and going around one
-        // would show the server who asks. Asked for each request, as a
+        // Picacho patches 0004 and 0006. Asked for each request, as a
         // connection made before may still be open.
-        if self.proxied(req.uri()) {
-            let error = error::request("HTTP/3 can't go through a proxy");
+        let Ok(proxy) = self.proxy_for(req.uri()) else {
+            let error = error::request("the proxy can't carry HTTP/3");
             return H3ResponseFuture {
                 inner: SyncWrapper::new(Box::pin(future::ready(Err(error)))),
             };
-        }
-        let pool_key = match pool::extract_domain(req.uri_mut()) {
+        };
+        let pool_key = match pool::extract_domain(req.uri_mut(), proxy) {
             Ok(s) => s,
             Err(e) => {
                 return H3ResponseFuture {

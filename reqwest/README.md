@@ -76,8 +76,8 @@ layers never see HTTP/3 connections.
 
 Also:
 
-- a request a proxy would take is refused over HTTP/3, which upstream sends
-  around the proxy;
+- a request a proxy would take is refused over HTTP/3 (or, from patch 0006,
+  goes through it), which upstream sends around the proxy;
 - the client's connect timeout applies;
 - responses carry `TlsInfo` (without the cipher suite, which quinn doesn't
   tell);
@@ -103,7 +103,7 @@ which says for each https request whether it may go over HTTP/3 and how long it
 waits for a connection. It hears each TCP answer's headers (for `Alt-Svc`) and
 how HTTP/3 connections went. It is asked under redirects and retries, so for
 each hop. Requests with a version of their own, `CONNECT`s and those a proxy
-takes stay on TCP.
+takes (but see patch 0006) stay on TCP.
 
 - Without a connection in time, a request goes over TCP, while connecting goes
   on for later ones.
@@ -119,6 +119,32 @@ closes a connection with its last `SendRequest`, cutting off answers still
 coming, so those hold one.
 
 Remove this patch when upstream finds and falls back from HTTP/3 itself.
+
+### 0006 HTTP/3 through SOCKS5
+
+A request a `socks5` or `socks5h` proxy takes can go over HTTP/3 through the
+proxy's UDP relay (RFC 1928 section 7), with the proxy's credentials, names
+looked up where they are over TCP, and an association for each connection. The
+relay ending ends the connection. Nothing goes around the proxy: where it has
+no relay, or drops what it is given, the request falls back to TCP through it.
+Other proxies' requests stay on TCP.
+
+Connections are pooled by proxy too, so another proxy or none gets one of its
+own. `Http3Choice` is told which proxy is on the way (`Http3Server::proxy`,
+without credentials), and `Http3Choice::on` turns all of it off at once.
+
+Datagrams aren't grown past 1200 bytes there (no path MTU discovery), which
+leaves room for the relay's header.
+
+Remove this patch when upstream sends HTTP/3 through SOCKS5 proxies.
+
+### 0007 h3 0.0.9
+
+h3 0.0.9 and h3-quinn 0.0.12, for upstream's 0.0.8 and 0.0.10. h3-quinn sends
+what is still buffered before it ends a stream, without which a request's body
+could arrive cut off; h3 bounds the work and memory a server's frames can cost.
+
+Remove this patch when upstream takes these or later.
 
 ## Upgrading
 

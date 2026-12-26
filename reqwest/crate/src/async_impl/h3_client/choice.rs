@@ -2,6 +2,7 @@
 //! client's owner chooses it, falling back to TCP while nothing was sent.
 
 use super::pool::{self, Connecting, Key, PoolClient};
+use super::socks::Proxy;
 use super::H3Client;
 use crate::async_impl::body::ResponseBody;
 use crate::error::{Error, Kind};
@@ -18,21 +19,38 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Chooses which servers' requests go over HTTP/3
 /// ([`ClientBuilder::http3_choice`](crate::ClientBuilder::http3_choice)), and
-/// hears what there is to choose by. `host` is an IPv6 address without its
-/// brackets.
+/// hears what there is to choose by.
 pub trait Http3Choice: Send + Sync + 'static {
-    /// Whether requests to `host` and `port` may go over HTTP/3, and how long
-    /// one waits for a connection where there is none. One that waited in
-    /// vain goes over TCP, while connecting goes on for those after it.
-    fn wait(&self, host: &str, port: u16) -> Option<Duration>;
-    /// `host` answered an https request over TCP with `headers`, which may
+    /// Whether any request may go over HTTP/3 now. Without it nothing else
+    /// here is asked or told.
+    fn on(&self) -> bool {
+        true
+    }
+    /// Whether requests to `server` may go over HTTP/3, and how long one
+    /// waits for a connection where there is none. One that waited in vain
+    /// goes over TCP, while connecting goes on for those after it.
+    fn wait(&self, server: Http3Server<'_>) -> Option<Duration>;
+    /// `server` answered an https request over TCP with `headers`, which may
     /// say it has HTTP/3 (`Alt-Svc`).
-    fn answered(&self, host: &str, port: u16, headers: &HeaderMap);
+    fn answered(&self, server: Http3Server<'_>, headers: &HeaderMap);
     /// An HTTP/3 connection was made.
-    fn connected(&self, host: &str, port: u16);
+    fn connected(&self, server: Http3Server<'_>);
     /// No HTTP/3 connection could be made, or one with a request on it went
     /// silent.
-    fn failed(&self, host: &str, port: u16);
+    fn failed(&self, server: Http3Server<'_>);
+}
+
+/// Where a request goes, for [`Http3Choice`].
+#[derive(Clone, Copy, Debug)]
+pub struct Http3Server<'a> {
+    /// Its name or address, an IPv6 one without brackets.
+    pub host: &'a str,
+    /// Its port.
+    pub port: u16,
+    /// Picacho patch 0006: the SOCKS5 proxy on the way there
+    /// (`socks5h://host:port`, without credentials). Requests other proxies
+    /// take can't go over HTTP/3, and aren't asked about.
+    pub proxy: Option<&'a str>,
 }
 
 /// What `HyperService` needs to send some requests over HTTP/3.
@@ -40,6 +58,20 @@ pub trait Http3Choice: Send + Sync + 'static {
 pub(crate) struct Chooser {
     h3: H3Client,
     choice: Arc<dyn Http3Choice>,
+}
+
+/// How a request gets to its server: by a proxy, or not.
+#[derive(Clone)]
+pub(crate) struct Way(Option<Proxy>);
+
+impl Way {
+    fn server<'a>(&'a self, host: &'a str, port: u16) -> Http3Server<'a> {
+        Http3Server {
+            host,
+            port,
+            proxy: self.0.as_ref().map(Proxy::label),
+        }
+    }
 }
 
 fn host_and_port(uri: &Uri) -> Option<(&str, u16)> {
@@ -55,9 +87,19 @@ impl Chooser {
         Self { h3, choice }
     }
 
-    pub(crate) fn answered(&self, uri: &Uri, headers: &HeaderMap) {
+    /// Whether `uri`'s server may be asked over HTTP/3 at all, and by which
+    /// proxy: `answered` wants to know then.
+    pub(crate) fn way_to(&self, uri: &Uri) -> Option<Way> {
+        if !self.choice.on() {
+            return None;
+        }
+        host_and_port(uri)?;
+        self.h3.proxy_for(uri).ok().map(Way)
+    }
+
+    pub(crate) fn answered(&self, uri: &Uri, way: &Way, headers: &HeaderMap) {
         if let Some((host, port)) = host_and_port(uri) {
-            self.choice.answered(host, port, headers);
+            self.choice.answered(way.server(host, port), headers);
         }
     }
 
@@ -65,6 +107,7 @@ impl Chooser {
     pub(crate) async fn send(
         &self,
         req: Request<Body>,
+        way: &Way,
     ) -> Result<Result<Response<ResponseBody>, Error>, Request<Body>> {
         let Some((host, port)) = host_and_port(req.uri()) else {
             return Err(req);
@@ -74,17 +117,14 @@ impl Chooser {
         if req.version() != Version::HTTP_11 || req.method() == Method::CONNECT {
             return Err(req);
         }
-        let Some(wait) = self.choice.wait(host, port) else {
+        let Some(wait) = self.choice.wait(way.server(host, port)) else {
             return Err(req);
         };
-        if self.h3.proxied(req.uri()) {
-            return Err(req);
-        }
         let host = host.to_owned();
-        let Ok(key) = pool::extract_domain(&mut req.uri().clone()) else {
+        let Ok(key) = pool::extract_domain(&mut req.uri().clone(), way.0.clone()) else {
             return Err(req);
         };
-        let Some(mut client) = self.connection(&key, &host, port, wait).await else {
+        let Some(mut client) = self.connection(&key, &host, port, way, wait).await else {
             return Err(req);
         };
         let (head, body) = req.into_parts();
@@ -109,7 +149,7 @@ impl Chooser {
             self.h3.pool.forget(&key, &client);
         }
         if pool::went_silent(&failed.error) {
-            self.choice.failed(&host, port);
+            self.choice.failed(way.server(&host, port));
         }
         match failed.unsent {
             Some(body) => {
@@ -127,6 +167,7 @@ impl Chooser {
         key: &Key,
         host: &str,
         port: u16,
+        way: &Way,
         wait: Duration,
     ) -> Option<PoolClient> {
         if let Some(client) = self.h3.pool.try_pool(key) {
@@ -137,22 +178,24 @@ impl Chooser {
             Connecting::Acquired(lock) => {
                 let waiter = lock.waiter();
                 let (mut h3, choice) = (self.h3.clone(), self.choice.clone());
-                let (key, host) = (key.clone(), host.to_owned());
+                let (key, host, way) = (key.clone(), host.to_owned(), way.clone());
                 tokio::spawn(async move {
-                    let connecting = h3.connector.connect(pool::domain_as_uri(key));
+                    let server = way.server(&host, port);
+                    let dest = pool::domain_as_uri(key);
+                    let connecting = h3.connector.connect(dest, way.0.as_ref());
                     match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
                         Ok(Ok(((driver, tx), info))) => {
                             let info = info.filter(|_| h3.tls_info);
-                            choice.connected(&host, port);
+                            choice.connected(server);
                             h3.pool.new_connection(lock, driver, tx, info);
                         }
                         Ok(Err(e)) => {
                             debug!("no HTTP/3 connection to {host}: {e}");
-                            choice.failed(&host, port);
+                            choice.failed(server);
                         }
                         Err(_) => {
                             debug!("no HTTP/3 connection to {host} in time");
-                            choice.failed(&host, port);
+                            choice.failed(server);
                         }
                     }
                 });

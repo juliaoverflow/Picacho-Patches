@@ -1,4 +1,5 @@
 use crate::async_impl::h3_client::dns::resolve;
+use crate::async_impl::h3_client::socks::Proxy;
 use crate::dns::DynResolver;
 use crate::error::BoxError;
 use crate::tls::{Http3Handshake, Http3Tls, TlsInfo, Version};
@@ -156,9 +157,10 @@ impl H3Connector {
         Ok(endpoint)
     }
 
-    pub async fn connect(
+    pub(super) async fn connect(
         &mut self,
         dest: Uri,
+        proxy: Option<&Proxy>,
     ) -> Result<(H3Connection, Option<TlsInfo>), BoxError> {
         let host = dest
             .host()
@@ -183,7 +185,7 @@ impl H3Connector {
         // Picacho patch 0004: the client's connect timeout, without which a
         // network dropping UDP holds a request until QUIC's idle timeout.
         let timeout = self.connect_timeout;
-        let connecting = self.look_up_and_connect(host, port, quic);
+        let connecting = self.look_up_and_connect(host, port, quic, proxy);
         let made = match timeout {
             Some(timeout) => tokio::time::timeout(timeout, connecting)
                 .await
@@ -209,7 +211,20 @@ impl H3Connector {
         host: &str,
         port: u16,
         quic: ClientConfig,
+        proxy: Option<&Proxy>,
     ) -> Result<(H3Connection, TlsInfo), BoxError> {
+        if let Some(proxy) = proxy {
+            // The endpoint, and the relay with it, ends with the connection.
+            let (endpoint, peer) = proxy.open(host, port, &mut self.resolver).await?;
+            return Self::try_addresses_static(
+                &endpoint,
+                &quic,
+                &[peer],
+                host,
+                &self.client_config,
+            )
+            .await;
+        }
         let addrs = if let Some(addr) = IpAddr::from_str(host).ok() {
             // If the host is already an IP address, skip resolving.
             vec![SocketAddr::new(addr, port)]

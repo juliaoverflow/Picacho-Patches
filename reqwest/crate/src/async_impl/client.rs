@@ -160,16 +160,20 @@ impl Service<hyper::Request<crate::async_impl::body::Body>> for HyperService {
         let clone = self.hyper.clone();
         let mut inner = std::mem::replace(&mut self.hyper, clone);
         #[cfg(feature = "http3")]
-        if let Some(http3) = self.http3.clone() {
+        if let Some((http3, way)) = self
+            .http3
+            .clone()
+            .and_then(|http3| http3.way_to(req.uri()).map(|way| (http3, way)))
+        {
             // `h3`'s futures aren't `Sync`.
             return Box::pin(sync_wrapper::SyncFuture::new(async move {
-                let req = match http3.send(req).await {
+                let req = match http3.send(req, &way).await {
                     Ok(result) => return result,
                     Err(req) => req,
                 };
                 let uri = req.uri().clone();
                 let res = inner.call(req).await.map_err(crate::error::request)?;
-                http3.answered(&uri, res.headers());
+                http3.answered(&uri, &way, res.headers());
                 Ok(res.map(super::body::boxed))
             }));
         }
