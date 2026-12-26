@@ -571,6 +571,14 @@ impl ClientBuilder {
         self.with_inner(|inner| inner.http2_keep_alive_while_idle(enabled))
     }
 
+    /// Picacho patch 0004: gives requests with `Version::HTTP_3` TLS settings
+    /// of their own, asked for each connection. See
+    /// [`ClientBuilder::http3_tls`](crate::ClientBuilder::http3_tls).
+    #[cfg(feature = "http3")]
+    pub fn http3_tls(self, tls: Arc<dyn crate::tls::Http3Tls>) -> ClientBuilder {
+        self.with_inner(|inner| inner.http3_tls(tls))
+    }
+
     /// This requires the optional `http3` feature to be
     /// enabled.
     #[cfg(feature = "http3")]

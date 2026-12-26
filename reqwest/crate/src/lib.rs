@@ -249,13 +249,8 @@
 //! [cargo-features]: https://doc.rust-lang.org/stable/cargo/reference/manifest.html#the-features-section
 //! [sponsor]: https://seanmonstar.com/sponsor
 
-#[cfg(all(feature = "http3", not(reqwest_unstable)))]
-compile_error!(
-    "\
-    The `http3` feature is unstable, and requires the \
-    `RUSTFLAGS='--cfg reqwest_unstable'` environment variable to be set.\
-"
-);
+// Picacho patch 0004: `http3` builds without `--cfg reqwest_unstable`, which
+// only a whole build's RUSTFLAGS can set.
 
 // Ignore `unused_crate_dependencies` warnings.
 // Used in many features that they're not worth making it optional.

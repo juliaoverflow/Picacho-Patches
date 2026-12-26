@@ -11,6 +11,7 @@ use tokio::time::Instant;
 
 use crate::async_impl::body::ResponseBody;
 use crate::error::{BoxError, Error, Kind};
+use crate::tls::TlsInfo;
 use crate::Body;
 use bytes::Buf;
 use h3::client::SendRequest;
@@ -111,6 +112,17 @@ impl Pool {
         }
     }
 
+    /// Picacho patch 0004: drops `client`'s connection, unless another has
+    /// taken its place.
+    pub fn forget(&self, key: &Key, client: &PoolClient) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(kept) = inner.idle_conns.get(key) {
+            if Arc::ptr_eq(&kept.client.connection, &client.connection) {
+                inner.idle_conns.remove(key);
+            }
+        }
+    }
+
     pub fn try_pool(&self, key: &Key) -> Option<PoolClient> {
         let mut inner = self.inner.lock().unwrap();
         let timeout = inner.timeout;
@@ -143,6 +155,7 @@ impl Pool {
         lock: ConnectingLock,
         mut driver: h3::client::Connection<Connection, Bytes>,
         tx: SendRequest<OpenStreams, Bytes>,
+        tls_info: Option<TlsInfo>,
     ) -> PoolClient {
         let (close_tx, close_rx) = std::sync::mpsc::channel();
         tokio::spawn(async move {
@@ -158,7 +171,7 @@ impl Pool {
         let Some(notifier) = inner.connecting.remove(&key) else {
             unreachable!("there should be one connecting lock at a time");
         };
-        let client = PoolClient::new(tx);
+        let client = PoolClient::new(tx, tls_info);
 
         // Send the client to all our awaiters
         let pool_client = if let Err(watch::error::SendError(Some(unsent_client))) =
@@ -197,11 +210,19 @@ impl PoolInner {
 #[derive(Clone)]
 pub struct PoolClient {
     inner: SendRequest<OpenStreams, Bytes>,
+    // Picacho patch 0004: what responses say of their connection.
+    tls_info: Option<TlsInfo>,
+    // Which connection it is.
+    connection: Arc<()>,
 }
 
 impl PoolClient {
-    pub fn new(tx: SendRequest<OpenStreams, Bytes>) -> Self {
-        Self { inner: tx }
+    pub fn new(tx: SendRequest<OpenStreams, Bytes>, tls_info: Option<TlsInfo>) -> Self {
+        Self {
+            inner: tx,
+            tls_info,
+            connection: Arc::default(),
+        }
     }
 
     pub async fn send_request(
@@ -267,7 +288,10 @@ impl PoolClient {
         tokio::select! {
             Ok(Err(e)) = &mut rx => Err(e),
             resp = recv.recv_response() => {
-                let resp = resp?;
+                let mut resp = resp?;
+                if let Some(info) = &self.tls_info {
+                    resp.extensions_mut().insert(info.clone());
+                }
                 let resp_body = crate::async_impl::body::boxed(Incoming::new(recv, resp.headers(), rx));
                 Ok(resp.map(|_| resp_body))
             }
@@ -391,6 +415,18 @@ pub(crate) fn domain_as_uri((scheme, auth): Key) -> Uri {
         .path_and_query("/")
         .build()
         .expect("domain is valid Uri")
+}
+
+/// Picacho patch 0004: whether `error` leaves its connection useless for
+/// other requests.
+pub(super) fn ends_connection(error: &BoxError) -> bool {
+    matches!(
+        error.downcast_ref::<h3::error::StreamError>(),
+        Some(
+            h3::error::StreamError::RemoteClosing { .. }
+                | h3::error::StreamError::ConnectionError { .. }
+        )
+    )
 }
 
 /// Indicates the remote requested the peer to stop sending data without error.

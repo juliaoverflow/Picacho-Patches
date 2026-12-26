@@ -7,12 +7,14 @@ mod pool;
 use crate::async_impl::body::ResponseBody;
 use crate::async_impl::h3_client::pool::{Key, Pool, PoolClient};
 use crate::error::{BoxError, Error, Kind};
+use crate::proxy::Matcher as ProxyMatcher;
 use crate::{error, Body};
 use connect::H3Connector;
 use http::{Request, Response};
 use log::trace;
 use std::future::{self, Future};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 use sync_wrapper::SyncWrapper;
@@ -22,13 +24,22 @@ use tower::Service;
 pub(crate) struct H3Client {
     pool: Pool,
     connector: H3Connector,
+    proxies: Arc<Vec<ProxyMatcher>>,
+    tls_info: bool,
 }
 
 impl H3Client {
-    pub fn new(connector: H3Connector, pool_timeout: Option<Duration>) -> Self {
+    pub fn new(
+        connector: H3Connector,
+        pool_timeout: Option<Duration>,
+        proxies: Arc<Vec<ProxyMatcher>>,
+        tls_info: bool,
+    ) -> Self {
         H3Client {
             pool: Pool::new(pool_timeout),
             connector,
+            proxies,
+            tls_info,
         }
     }
 
@@ -54,9 +65,10 @@ impl H3Client {
             pool::Connecting::Acquired(lock) => lock,
         };
         trace!("connecting to {key:?}...");
-        let (driver, tx) = self.connector.connect(dest).await?;
+        let ((driver, tx), info) = self.connector.connect(dest).await?;
+        let info = info.filter(|_| self.tls_info);
         trace!("saving new pooled connection to {key:?}");
-        Ok(self.pool.new_connection(lock, driver, tx))
+        Ok(self.pool.new_connection(lock, driver, tx, info))
     }
 
     async fn send_request(
@@ -64,17 +76,35 @@ impl H3Client {
         key: Key,
         req: Request<Body>,
     ) -> Result<Response<ResponseBody>, Error> {
-        let mut pooled = match self.get_pooled_client(key).await {
+        let mut pooled = match self.get_pooled_client(key.clone()).await {
             Ok(client) => client,
             Err(e) => return Err(error::request(e)),
         };
-        pooled
-            .send_request(req)
-            .await
-            .map_err(|e| Error::new(Kind::Request, Some(e)))
+        let result = pooled.send_request(req).await;
+        // Picacho patch 0004: no further request goes on a connection that is
+        // over or that the server is closing.
+        if let Err(e) = &result {
+            if pool::ends_connection(e) {
+                self.pool.forget(&key, &pooled);
+            }
+        }
+        result.map_err(|e| Error::new(Kind::Request, Some(e)))
     }
 
     pub fn request(&self, mut req: Request<Body>) -> H3ResponseFuture {
+        // Picacho patch 0004: no proxy carries QUIC, and going around one
+        // would show the server who asks. Asked for each request, as a
+        // connection made before may still be open.
+        if self
+            .proxies
+            .iter()
+            .any(|proxy| proxy.intercept(req.uri()).is_some())
+        {
+            let error = error::request("HTTP/3 can't go through a proxy");
+            return H3ResponseFuture {
+                inner: SyncWrapper::new(Box::pin(future::ready(Err(error)))),
+            };
+        }
         let pool_key = match pool::extract_domain(req.uri_mut()) {
             Ok(s) => s,
             Err(e) => {

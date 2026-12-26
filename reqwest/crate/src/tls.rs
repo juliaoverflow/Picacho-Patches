@@ -620,15 +620,14 @@ impl fmt::Debug for TlsBackend {
 #[allow(clippy::derivable_impls)]
 impl Default for TlsBackend {
     fn default() -> TlsBackend {
-        #[cfg(any(
-            all(feature = "__rustls", not(feature = "__native-tls")),
-            feature = "http3"
-        ))]
+        // Picacho patch 0004: `http3` doesn't change the backend of clients
+        // that never asked for it.
+        #[cfg(all(feature = "__rustls", not(feature = "__native-tls")))]
         {
             TlsBackend::Rustls
         }
 
-        #[cfg(all(feature = "__native-tls", not(feature = "http3")))]
+        #[cfg(feature = "__native-tls")]
         {
             TlsBackend::NativeTls
         }
@@ -839,6 +838,65 @@ impl TlsInfo {
             version,
             cipher: stream.negotiated_cipher().ok().flatten(),
         }
+    }
+}
+
+/// Picacho patch 0004: the TLS settings of a client's HTTP/3 connections
+/// ([`ClientBuilder::http3_tls`](crate::ClientBuilder::http3_tls)), asked for
+/// each one: they may depend on the server.
+#[cfg(feature = "http3")]
+pub trait Http3Tls: Send + Sync + 'static {
+    /// The handshake for a new connection to `host` (an IPv6 address without
+    /// its brackets) and `port`. An error refuses it: nothing was looked up
+    /// or sent.
+    fn handshake(&self, host: &str, port: u16) -> Http3Handshaking;
+}
+
+/// What [`Http3Tls::handshake`] returns.
+#[cfg(feature = "http3")]
+pub type Http3Handshaking = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Http3Handshake, crate::error::BoxError>> + Send>,
+>;
+
+#[cfg(feature = "http3")]
+type Http3Finished = Box<
+    dyn FnOnce(Result<&TlsInfo, crate::error::BoxError>) -> Result<(), crate::error::BoxError>
+        + Send,
+>;
+
+/// One HTTP/3 connection's TLS handshake.
+#[cfg(feature = "http3")]
+pub struct Http3Handshake {
+    pub(crate) config: rustls::ClientConfig,
+    pub(crate) finished: Http3Finished,
+}
+
+#[cfg(feature = "http3")]
+impl Http3Handshake {
+    /// A handshake with `config`, whose ALPN protocols are set to `h3` and
+    /// whose early data is turned off.
+    ///
+    /// `finished` hears how connecting went before any request is sent. An
+    /// error from it is the connection's: it can refuse one that was made, or
+    /// say better why one wasn't (QUIC keeps only the text of a verifier's
+    /// error).
+    pub fn new<F>(config: rustls::ClientConfig, finished: F) -> Self
+    where
+        F: FnOnce(Result<&TlsInfo, crate::error::BoxError>) -> Result<(), crate::error::BoxError>
+            + Send
+            + 'static,
+    {
+        Self {
+            config,
+            finished: Box::new(finished),
+        }
+    }
+}
+
+#[cfg(feature = "http3")]
+impl std::fmt::Debug for Http3Handshake {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("Http3Handshake").finish_non_exhaustive()
     }
 }
 

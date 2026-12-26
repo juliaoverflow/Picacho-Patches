@@ -58,6 +58,44 @@ instead isn't possible for bodies that are streamed.
 
 Remove this patch when upstream's connector request is `Clone`.
 
+### 0004 HTTP/3 connections
+
+With the `http3` feature, other clients stay as they were:
+
+- it builds without `--cfg reqwest_unstable`;
+- native-tls stays the default TLS backend where both are enabled (upstream
+  switches every client that doesn't choose to rustls), and still offers
+  HTTP/2 (upstream drops native-tls's ALPN).
+
+`ClientBuilder::http3_tls` (async and blocking) takes a `tls::Http3Tls`, asked
+for a rustls configuration before each HTTP/3 connection, by host and port,
+whichever backend the client uses over TCP. It can refuse the connection
+before anything is looked up or sent, and hears how the handshake went before
+any request is sent. Upstream has one fixed configuration, and connector
+layers never see HTTP/3 connections.
+
+Also:
+
+- a request a proxy would take is refused over HTTP/3, which upstream sends
+  around the proxy;
+- the client's connect timeout applies;
+- responses carry `TlsInfo` (without the cipher suite, which quinn doesn't
+  tell);
+- the UDP socket opens with the first HTTP/3 connection (upstream opens one
+  for every client rustls backs), over IPv4 alone where there is no IPv6;
+- a request is sent again only where the server says it left it alone
+  (`GOAWAY` before it was sent, `H3_REQUEST_REJECTED`), and a connection that
+  is over or closing leaves the pool.
+
+A request goes over HTTP/3 only with `Version::HTTP_3`, as upstream: nothing
+reads `Alt-Svc` or falls back to HTTP/2.
+
+Picacho checks certificates itself (authorities, exceptions, DANE), which it
+can't do for HTTP/3 upstream.
+
+Remove this patch when upstream has a TLS hook for each HTTP/3 connection,
+refuses proxied requests, and leaves native-tls clients alone.
+
 ## Upgrading
 
 ```sh

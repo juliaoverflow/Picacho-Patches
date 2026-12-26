@@ -279,6 +279,21 @@ fn is_retryable_error(err: &crate::Error) -> bool {
     } else {
         return false;
     };
+    // Picacho patch 0004: HTTP/3's errors aren't inside a legacy::Error. Only
+    // those whose request the server says it left alone: a lost connection
+    // (a timeout) may have lost the answer to one it acted on.
+    #[cfg(feature = "http3")]
+    if let Some(err) = err.downcast_ref::<h3::error::StreamError>() {
+        return match err {
+            // Said before the request was sent (RFC 9114 section 5.2).
+            h3::error::StreamError::RemoteClosing { .. } => true,
+            // https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
+            h3::error::StreamError::RemoteTerminate { code, .. } => {
+                *code == h3::error::Code::H3_REQUEST_REJECTED
+            }
+            _ => false,
+        };
+    }
     // pop the legacy::Error
     let err = if let Some(err) = err.source() {
         err
@@ -286,17 +301,8 @@ fn is_retryable_error(err: &crate::Error) -> bool {
         return false;
     };
 
-    #[cfg(not(any(feature = "http3", feature = "http2")))]
+    #[cfg(not(feature = "http2"))]
     let _err = err;
-
-    #[cfg(feature = "http3")]
-    if let Some(cause) = err.source() {
-        if let Some(err) = cause.downcast_ref::<h3::error::ConnectionError>() {
-            log::trace!("determining if HTTP/3 error {err} can be retried");
-            // TODO: Does h3 provide an API for checking the error?
-            return err.to_string().as_str() == "timeout";
-        }
-    }
 
     #[cfg(feature = "http2")]
     if let Some(cause) = err.source() {

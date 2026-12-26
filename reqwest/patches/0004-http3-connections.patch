@@ -1,0 +1,868 @@
+HTTP/3 connections with TLS settings of their own, never around a proxy, leaving other clients' TLS alone
+
+diff --git a/src/async_impl/client.rs b/src/async_impl/client.rs
+index 241c68a..b89ea6b 100644
+--- a/src/async_impl/client.rs
++++ b/src/async_impl/client.rs
+@@ -13,7 +13,7 @@ use super::request::{Request, RequestBuilder};
+ use super::response::Response;
+ use super::Body;
+ #[cfg(feature = "http3")]
+-use crate::async_impl::h3_client::connect::{H3ClientConfig, H3Connector};
++use crate::async_impl::h3_client::connect::{H3ClientConfig, H3Connector, H3Tls};
+ #[cfg(feature = "http3")]
+ use crate::async_impl::h3_client::H3Client;
+ use crate::config::{RequestConfig, TotalTimeout};
+@@ -246,6 +246,8 @@ struct Config {
+     error: Option<crate::Error>,
+     https_only: bool,
+     #[cfg(feature = "http3")]
++    http3_tls: Option<Arc<dyn crate::tls::Http3Tls>>,
++    #[cfg(feature = "http3")]
+     tls_enable_early_data: bool,
+     #[cfg(feature = "http3")]
+     quic_max_idle_timeout: Option<Duration>,
+@@ -376,6 +378,8 @@ impl ClientBuilder {
+                 #[cfg(feature = "http3")]
+                 tls_enable_early_data: false,
+                 #[cfg(feature = "http3")]
++                http3_tls: None,
++                #[cfg(feature = "http3")]
+                 quic_max_idle_timeout: None,
+                 #[cfg(feature = "http3")]
+                 quic_stream_receive_window: None,
+@@ -506,6 +510,7 @@ impl ClientBuilder {
+                         local_address,
+                         transport_config,
+                         h3_client_config,
++                        config.connect_timeout,
+                     );
+ 
+                     match res {
+@@ -520,13 +525,34 @@ impl ClientBuilder {
+                     }
+                 };
+ 
++            // Picacho patch 0004: HTTP/3 with TLS settings of its own,
++            // whichever backend the client's TCP connections use.
++            #[cfg(feature = "http3")]
++            if let Some(tls) = config.http3_tls {
++                h3_connector = build_h3_connector(
++                    resolver.clone(),
++                    H3Tls::EachConnection(tls),
++                    config.quic_max_idle_timeout,
++                    config.quic_stream_receive_window,
++                    config.quic_receive_window,
++                    config.quic_send_window,
++                    config.quic_congestion_bbr,
++                    config.h3_max_field_section_size,
++                    config.h3_send_grease,
++                    config.local_address,
++                    &config.http_version_pref,
++                )?;
++            }
++
+             #[cfg(feature = "__tls")]
+             match config.tls {
+                 #[cfg(feature = "__native-tls")]
+                 TlsBackend::NativeTls => {
+                     let mut tls = TlsConnector::builder();
+ 
+-                    #[cfg(all(feature = "__native-tls-alpn", not(feature = "http3")))]
++                    // Picacho patch 0004: also with the `http3` feature,
++                    // without which clients would lose HTTP/2.
++                    #[cfg(feature = "__native-tls-alpn")]
+                     {
+                         match config.http_version_pref {
+                             HttpVersionPref::Http1 => {
+@@ -536,6 +562,10 @@ impl ClientBuilder {
+                             HttpVersionPref::Http2 => {
+                                 tls.request_alpns(&["h2"]);
+                             }
++                            #[cfg(feature = "http3")]
++                            HttpVersionPref::Http3 => {
++                                // h3 ALPN is not valid over TCP
++                            }
+                             HttpVersionPref::All => {
+                                 tls.request_alpns(&[
+                                     #[cfg(feature = "http2")]
+@@ -643,13 +673,13 @@ impl ClientBuilder {
+                 #[cfg(feature = "__rustls")]
+                 TlsBackend::BuiltRustls(conn) => {
+                     #[cfg(feature = "http3")]
+-                    {
++                    if h3_connector.is_none() {
+                         let mut h3_tls = conn.clone();
+                         h3_tls.alpn_protocols = vec!["h3".into()];
+ 
+                         h3_connector = build_h3_connector(
+                             resolver.clone(),
+-                            h3_tls,
++                            H3Tls::Fixed(h3_tls),
+                             config.quic_max_idle_timeout,
+                             config.quic_stream_receive_window,
+                             config.quic_receive_window,
+@@ -844,7 +874,7 @@ impl ClientBuilder {
+                     }
+ 
+                     #[cfg(feature = "http3")]
+-                    {
++                    if h3_connector.is_none() {
+                         let mut h3_tls = tls.clone();
+                         h3_tls.enable_early_data = config.tls_enable_early_data;
+ 
+@@ -853,7 +883,7 @@ impl ClientBuilder {
+ 
+                         h3_connector = build_h3_connector(
+                             resolver.clone(),
+-                            h3_tls,
++                            H3Tls::Fixed(h3_tls),
+                             config.quic_max_idle_timeout,
+                             config.quic_stream_receive_window,
+                             config.quic_receive_window,
+@@ -1065,7 +1095,12 @@ impl ClientBuilder {
+                 #[cfg(feature = "http3")]
+                 h3_client: match h3_connector {
+                     Some(h3_connector) => {
+-                        let h3_service = H3Client::new(h3_connector, config.pool_idle_timeout);
++                        let h3_service = H3Client::new(
++                            h3_connector,
++                            config.pool_idle_timeout,
++                            proxies.clone(),
++                            config.tls_info,
++                        );
+                         let svc = tower::retry::Retry::new(retry_policy, h3_service);
+                         #[cfg(feature = "cookies")]
+                         let svc = CookieService::new(svc, config.cookie_store);
+@@ -1582,6 +1617,18 @@ impl ClientBuilder {
+         self
+     }
+ 
++    /// Picacho patch 0004: gives requests with `Version::HTTP_3` TLS settings
++    /// of their own, asked for each connection, whichever TLS backend the
++    /// client uses for the rest.
++    ///
++    /// Neither the client's certificates and other TLS settings nor its
++    /// connector layers apply to those connections.
++    #[cfg(feature = "http3")]
++    pub fn http3_tls(mut self, tls: Arc<dyn crate::tls::Http3Tls>) -> ClientBuilder {
++        self.config.http3_tls = Some(tls);
++        self
++    }
++
+     /// Only use HTTP/3.
+     #[cfg(feature = "http3")]
+     #[cfg_attr(docsrs, doc(cfg(all(reqwest_unstable, feature = "http3",))))]
+diff --git a/src/async_impl/h3_client/connect.rs b/src/async_impl/h3_client/connect.rs
+index 0ced2d4..95ed42a 100644
+--- a/src/async_impl/h3_client/connect.rs
++++ b/src/async_impl/h3_client/connect.rs
+@@ -1,6 +1,7 @@
+ use crate::async_impl::h3_client::dns::resolve;
+ use crate::dns::DynResolver;
+ use crate::error::BoxError;
++use crate::tls::{Http3Handshake, Http3Tls, TlsInfo, Version};
+ use bytes::Bytes;
+ use h3::client::SendRequest;
+ use h3_quinn::{Connection, OpenStreams};
+@@ -8,9 +9,9 @@ use http::Uri;
+ use hyper_util::client::legacy::connect::dns::Name;
+ use quinn::crypto::rustls::QuicClientConfig;
+ use quinn::{ClientConfig, Endpoint, TransportConfig};
+-use std::net::{IpAddr, SocketAddr};
++use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+ use std::str::FromStr;
+-use std::sync::Arc;
++use std::sync::{Arc, Mutex};
+ use std::time::Duration;
+ 
+ type H3Connection = (
+@@ -57,45 +58,108 @@ impl Default for H3ClientConfig {
+     }
+ }
+ 
++/// Picacho patch 0004: where a connection's TLS settings come from.
++pub(crate) enum H3Tls {
++    /// The same for every connection.
++    Fixed(rustls::ClientConfig),
++    /// Asked for each (`ClientBuilder::http3_tls`).
++    EachConnection(Arc<dyn Http3Tls>),
++}
++
++#[derive(Clone)]
++enum Tls {
++    Fixed(ClientConfig),
++    EachConnection(Arc<dyn Http3Tls>, Arc<TransportConfig>),
++}
++
+ #[derive(Clone)]
+ pub(crate) struct H3Connector {
+     resolver: DynResolver,
+-    endpoint: Endpoint,
++    // Picacho patch 0004: opened for the first connection, as most clients
++    // never make one.
++    endpoint: Arc<Mutex<Option<Endpoint>>>,
++    tls: Tls,
+     client_config: H3ClientConfig,
+     local_addr: Option<IpAddr>,
++    connect_timeout: Option<Duration>,
++}
++
++fn quic_config(
++    tls: rustls::ClientConfig,
++    transport: Arc<TransportConfig>,
++) -> Result<ClientConfig, BoxError> {
++    let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
++    // FIXME: Replace this when there is a setter.
++    config.transport_config(transport);
++    Ok(config)
++}
++
++fn open_endpoint(local_addr: Option<IpAddr>) -> std::io::Result<Endpoint> {
++    match local_addr {
++        // Pipe the local address through to the endpoint creation
++        Some(ip) => Endpoint::client(SocketAddr::new(ip, 0)),
++        // Picacho patch 0004: IPv4 alone where the system has no IPv6.
++        None => Endpoint::client((Ipv6Addr::UNSPECIFIED, 0).into())
++            .or_else(|_| Endpoint::client((Ipv4Addr::UNSPECIFIED, 0).into())),
++    }
++}
++
++/// What `connection` says of its TLS. quinn doesn't tell the cipher suite.
++fn tls_info(connection: &quinn::Connection) -> TlsInfo {
++    let peer_certificate = connection
++        .peer_identity()
++        .and_then(|identity| {
++            identity
++                .downcast::<Vec<rustls_pki_types::CertificateDer<'static>>>()
++                .ok()
++        })
++        .and_then(|chain| chain.first().map(|leaf| leaf.to_vec()));
++    TlsInfo {
++        peer_certificate,
++        version: Some(Version::TLS_1_3),
++        cipher: None,
++    }
+ }
+ 
+ impl H3Connector {
+     pub fn new(
+         resolver: DynResolver,
+-        tls: rustls::ClientConfig,
++        tls: H3Tls,
+         local_addr: Option<IpAddr>,
+         transport_config: TransportConfig,
+         client_config: H3ClientConfig,
++        connect_timeout: Option<Duration>,
+     ) -> Result<H3Connector, BoxError> {
+-        let quic_client_config = Arc::new(QuicClientConfig::try_from(tls)?);
+-        let mut config = ClientConfig::new(quic_client_config);
+-        // FIXME: Replace this when there is a setter.
+-        config.transport_config(Arc::new(transport_config));
+-
+-        // Pipe the local address through to the endpoint creation
+-        let socket_addr = match local_addr {
+-            Some(ip) => SocketAddr::new(ip, 0),
+-            None => "[::]:0".parse::<SocketAddr>().unwrap(),
++        let transport = Arc::new(transport_config);
++        let tls = match tls {
++            H3Tls::Fixed(tls) => Tls::Fixed(quic_config(tls, transport)?),
++            H3Tls::EachConnection(tls) => Tls::EachConnection(tls, transport),
+         };
+ 
+-        let mut endpoint = Endpoint::client(socket_addr)?;
+-        endpoint.set_default_client_config(config);
+-
+         Ok(Self {
+             resolver,
+-            endpoint,
++            endpoint: Arc::default(),
++            tls,
+             client_config,
+             local_addr,
++            connect_timeout,
+         })
+     }
+ 
+-    pub async fn connect(&mut self, dest: Uri) -> Result<H3Connection, BoxError> {
++    fn endpoint(&self) -> std::io::Result<Endpoint> {
++        let mut kept = self.endpoint.lock().unwrap_or_else(|e| e.into_inner());
++        if let Some(endpoint) = &*kept {
++            return Ok(endpoint.clone());
++        }
++        let endpoint = open_endpoint(self.local_addr)?;
++        *kept = Some(endpoint.clone());
++        Ok(endpoint)
++    }
++
++    pub async fn connect(
++        &mut self,
++        dest: Uri,
++    ) -> Result<(H3Connection, Option<TlsInfo>), BoxError> {
+         let host = dest
+             .host()
+             .ok_or("destination must have a host")?
+@@ -103,6 +167,49 @@ impl H3Connector {
+             .trim_end_matches(']');
+         let port = dest.port_u16().unwrap_or(443);
+ 
++        let (quic, finished) = match self.tls.clone() {
++            Tls::Fixed(config) => (config, None),
++            Tls::EachConnection(tls, transport) => {
++                let Http3Handshake {
++                    mut config,
++                    finished,
++                } = tls.handshake(host, port).await?;
++                config.alpn_protocols = vec![b"h3".to_vec()];
++                config.enable_early_data = false;
++                (quic_config(config, transport)?, Some(finished))
++            }
++        };
++
++        // Picacho patch 0004: the client's connect timeout, without which a
++        // network dropping UDP holds a request until QUIC's idle timeout.
++        let timeout = self.connect_timeout;
++        let connecting = self.look_up_and_connect(host, port, quic);
++        let made = match timeout {
++            Some(timeout) => tokio::time::timeout(timeout, connecting)
++                .await
++                .unwrap_or_else(|_| Err(crate::error::TimedOut.into())),
++            None => connecting.await,
++        };
++        match (made, finished) {
++            (Ok((connection, info)), None) => Ok((connection, Some(info))),
++            (Ok((connection, info)), Some(finished)) => {
++                finished(Ok(&info))?;
++                Ok((connection, Some(info)))
++            }
++            (Err(e), None) => Err(e),
++            (Err(e), Some(finished)) => {
++                finished(Err(e))?;
++                Err("HTTP/3 connection failed".into())
++            }
++        }
++    }
++
++    async fn look_up_and_connect(
++        &mut self,
++        host: &str,
++        port: u16,
++        quic: ClientConfig,
++    ) -> Result<(H3Connection, TlsInfo), BoxError> {
+         let addrs = if let Some(addr) = IpAddr::from_str(host).ok() {
+             // If the host is already an IP address, skip resolving.
+             vec![SocketAddr::new(addr, port)]
+@@ -115,14 +222,16 @@ impl H3Connector {
+             addrs.collect()
+         };
+ 
+-        self.remote_connect(addrs, host).await
++        self.remote_connect(addrs, host, quic).await
+     }
+ 
+     async fn remote_connect(
+         &mut self,
+         addrs: Vec<SocketAddr>,
+         server_name: &str,
+-    ) -> Result<H3Connection, BoxError> {
++        quic: ClientConfig,
++    ) -> Result<(H3Connection, TlsInfo), BoxError> {
++        let endpoint = self.endpoint()?;
+         if addrs.is_empty() {
+             return Err("no addresses to connect to".into());
+         }
+@@ -140,7 +249,8 @@ impl H3Connector {
+ 
+         if ipv6_addrs.is_empty() {
+             return Self::try_addresses_static(
+-                &self.endpoint,
++                &endpoint,
++                &quic,
+                 &ipv4_addrs,
+                 server_name,
+                 &self.client_config,
+@@ -149,7 +259,8 @@ impl H3Connector {
+         }
+         if ipv4_addrs.is_empty() {
+             return Self::try_addresses_static(
+-                &self.endpoint,
++                &endpoint,
++                &quic,
+                 &ipv6_addrs,
+                 server_name,
+                 &self.client_config,
+@@ -157,12 +268,12 @@ impl H3Connector {
+             .await;
+         }
+ 
+-        let endpoint = self.endpoint.clone();
+         let client_config = self.client_config.clone();
+ 
+         if self.local_addr.is_some() {
+             return match Self::try_addresses_static(
+                 &endpoint,
++                &quic,
+                 &ipv6_addrs,
+                 server_name,
+                 &client_config,
+@@ -171,14 +282,21 @@ impl H3Connector {
+             {
+                 Ok(conn) => Ok(conn),
+                 Err(_) => {
+-                    Self::try_addresses_static(&endpoint, &ipv4_addrs, server_name, &client_config)
+-                        .await
++                    Self::try_addresses_static(
++                        &endpoint,
++                        &quic,
++                        &ipv4_addrs,
++                        server_name,
++                        &client_config,
++                    )
++                    .await
+                 }
+             };
+         }
+ 
+         Self::try_addresses_happy_eyeballs(
+             &endpoint,
++            &quic,
+             &ipv6_addrs,
+             &ipv4_addrs,
+             server_name,
+@@ -189,16 +307,18 @@ impl H3Connector {
+ 
+     async fn try_addresses_static(
+         endpoint: &Endpoint,
++        quic: &ClientConfig,
+         addrs: &[SocketAddr],
+         server_name: &str,
+         client_config: &H3ClientConfig,
+-    ) -> Result<H3Connection, BoxError> {
++    ) -> Result<(H3Connection, TlsInfo), BoxError> {
+         let mut last_err: Option<BoxError> = None;
+ 
+         for addr in addrs {
+-            match endpoint.connect(*addr, server_name) {
++            match endpoint.connect_with(quic.clone(), *addr, server_name) {
+                 Ok(connecting) => match connecting.await {
+                     Ok(new_conn) => {
++                        let info = tls_info(&new_conn);
+                         let quinn_conn = Connection::new(new_conn);
+                         let mut h3_client_builder = h3::client::builder();
+                         if let Some(max_field_section_size) = client_config.max_field_section_size {
+@@ -207,7 +327,7 @@ impl H3Connector {
+                         if let Some(send_grease) = client_config.send_grease {
+                             h3_client_builder.send_grease(send_grease);
+                         }
+-                        return Ok(h3_client_builder.build(quinn_conn).await?);
++                        return Ok((h3_client_builder.build(quinn_conn).await?, info));
+                     }
+                     Err(e) => {
+                         last_err = Some(Box::new(e) as BoxError);
+@@ -224,13 +344,14 @@ impl H3Connector {
+ 
+     async fn try_addresses_happy_eyeballs(
+         endpoint: &Endpoint,
++        quic: &ClientConfig,
+         ipv6_addrs: &[SocketAddr],
+         ipv4_addrs: &[SocketAddr],
+         server_name: &str,
+         client_config: &H3ClientConfig,
+-    ) -> Result<H3Connection, BoxError> {
++    ) -> Result<(H3Connection, TlsInfo), BoxError> {
+         let ipv6_connect =
+-            Self::try_addresses_static(endpoint, ipv6_addrs, server_name, client_config);
++            Self::try_addresses_static(endpoint, quic, ipv6_addrs, server_name, client_config);
+         tokio::pin!(ipv6_connect);
+ 
+         let delay = tokio::time::sleep(HAPPY_EYEBALLS_DELAY);
+@@ -241,7 +362,7 @@ impl H3Connector {
+                 return match result {
+                     Ok(conn) => Ok(conn),
+                     Err(_) => {
+-                        Self::try_addresses_static(endpoint, ipv4_addrs, server_name, client_config).await
++                        Self::try_addresses_static(endpoint, quic, ipv4_addrs, server_name, client_config).await
+                     }
+                 };
+             }
+@@ -249,7 +370,7 @@ impl H3Connector {
+         }
+ 
+         let ipv4_connect =
+-            Self::try_addresses_static(endpoint, ipv4_addrs, server_name, client_config);
++            Self::try_addresses_static(endpoint, quic, ipv4_addrs, server_name, client_config);
+         tokio::pin!(ipv4_connect);
+ 
+         let wait_for_ipv6 = tokio::select! {
+diff --git a/src/async_impl/h3_client/mod.rs b/src/async_impl/h3_client/mod.rs
+index 301eb53..74af628 100644
+--- a/src/async_impl/h3_client/mod.rs
++++ b/src/async_impl/h3_client/mod.rs
+@@ -7,12 +7,14 @@ mod pool;
+ use crate::async_impl::body::ResponseBody;
+ use crate::async_impl::h3_client::pool::{Key, Pool, PoolClient};
+ use crate::error::{BoxError, Error, Kind};
++use crate::proxy::Matcher as ProxyMatcher;
+ use crate::{error, Body};
+ use connect::H3Connector;
+ use http::{Request, Response};
+ use log::trace;
+ use std::future::{self, Future};
+ use std::pin::Pin;
++use std::sync::Arc;
+ use std::task::{Context, Poll};
+ use std::time::Duration;
+ use sync_wrapper::SyncWrapper;
+@@ -22,13 +24,22 @@ use tower::Service;
+ pub(crate) struct H3Client {
+     pool: Pool,
+     connector: H3Connector,
++    proxies: Arc<Vec<ProxyMatcher>>,
++    tls_info: bool,
+ }
+ 
+ impl H3Client {
+-    pub fn new(connector: H3Connector, pool_timeout: Option<Duration>) -> Self {
++    pub fn new(
++        connector: H3Connector,
++        pool_timeout: Option<Duration>,
++        proxies: Arc<Vec<ProxyMatcher>>,
++        tls_info: bool,
++    ) -> Self {
+         H3Client {
+             pool: Pool::new(pool_timeout),
+             connector,
++            proxies,
++            tls_info,
+         }
+     }
+ 
+@@ -54,9 +65,10 @@ impl H3Client {
+             pool::Connecting::Acquired(lock) => lock,
+         };
+         trace!("connecting to {key:?}...");
+-        let (driver, tx) = self.connector.connect(dest).await?;
++        let ((driver, tx), info) = self.connector.connect(dest).await?;
++        let info = info.filter(|_| self.tls_info);
+         trace!("saving new pooled connection to {key:?}");
+-        Ok(self.pool.new_connection(lock, driver, tx))
++        Ok(self.pool.new_connection(lock, driver, tx, info))
+     }
+ 
+     async fn send_request(
+@@ -64,17 +76,35 @@ impl H3Client {
+         key: Key,
+         req: Request<Body>,
+     ) -> Result<Response<ResponseBody>, Error> {
+-        let mut pooled = match self.get_pooled_client(key).await {
++        let mut pooled = match self.get_pooled_client(key.clone()).await {
+             Ok(client) => client,
+             Err(e) => return Err(error::request(e)),
+         };
+-        pooled
+-            .send_request(req)
+-            .await
+-            .map_err(|e| Error::new(Kind::Request, Some(e)))
++        let result = pooled.send_request(req).await;
++        // Picacho patch 0004: no further request goes on a connection that is
++        // over or that the server is closing.
++        if let Err(e) = &result {
++            if pool::ends_connection(e) {
++                self.pool.forget(&key, &pooled);
++            }
++        }
++        result.map_err(|e| Error::new(Kind::Request, Some(e)))
+     }
+ 
+     pub fn request(&self, mut req: Request<Body>) -> H3ResponseFuture {
++        // Picacho patch 0004: no proxy carries QUIC, and going around one
++        // would show the server who asks. Asked for each request, as a
++        // connection made before may still be open.
++        if self
++            .proxies
++            .iter()
++            .any(|proxy| proxy.intercept(req.uri()).is_some())
++        {
++            let error = error::request("HTTP/3 can't go through a proxy");
++            return H3ResponseFuture {
++                inner: SyncWrapper::new(Box::pin(future::ready(Err(error)))),
++            };
++        }
+         let pool_key = match pool::extract_domain(req.uri_mut()) {
+             Ok(s) => s,
+             Err(e) => {
+diff --git a/src/async_impl/h3_client/pool.rs b/src/async_impl/h3_client/pool.rs
+index bfa9aca..6b71fa5 100644
+--- a/src/async_impl/h3_client/pool.rs
++++ b/src/async_impl/h3_client/pool.rs
+@@ -11,6 +11,7 @@ use tokio::time::Instant;
+ 
+ use crate::async_impl::body::ResponseBody;
+ use crate::error::{BoxError, Error, Kind};
++use crate::tls::TlsInfo;
+ use crate::Body;
+ use bytes::Buf;
+ use h3::client::SendRequest;
+@@ -111,6 +112,17 @@ impl Pool {
+         }
+     }
+ 
++    /// Picacho patch 0004: drops `client`'s connection, unless another has
++    /// taken its place.
++    pub fn forget(&self, key: &Key, client: &PoolClient) {
++        let mut inner = self.inner.lock().unwrap();
++        if let Some(kept) = inner.idle_conns.get(key) {
++            if Arc::ptr_eq(&kept.client.connection, &client.connection) {
++                inner.idle_conns.remove(key);
++            }
++        }
++    }
++
+     pub fn try_pool(&self, key: &Key) -> Option<PoolClient> {
+         let mut inner = self.inner.lock().unwrap();
+         let timeout = inner.timeout;
+@@ -143,6 +155,7 @@ impl Pool {
+         lock: ConnectingLock,
+         mut driver: h3::client::Connection<Connection, Bytes>,
+         tx: SendRequest<OpenStreams, Bytes>,
++        tls_info: Option<TlsInfo>,
+     ) -> PoolClient {
+         let (close_tx, close_rx) = std::sync::mpsc::channel();
+         tokio::spawn(async move {
+@@ -158,7 +171,7 @@ impl Pool {
+         let Some(notifier) = inner.connecting.remove(&key) else {
+             unreachable!("there should be one connecting lock at a time");
+         };
+-        let client = PoolClient::new(tx);
++        let client = PoolClient::new(tx, tls_info);
+ 
+         // Send the client to all our awaiters
+         let pool_client = if let Err(watch::error::SendError(Some(unsent_client))) =
+@@ -197,11 +210,19 @@ impl PoolInner {
+ #[derive(Clone)]
+ pub struct PoolClient {
+     inner: SendRequest<OpenStreams, Bytes>,
++    // Picacho patch 0004: what responses say of their connection.
++    tls_info: Option<TlsInfo>,
++    // Which connection it is.
++    connection: Arc<()>,
+ }
+ 
+ impl PoolClient {
+-    pub fn new(tx: SendRequest<OpenStreams, Bytes>) -> Self {
+-        Self { inner: tx }
++    pub fn new(tx: SendRequest<OpenStreams, Bytes>, tls_info: Option<TlsInfo>) -> Self {
++        Self {
++            inner: tx,
++            tls_info,
++            connection: Arc::default(),
++        }
+     }
+ 
+     pub async fn send_request(
+@@ -267,7 +288,10 @@ impl PoolClient {
+         tokio::select! {
+             Ok(Err(e)) = &mut rx => Err(e),
+             resp = recv.recv_response() => {
+-                let resp = resp?;
++                let mut resp = resp?;
++                if let Some(info) = &self.tls_info {
++                    resp.extensions_mut().insert(info.clone());
++                }
+                 let resp_body = crate::async_impl::body::boxed(Incoming::new(recv, resp.headers(), rx));
+                 Ok(resp.map(|_| resp_body))
+             }
+@@ -393,6 +417,18 @@ pub(crate) fn domain_as_uri((scheme, auth): Key) -> Uri {
+         .expect("domain is valid Uri")
+ }
+ 
++/// Picacho patch 0004: whether `error` leaves its connection useless for
++/// other requests.
++pub(super) fn ends_connection(error: &BoxError) -> bool {
++    matches!(
++        error.downcast_ref::<h3::error::StreamError>(),
++        Some(
++            h3::error::StreamError::RemoteClosing { .. }
++                | h3::error::StreamError::ConnectionError { .. }
++        )
++    )
++}
++
+ /// Indicates the remote requested the peer to stop sending data without error.
+ fn is_stop_sending(e: &h3::error::StreamError) -> bool {
+     matches!(
+diff --git a/src/blocking/client.rs b/src/blocking/client.rs
+index 0fcf175..afeaf5f 100644
+--- a/src/blocking/client.rs
++++ b/src/blocking/client.rs
+@@ -571,6 +571,14 @@ impl ClientBuilder {
+         self.with_inner(|inner| inner.http2_keep_alive_while_idle(enabled))
+     }
+ 
++    /// Picacho patch 0004: gives requests with `Version::HTTP_3` TLS settings
++    /// of their own, asked for each connection. See
++    /// [`ClientBuilder::http3_tls`](crate::ClientBuilder::http3_tls).
++    #[cfg(feature = "http3")]
++    pub fn http3_tls(self, tls: Arc<dyn crate::tls::Http3Tls>) -> ClientBuilder {
++        self.with_inner(|inner| inner.http3_tls(tls))
++    }
++
+     /// This requires the optional `http3` feature to be
+     /// enabled.
+     #[cfg(feature = "http3")]
+diff --git a/src/lib.rs b/src/lib.rs
+index e6584ce..64a2615 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -249,13 +249,8 @@
+ //! [cargo-features]: https://doc.rust-lang.org/stable/cargo/reference/manifest.html#the-features-section
+ //! [sponsor]: https://seanmonstar.com/sponsor
+ 
+-#[cfg(all(feature = "http3", not(reqwest_unstable)))]
+-compile_error!(
+-    "\
+-    The `http3` feature is unstable, and requires the \
+-    `RUSTFLAGS='--cfg reqwest_unstable'` environment variable to be set.\
+-"
+-);
++// Picacho patch 0004: `http3` builds without `--cfg reqwest_unstable`, which
++// only a whole build's RUSTFLAGS can set.
+ 
+ // Ignore `unused_crate_dependencies` warnings.
+ // Used in many features that they're not worth making it optional.
+diff --git a/src/retry.rs b/src/retry.rs
+index de580e9..1f90582 100644
+--- a/src/retry.rs
++++ b/src/retry.rs
+@@ -279,6 +279,21 @@ fn is_retryable_error(err: &crate::Error) -> bool {
+     } else {
+         return false;
+     };
++    // Picacho patch 0004: HTTP/3's errors aren't inside a legacy::Error. Only
++    // those whose request the server says it left alone: a lost connection
++    // (a timeout) may have lost the answer to one it acted on.
++    #[cfg(feature = "http3")]
++    if let Some(err) = err.downcast_ref::<h3::error::StreamError>() {
++        return match err {
++            // Said before the request was sent (RFC 9114 section 5.2).
++            h3::error::StreamError::RemoteClosing { .. } => true,
++            // https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.1
++            h3::error::StreamError::RemoteTerminate { code, .. } => {
++                *code == h3::error::Code::H3_REQUEST_REJECTED
++            }
++            _ => false,
++        };
++    }
+     // pop the legacy::Error
+     let err = if let Some(err) = err.source() {
+         err
+@@ -286,18 +301,9 @@ fn is_retryable_error(err: &crate::Error) -> bool {
+         return false;
+     };
+ 
+-    #[cfg(not(any(feature = "http3", feature = "http2")))]
++    #[cfg(not(feature = "http2"))]
+     let _err = err;
+ 
+-    #[cfg(feature = "http3")]
+-    if let Some(cause) = err.source() {
+-        if let Some(err) = cause.downcast_ref::<h3::error::ConnectionError>() {
+-            log::trace!("determining if HTTP/3 error {err} can be retried");
+-            // TODO: Does h3 provide an API for checking the error?
+-            return err.to_string().as_str() == "timeout";
+-        }
+-    }
+-
+     #[cfg(feature = "http2")]
+     if let Some(cause) = err.source() {
+         if let Some(err) = cause.downcast_ref::<h2::Error>() {
+diff --git a/src/tls.rs b/src/tls.rs
+index e433132..17cdc9b 100644
+--- a/src/tls.rs
++++ b/src/tls.rs
+@@ -620,15 +620,14 @@ impl fmt::Debug for TlsBackend {
+ #[allow(clippy::derivable_impls)]
+ impl Default for TlsBackend {
+     fn default() -> TlsBackend {
+-        #[cfg(any(
+-            all(feature = "__rustls", not(feature = "__native-tls")),
+-            feature = "http3"
+-        ))]
++        // Picacho patch 0004: `http3` doesn't change the backend of clients
++        // that never asked for it.
++        #[cfg(all(feature = "__rustls", not(feature = "__native-tls")))]
+         {
+             TlsBackend::Rustls
+         }
+ 
+-        #[cfg(all(feature = "__native-tls", not(feature = "http3")))]
++        #[cfg(feature = "__native-tls")]
+         {
+             TlsBackend::NativeTls
+         }
+@@ -842,6 +841,65 @@ impl TlsInfo {
+     }
+ }
+ 
++/// Picacho patch 0004: the TLS settings of a client's HTTP/3 connections
++/// ([`ClientBuilder::http3_tls`](crate::ClientBuilder::http3_tls)), asked for
++/// each one: they may depend on the server.
++#[cfg(feature = "http3")]
++pub trait Http3Tls: Send + Sync + 'static {
++    /// The handshake for a new connection to `host` (an IPv6 address without
++    /// its brackets) and `port`. An error refuses it: nothing was looked up
++    /// or sent.
++    fn handshake(&self, host: &str, port: u16) -> Http3Handshaking;
++}
++
++/// What [`Http3Tls::handshake`] returns.
++#[cfg(feature = "http3")]
++pub type Http3Handshaking = std::pin::Pin<
++    Box<dyn std::future::Future<Output = Result<Http3Handshake, crate::error::BoxError>> + Send>,
++>;
++
++#[cfg(feature = "http3")]
++type Http3Finished = Box<
++    dyn FnOnce(Result<&TlsInfo, crate::error::BoxError>) -> Result<(), crate::error::BoxError>
++        + Send,
++>;
++
++/// One HTTP/3 connection's TLS handshake.
++#[cfg(feature = "http3")]
++pub struct Http3Handshake {
++    pub(crate) config: rustls::ClientConfig,
++    pub(crate) finished: Http3Finished,
++}
++
++#[cfg(feature = "http3")]
++impl Http3Handshake {
++    /// A handshake with `config`, whose ALPN protocols are set to `h3` and
++    /// whose early data is turned off.
++    ///
++    /// `finished` hears how connecting went before any request is sent. An
++    /// error from it is the connection's: it can refuse one that was made, or
++    /// say better why one wasn't (QUIC keeps only the text of a verifier's
++    /// error).
++    pub fn new<F>(config: rustls::ClientConfig, finished: F) -> Self
++    where
++        F: FnOnce(Result<&TlsInfo, crate::error::BoxError>) -> Result<(), crate::error::BoxError>
++            + Send
++            + 'static,
++    {
++        Self {
++            config,
++            finished: Box::new(finished),
++        }
++    }
++}
++
++#[cfg(feature = "http3")]
++impl std::fmt::Debug for Http3Handshake {
++    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
++        f.debug_struct("Http3Handshake").finish_non_exhaustive()
++    }
++}
++
+ impl std::fmt::Debug for TlsInfo {
+     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+         f.debug_struct("TlsInfo")

@@ -13,7 +13,7 @@ use super::request::{Request, RequestBuilder};
 use super::response::Response;
 use super::Body;
 #[cfg(feature = "http3")]
-use crate::async_impl::h3_client::connect::{H3ClientConfig, H3Connector};
+use crate::async_impl::h3_client::connect::{H3ClientConfig, H3Connector, H3Tls};
 #[cfg(feature = "http3")]
 use crate::async_impl::h3_client::H3Client;
 use crate::config::{RequestConfig, TotalTimeout};
@@ -246,6 +246,8 @@ struct Config {
     error: Option<crate::Error>,
     https_only: bool,
     #[cfg(feature = "http3")]
+    http3_tls: Option<Arc<dyn crate::tls::Http3Tls>>,
+    #[cfg(feature = "http3")]
     tls_enable_early_data: bool,
     #[cfg(feature = "http3")]
     quic_max_idle_timeout: Option<Duration>,
@@ -375,6 +377,8 @@ impl ClientBuilder {
                 dns_overrides: HashMap::new(),
                 #[cfg(feature = "http3")]
                 tls_enable_early_data: false,
+                #[cfg(feature = "http3")]
+                http3_tls: None,
                 #[cfg(feature = "http3")]
                 quic_max_idle_timeout: None,
                 #[cfg(feature = "http3")]
@@ -506,6 +510,7 @@ impl ClientBuilder {
                         local_address,
                         transport_config,
                         h3_client_config,
+                        config.connect_timeout,
                     );
 
                     match res {
@@ -520,13 +525,34 @@ impl ClientBuilder {
                     }
                 };
 
+            // Picacho patch 0004: HTTP/3 with TLS settings of its own,
+            // whichever backend the client's TCP connections use.
+            #[cfg(feature = "http3")]
+            if let Some(tls) = config.http3_tls {
+                h3_connector = build_h3_connector(
+                    resolver.clone(),
+                    H3Tls::EachConnection(tls),
+                    config.quic_max_idle_timeout,
+                    config.quic_stream_receive_window,
+                    config.quic_receive_window,
+                    config.quic_send_window,
+                    config.quic_congestion_bbr,
+                    config.h3_max_field_section_size,
+                    config.h3_send_grease,
+                    config.local_address,
+                    &config.http_version_pref,
+                )?;
+            }
+
             #[cfg(feature = "__tls")]
             match config.tls {
                 #[cfg(feature = "__native-tls")]
                 TlsBackend::NativeTls => {
                     let mut tls = TlsConnector::builder();
 
-                    #[cfg(all(feature = "__native-tls-alpn", not(feature = "http3")))]
+                    // Picacho patch 0004: also with the `http3` feature,
+                    // without which clients would lose HTTP/2.
+                    #[cfg(feature = "__native-tls-alpn")]
                     {
                         match config.http_version_pref {
                             HttpVersionPref::Http1 => {
@@ -535,6 +561,10 @@ impl ClientBuilder {
                             #[cfg(feature = "http2")]
                             HttpVersionPref::Http2 => {
                                 tls.request_alpns(&["h2"]);
+                            }
+                            #[cfg(feature = "http3")]
+                            HttpVersionPref::Http3 => {
+                                // h3 ALPN is not valid over TCP
                             }
                             HttpVersionPref::All => {
                                 tls.request_alpns(&[
@@ -643,13 +673,13 @@ impl ClientBuilder {
                 #[cfg(feature = "__rustls")]
                 TlsBackend::BuiltRustls(conn) => {
                     #[cfg(feature = "http3")]
-                    {
+                    if h3_connector.is_none() {
                         let mut h3_tls = conn.clone();
                         h3_tls.alpn_protocols = vec!["h3".into()];
 
                         h3_connector = build_h3_connector(
                             resolver.clone(),
-                            h3_tls,
+                            H3Tls::Fixed(h3_tls),
                             config.quic_max_idle_timeout,
                             config.quic_stream_receive_window,
                             config.quic_receive_window,
@@ -844,7 +874,7 @@ impl ClientBuilder {
                     }
 
                     #[cfg(feature = "http3")]
-                    {
+                    if h3_connector.is_none() {
                         let mut h3_tls = tls.clone();
                         h3_tls.enable_early_data = config.tls_enable_early_data;
 
@@ -853,7 +883,7 @@ impl ClientBuilder {
 
                         h3_connector = build_h3_connector(
                             resolver.clone(),
-                            h3_tls,
+                            H3Tls::Fixed(h3_tls),
                             config.quic_max_idle_timeout,
                             config.quic_stream_receive_window,
                             config.quic_receive_window,
@@ -1065,7 +1095,12 @@ impl ClientBuilder {
                 #[cfg(feature = "http3")]
                 h3_client: match h3_connector {
                     Some(h3_connector) => {
-                        let h3_service = H3Client::new(h3_connector, config.pool_idle_timeout);
+                        let h3_service = H3Client::new(
+                            h3_connector,
+                            config.pool_idle_timeout,
+                            proxies.clone(),
+                            config.tls_info,
+                        );
                         let svc = tower::retry::Retry::new(retry_policy, h3_service);
                         #[cfg(feature = "cookies")]
                         let svc = CookieService::new(svc, config.cookie_store);
@@ -1579,6 +1614,18 @@ impl ClientBuilder {
     #[cfg_attr(docsrs, doc(cfg(feature = "http2")))]
     pub fn http2_prior_knowledge(mut self) -> ClientBuilder {
         self.config.http_version_pref = HttpVersionPref::Http2;
+        self
+    }
+
+    /// Picacho patch 0004: gives requests with `Version::HTTP_3` TLS settings
+    /// of their own, asked for each connection, whichever TLS backend the
+    /// client uses for the rest.
+    ///
+    /// Neither the client's certificates and other TLS settings nor its
+    /// connector layers apply to those connections.
+    #[cfg(feature = "http3")]
+    pub fn http3_tls(mut self, tls: Arc<dyn crate::tls::Http3Tls>) -> ClientBuilder {
+        self.config.http3_tls = Some(tls);
         self
     }
 
