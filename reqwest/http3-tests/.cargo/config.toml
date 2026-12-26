@@ -1,0 +1,4 @@
+[env]
+# aws-lc-sys otherwise takes a system AWS-LC (Arch's), whose `-lcrypto` is
+# OpenSSL's.
+AWS_LC_SYS_USE_SYSTEM = "0"

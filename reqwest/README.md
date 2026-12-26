@@ -146,6 +146,16 @@ could arrive cut off; h3 bounds the work and memory a server's frames can cost.
 
 Remove this patch when upstream takes these or later.
 
+## Tests
+
+`http3-tests/` tests patches 0004 to 0007 against HTTP/3 servers and SOCKS5
+proxies on this computer (a few minutes, mostly waiting on timeouts; needs
+OpenSSL to build against):
+
+```sh
+cd reqwest/http3-tests && cargo test -- --test-threads=1
+```
+
 ## Upgrading
 
 ```sh
