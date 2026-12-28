@@ -15,7 +15,7 @@ use crate::{
     errors::{Error, Result, bail, ensure, ensure_eq, unsupported_err},
     ser::Serialize,
     types::{
-        EcdhPublicParams, Mpi, PkeskBytes,
+        EcdhPublicParams, Mpi, PkeskBytes, SecretMpi,
         ecdh::{EcdhKdfType, EcdhPublicParamsCurve},
         librepgp, pad_key,
     },
@@ -220,7 +220,7 @@ impl SecretKey {
         }
     }
 
-    pub(crate) fn try_from_mpi(pub_params: &EcdhPublicParams, d: Mpi) -> Result<Self> {
+    pub(crate) fn try_from_mpi(pub_params: &EcdhPublicParams, d: SecretMpi) -> Result<Self> {
         match &pub_params.curve_params {
             EcdhPublicParamsCurve::Curve25519Legacy { .. }
             | EcdhPublicParamsCurve::Curve25519 { .. } => {
@@ -277,22 +277,22 @@ impl SecretKey {
         }
     }
 
-    fn to_mpi(&self) -> Mpi {
+    fn to_mpi(&self) -> SecretMpi {
         match self {
             Self::Curve25519Legacy(key) => {
                 let bytes = key.to_bytes_rev();
 
                 // create scalar and reverse to little endian
                 // https://www.rfc-editor.org/rfc/rfc9580.html#name-curve25519legacy-ecdh-secre
-                Mpi::from_slice(&bytes)
+                SecretMpi::from_slice(&bytes)
             }
-            Self::P256 { secret, .. } => Mpi::from_slice(&secret.to_bytes()),
-            Self::P384 { secret, .. } => Mpi::from_slice(&secret.to_bytes()),
-            Self::P521 { secret, .. } => Mpi::from_slice(&secret.to_bytes()),
-            Self::BrainpoolP256 { secret, .. } => Mpi::from_slice(&secret.to_bytes()),
-            Self::BrainpoolP384 { secret, .. } => Mpi::from_slice(&secret.to_bytes()),
-            Self::X448(secret) => librepgp::sos(&**secret),
-            Self::Unsupported { mpi_data, .. } => Mpi::from_raw(mpi_data.clone().into()),
+            Self::P256 { secret, .. } => SecretMpi::from_slice(&secret.to_bytes()),
+            Self::P384 { secret, .. } => SecretMpi::from_slice(&secret.to_bytes()),
+            Self::P521 { secret, .. } => SecretMpi::from_slice(&secret.to_bytes()),
+            Self::BrainpoolP256 { secret, .. } => SecretMpi::from_slice(&secret.to_bytes()),
+            Self::BrainpoolP384 { secret, .. } => SecretMpi::from_slice(&secret.to_bytes()),
+            Self::X448(secret) => librepgp::secret_sos(&**secret),
+            Self::Unsupported { mpi_data, .. } => SecretMpi::from_raw(mpi_data),
         }
     }
 
@@ -634,7 +634,7 @@ pub fn kdf(hash: HashAlgorithm, x: &[u8], length: usize, param: &[u8]) -> Result
 
 /// PKCS5-style padding, with a block-size of 8.
 /// However, the padding may exceed the length of one block, to obfuscate key size.
-fn pad(plain: &[u8]) -> Vec<u8> {
+fn pad(plain: &[u8]) -> Zeroizing<Vec<u8>> {
     let len = plain.len();
 
     // We produce "short padding" (between 1 and 8 bytes)
@@ -654,7 +654,8 @@ fn pad(plain: &[u8]) -> Vec<u8> {
     let padding = padding as u8;
 
     // Extend length of plain_padded, fill with `padding` value
-    let mut plain_padded = plain.to_vec();
+    let mut plain_padded = Zeroizing::new(Vec::with_capacity(padded_len));
+    plain_padded.extend_from_slice(plain);
     plain_padded.resize(padded_len, padding);
 
     plain_padded
@@ -848,7 +849,7 @@ mod tests {
             let mut expected = vec![0, (8 * (32 - zeros) - 5) as u8];
             expected.resize(2 + 32 - zeros, 7);
             assert_eq!(bytes, expected);
-            let mpi = Mpi::try_from_reader(&mut &bytes[..]).unwrap();
+            let mpi = SecretMpi::try_from_reader(&mut &bytes[..]).unwrap();
             assert_eq!(SecretKey::try_from_mpi(&params, mpi).unwrap(), key);
         }
     }

@@ -373,7 +373,7 @@ impl SecretKey {
         public: &KyberPublicParams,
     ) -> Result<Self> {
         let mut data = Zeroizing::new(Vec::with_capacity(scalar.len() + ml_kem.len() + 6));
-        librepgp::sos(scalar).to_writer(&mut *data)?;
+        librepgp::secret_sos(scalar).to_writer(&mut *data)?;
         data.extend(u32::try_from(ml_kem.len())?.to_be_bytes());
         data.extend_from_slice(ml_kem);
         Self::try_from_slice(&data, public)

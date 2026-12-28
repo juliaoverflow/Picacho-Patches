@@ -32,8 +32,7 @@ fn parse_pub_priv_fields<B: BufRead>(
         None => PublicParams::try_from_reader(typ, None, &mut i)?,
     };
 
-    let v = i.rest()?;
-    debug!("rest: {}", hex::encode(&v));
+    let v = i.rest_zeroizing()?;
 
     let secret_params = SecretParams::from_slice(&v, key_ver, typ, &pub_params)?;
     Ok((pub_params, secret_params))
@@ -58,7 +57,7 @@ fn private_key_parser_v4_v6<B: BufRead>(
         let len = i.read_be_u32()?;
         let data = i.take_bytes(len.try_into()?)?;
         let public = librepgp::read_v5_public(alg, &data)?;
-        let secret = SecretParams::from_slice(&i.rest()?, *key_ver, alg, &public)?;
+        let secret = SecretParams::from_slice(&i.rest_zeroizing()?, *key_ver, alg, &public)?;
         return Ok((*key_ver, alg, created_at, None, public, secret));
     }
 

@@ -1,10 +1,10 @@
 LibrePGP: encryption to version 5 keys, ECDH and Kyber (draft-koch-librepgp-05, sections 13.5 and 14.1.5)
 
 diff --git a/src/crypto/ecdh.rs b/src/crypto/ecdh.rs
-index d33b6c0..787d374 100644
+index 3c09bb7..8a806b2 100644
 --- a/src/crypto/ecdh.rs
 +++ b/src/crypto/ecdh.rs
-@@ -687,7 +687,16 @@ pub fn encrypt<R: CryptoRng + ?Sized>(
+@@ -688,7 +688,16 @@ pub fn encrypt<R: CryptoRng + ?Sized>(
      );
  
      let (encoded_public, shared_secret, hash, alg_sym) = match &params.curve_params {
@@ -22,7 +22,7 @@ index d33b6c0..787d374 100644
              let their_public = p;
              let mut our_secret_key_bytes =
                  Zeroizing::new([0u8; ECCCurve::Curve25519Legacy.secret_key_length()]);
-@@ -764,7 +773,8 @@ pub fn encrypt<R: CryptoRng + ?Sized>(
+@@ -765,7 +774,8 @@ pub fn encrypt<R: CryptoRng + ?Sized>(
      let encrypted_session_key = aes_kw::wrap(&z, &plain_padded)?;
  
      Ok(PkeskBytes::Ecdh {
@@ -33,7 +33,7 @@ index d33b6c0..787d374 100644
      })
  }
 diff --git a/src/crypto/librepgp_kyber.rs b/src/crypto/librepgp_kyber.rs
-index ad6cd1a..b557904 100644
+index 17fc27e..098fcd8 100644
 --- a/src/crypto/librepgp_kyber.rs
 +++ b/src/crypto/librepgp_kyber.rs
 @@ -10,10 +10,12 @@ use cshake::{
@@ -203,7 +203,7 @@ index 4bbc4bf..86f713a 100644
          }
  
 diff --git a/src/types/params/librepgp.rs b/src/types/params/librepgp.rs
-index 2a57721..8942578 100644
+index da0a053..5e8915d 100644
 --- a/src/types/params/librepgp.rs
 +++ b/src/types/params/librepgp.rs
 @@ -48,6 +48,28 @@ pub(crate) fn ecdh_fingerprint(fingerprint: &Fingerprint) -> &[u8] {
@@ -232,9 +232,9 @@ index 2a57721..8942578 100644
 +    Ok(())
 +}
 +
- /// Reads an octet string, with its leading zeros.
- pub(crate) fn read_sos<B: io::BufRead>(mut i: B) -> Result<Mpi> {
-     let bits = i.read_be_u16()?;
+ /// `sos` of a secret, wiped when dropped.
+ pub(crate) fn secret_sos(octets: &[u8]) -> SecretMpi {
+     SecretMpi::from_raw(octets)
 diff --git a/tests/librepgp.rs b/tests/librepgp.rs
 index 453c8a2..ad530c4 100644
 --- a/tests/librepgp.rs

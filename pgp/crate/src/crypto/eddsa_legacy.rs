@@ -31,7 +31,7 @@ impl Serialize for crate::crypto::eddsa_legacy::SecretKey {
     fn to_writer<W: std::io::Write>(&self, writer: &mut W) -> crate::errors::Result<()> {
         match self {
             Self::Ed25519(key) => key.to_writer(writer),
-            Self::Ed448(key) => librepgp::sos(key.as_bytes()).to_writer(writer),
+            Self::Ed448(key) => librepgp::secret_sos(key.as_bytes()).to_writer(writer),
             Self::Unsupported { opaque, .. } => Ok(writer.write_all(opaque)?),
         }
     }

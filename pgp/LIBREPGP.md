@@ -27,7 +27,7 @@ If time is short, read these, in this order:
 - Write GnuPG's OCB packet (tag 20) or version 6 PKESKs for these keys: mail to them is a version 3 PKESK before a SEIPD version 1 packet.
 - Implement a primitive. ML-KEM, X25519, X448, Ed448, the Brainpool curves, AES key wrap, OCB, SHA-3 and cSHAKE are the RustCrypto and dalek crates rPGP has already, but for `cshake` 0.2, which is new.
   KMAC256 is assembled here from cSHAKE256 (`kmac256`).
-  `x448` and `ed448-goldilocks` are pre-releases, the ones rPGP 0.23.0 uses.
+  `x448` and `ed448-goldilocks` are pre-releases, the ones rPGP 0.23.1 uses.
 
 ## Changes to code other keys use
 

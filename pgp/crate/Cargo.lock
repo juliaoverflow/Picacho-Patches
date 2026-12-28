@@ -1009,12 +1009,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "escape_string"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59e867569975c88fdf73833a30bd6e0978aa6ab6bd784b648fcece07450951ba"
-
-[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1570,7 +1564,7 @@ dependencies = [
 
 [[package]]
 name = "pgp"
-version = "0.23.0"
+version = "0.23.1"
 dependencies = [
  "aead",
  "aes",
@@ -1607,7 +1601,6 @@ dependencies = [
  "ed25519-dalek",
  "ed448-goldilocks",
  "elliptic-curve",
- "escape_string",
  "flate2",
  "getrandom",
  "glob",

@@ -29,9 +29,9 @@ patched here.
 | [imap-codec](imap-codec) 2.0.0-alpha.10 | Gmail FETCH items; OBJECTID's EMAILID, THREADID and STATUS MAILBOXID; PREVIEW and SAVEDATE; FETCH ANNOTATION; STATUS APPENDLIMIT; LIST-EXTENDED data after the name; UIDONLY's UIDFETCH; BINARY's origin |
 | [imap-next](imap-next) 0.3.4 | Commands encoded by the caller; a literal refused with NO ends its command; each response's bytes as received |
 | [imap-types](imap-types) 2.0.0-alpha.8 | The types for imap-codec's patches: Gmail FETCH items, object ids, PREVIEW, SAVEDATE, ANNOTATION, STATUS APPENDLIMIT, BINARY's origin |
-| [mail-auth](mail-auth) 0.17.3 | Authentication-Results entries for methods the crate doesn't build (Picacho Server's `bimi`), also in ARC seals |
+| [mail-auth](mail-auth) 0.17.5 | Authentication-Results entries for methods the crate doesn't build (Picacho Server's `bimi`), also in ARC seals |
 | [native-tls](native-tls) 0.2.18 | The negotiated TLS version and cipher suite (`negotiated_protocol`, `negotiated_cipher`); the peer's certificate chain; Encrypted ClientHello with OpenSSL 4 (RFC 9849); the tls-exporter channel binding (RFC 9266) |
-| [pgp](pgp) 0.23.0 | RSA secret keys of sizes such as 2080, 3073 or 4064 bits written so they open again (rpgp#987); Curve25519 secrets with leading zeros; Ed25519 keys from GnuPG whose secret starts with zeros; LibrePGP, GnuPG's OpenPGP: version 5 keys and signatures, Kyber, and messages to them |
+| [pgp](pgp) 0.23.1 | Curve25519 secrets with leading zeros; Ed25519 keys from GnuPG whose secret starts with zeros; LibrePGP, GnuPG's OpenPGP: version 5 keys and signatures, Kyber, and messages to them |
 | [reqwest](reqwest) 0.13.5 | The negotiated TLS version and cipher suite in `TlsInfo` with native-tls; Extended CONNECT (RFC 8441) and blocking upgrades; connector layers can connect again; HTTP/3 with TLS settings for each connection, used where the client's owner chooses, also through SOCKS5 proxies |
 | [schannel](schannel) 0.1.31 | The negotiated protocol and cipher suite, for native-tls |
 | [stylo_derive](stylo_derive) 0.26.0 | ToCss explicit error type |

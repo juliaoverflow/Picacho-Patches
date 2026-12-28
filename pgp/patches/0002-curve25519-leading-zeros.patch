@@ -1,7 +1,7 @@
 Curve25519Legacy ECDH secrets whose scalar ends in zero octets (an unclamped key) are read and written with the MPI's leading zeros left out.
 
 diff --git a/src/crypto/ecdh.rs b/src/crypto/ecdh.rs
-index 73f02c9..716bbd0 100644
+index 0605091..99603c7 100644
 --- a/src/crypto/ecdh.rs
 +++ b/src/crypto/ecdh.rs
 @@ -60,8 +60,8 @@ impl Curve25519Legacy {
@@ -19,12 +19,12 @@ index 73f02c9..716bbd0 100644
  
                  // create scalar and reverse to little endian
                  // https://www.rfc-editor.org/rfc/rfc9580.html#name-curve25519legacy-ecdh-secre
--                Mpi::from_raw(bytes.to_vec().into())
-+                Mpi::from_slice(&bytes)
+-                SecretMpi::from_raw(&bytes)
++                SecretMpi::from_slice(&bytes)
              }
-             Self::P256 { secret, .. } => Mpi::from_slice(&secret.to_bytes()),
-             Self::P384 { secret, .. } => Mpi::from_slice(&secret.to_bytes()),
-@@ -803,6 +803,25 @@ mod tests {
+             Self::P256 { secret, .. } => SecretMpi::from_slice(&secret.to_bytes()),
+             Self::P384 { secret, .. } => SecretMpi::from_slice(&secret.to_bytes()),
+@@ -804,6 +804,25 @@ mod tests {
          assert!(encrypt(&mut rng, &params, &[0u8; 20], &[0u8; 16]).is_err());
      }
  
@@ -42,7 +42,7 @@ index 73f02c9..716bbd0 100644
 +            let mut expected = vec![0, (8 * (32 - zeros) - 5) as u8];
 +            expected.resize(2 + 32 - zeros, 7);
 +            assert_eq!(bytes, expected);
-+            let mpi = Mpi::try_from_reader(&mut &bytes[..]).unwrap();
++            let mpi = SecretMpi::try_from_reader(&mut &bytes[..]).unwrap();
 +            assert_eq!(SecretKey::try_from_mpi(&params, mpi).unwrap(), key);
 +        }
 +    }

@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.89"
 name = "pgp"
-version = "0.23.0"
+version = "0.23.1"
 authors = ["dignifiedquire <dignifiedquire@gmail.com>"]
 build = false
 exclude = ["tests/tests/*"]
@@ -146,8 +146,8 @@ name = "rfc9580"
 path = "tests/rfc9580.rs"
 
 [[test]]
-name = "rsa_uneven_primes"
-path = "tests/rsa_uneven_primes.rs"
+name = "rsa_wrong_key"
+path = "tests/rsa_wrong_key.rs"
 
 [[test]]
 name = "security"
@@ -370,7 +370,10 @@ version = "0.4.22"
 
 [dependencies.md-5]
 version = "0.11"
-features = ["oid"]
+features = [
+    "oid",
+    "zeroize",
+]
 
 [dependencies.memchr]
 version = "2.8"
@@ -429,7 +432,10 @@ version = "0.1.8"
 
 [dependencies.ripemd]
 version = "0.2"
-features = ["oid"]
+features = [
+    "oid",
+    "zeroize",
+]
 
 [dependencies.rsa]
 version = "0.10"
@@ -438,7 +444,10 @@ default-features = false
 
 [dependencies.sha1]
 version = "0.11"
-features = ["oid"]
+features = [
+    "oid",
+    "zeroize",
+]
 
 [dependencies.sha1-checked]
 version = "=0.11.0-rc.0"
@@ -446,11 +455,17 @@ features = ["zeroize"]
 
 [dependencies.sha2]
 version = "0.11"
-features = ["oid"]
+features = [
+    "oid",
+    "zeroize",
+]
 
 [dependencies.sha3]
 version = "0.12"
-features = ["oid"]
+features = [
+    "oid",
+    "zeroize",
+]
 
 [dependencies.signature]
 version = "3"
@@ -497,9 +512,6 @@ features = ["zeroize_derive"]
 [dev-dependencies.criterion]
 version = "0.8"
 features = ["html_reports"]
-
-[dev-dependencies.escape_string]
-version = "0.1.2"
 
 [dev-dependencies.glob]
 version = "0.3"

@@ -22,7 +22,7 @@ use crate::{
     types::{
         EcdhKdfType, EcdhPublicParams, EcdhPublicParamsCurve, EddsaLegacyPublicParams,
         EncryptedSecretParams, Fingerprint, KeyDetails, KeyVersion, Mpi, PlainSecretParams,
-        PublicParams, S2kParams, S2kUsage, SecretParams, StringToKey, Tag, pad_key,
+        PublicParams, S2kParams, S2kUsage, SecretMpi, SecretParams, StringToKey, Tag, pad_key,
     },
 };
 
@@ -68,6 +68,11 @@ pub(crate) fn check_ecdh_kdf(params: &EcdhPublicParams) -> Result<()> {
         "unsupported KDF or KEK of a version 5 key"
     );
     Ok(())
+}
+
+/// `sos` of a secret, wiped when dropped.
+pub(crate) fn secret_sos(octets: &[u8]) -> SecretMpi {
+    SecretMpi::from_raw(octets)
 }
 
 /// Reads an octet string, with its leading zeros.
@@ -256,7 +261,7 @@ fn read_v5_plain(
             curve_params: EcdhPublicParamsCurve::Curve25519 { .. },
             ..
         }) => {
-            let secret = Mpi::try_from_reader(&mut data)?;
+            let secret = SecretMpi::try_from_reader(&mut data)?;
             PlainSecretParams::ECDH(ecdh::SecretKey::Curve25519Legacy(
                 ecdh::Curve25519Legacy::try_from_bytes_rev(secret.as_ref())?,
             ))
@@ -265,11 +270,13 @@ fn read_v5_plain(
             curve_params: EcdhPublicParamsCurve::X448 { .. },
             ..
         }) => {
-            let secret = Zeroizing::new(pad_key::<56>(Mpi::try_from_reader(&mut data)?.as_ref())?);
+            let secret = SecretMpi::try_from_reader(&mut data)?;
+            let secret = Zeroizing::new(pad_key::<56>(secret.as_ref())?);
             PlainSecretParams::ECDH(ecdh::SecretKey::X448(secret))
         }
         PublicParams::EdDSALegacy(EddsaLegacyPublicParams::Ed448 { .. }) => {
-            let secret = Zeroizing::new(pad_key::<57>(Mpi::try_from_reader(&mut data)?.as_ref())?);
+            let secret = SecretMpi::try_from_reader(&mut data)?;
+            let secret = Zeroizing::new(pad_key::<57>(secret.as_ref())?);
             PlainSecretParams::EdDSALegacy(eddsa_legacy::SecretKey::Ed448(
                 crate::crypto::ed448::SecretKey::try_from_bytes(*secret)?,
             ))
@@ -301,10 +308,10 @@ fn v5_plain(params: &PlainSecretParams) -> Result<Zeroizing<Vec<u8>>> {
     let mut out = Zeroizing::new(Vec::new());
     match params {
         PlainSecretParams::EdDSALegacy(eddsa_legacy::SecretKey::Ed25519(key)) => {
-            sos(key.as_bytes()).to_writer(&mut *out)?;
+            secret_sos(key.as_bytes()).to_writer(&mut *out)?;
         }
         PlainSecretParams::ECDH(ecdh::SecretKey::Curve25519Legacy(key)) => {
-            sos(&Zeroizing::new(key.to_bytes_rev())[..]).to_writer(&mut *out)?;
+            secret_sos(&Zeroizing::new(key.to_bytes_rev())[..]).to_writer(&mut *out)?;
         }
         params => params.to_writer(&mut *out, KeyVersion::V5)?,
     }

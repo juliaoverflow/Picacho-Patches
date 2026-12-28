@@ -1,7 +1,7 @@
 LibrePGP: version 5 keys, public and secret, and the signatures over them (draft-koch-librepgp-05)
 
 diff --git a/Cargo.toml b/Cargo.toml
-index 56f550a..b3cf349 100644
+index 5a6a98d..572954a 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -120,6 +120,10 @@ path = "tests/key_test.rs"
@@ -43,12 +43,12 @@ index 0055918..d4755b0 100644
                      "Illegal secret subkey {:?} in v4 key",
                      sub.version()
 diff --git a/src/crypto/ecdh.rs b/src/crypto/ecdh.rs
-index 716bbd0..e73e9dd 100644
+index 99603c7..02452f6 100644
 --- a/src/crypto/ecdh.rs
 +++ b/src/crypto/ecdh.rs
 @@ -17,7 +17,7 @@ use crate::{
      types::{
-         EcdhPublicParams, Mpi, PkeskBytes,
+         EcdhPublicParams, Mpi, PkeskBytes, SecretMpi,
          ecdh::{EcdhKdfType, EcdhPublicParamsCurve},
 -        pad_key,
 +        librepgp, pad_key,
@@ -79,7 +79,7 @@ index 716bbd0..e73e9dd 100644
                      "Can't transform ecdh::SecretKey ({:?}) into EcdhPublicParams",
 @@ -214,7 +222,8 @@ impl SecretKey {
  
-     pub(crate) fn try_from_mpi(pub_params: &EcdhPublicParams, d: Mpi) -> Result<Self> {
+     pub(crate) fn try_from_mpi(pub_params: &EcdhPublicParams, d: SecretMpi) -> Result<Self> {
          match &pub_params.curve_params {
 -            EcdhPublicParamsCurve::Curve25519Legacy { .. } => {
 +            EcdhPublicParamsCurve::Curve25519Legacy { .. }
@@ -96,11 +96,11 @@ index 716bbd0..e73e9dd 100644
                  let curve = pub_params.curve_params.curve();
                  let mpi_data = BytesMut::from(d.as_ref());
 @@ -281,6 +291,7 @@ impl SecretKey {
-             Self::P521 { secret, .. } => Mpi::from_slice(&secret.to_bytes()),
-             Self::BrainpoolP256 { secret, .. } => Mpi::from_slice(&secret.to_bytes()),
-             Self::BrainpoolP384 { secret, .. } => Mpi::from_slice(&secret.to_bytes()),
-+            Self::X448(secret) => librepgp::sos(&**secret),
-             Self::Unsupported { mpi_data, .. } => Mpi::from_raw(mpi_data.clone().into()),
+             Self::P521 { secret, .. } => SecretMpi::from_slice(&secret.to_bytes()),
+             Self::BrainpoolP256 { secret, .. } => SecretMpi::from_slice(&secret.to_bytes()),
+             Self::BrainpoolP384 { secret, .. } => SecretMpi::from_slice(&secret.to_bytes()),
++            Self::X448(secret) => librepgp::secret_sos(&**secret),
+             Self::Unsupported { mpi_data, .. } => SecretMpi::from_raw(mpi_data),
          }
      }
 @@ -293,6 +304,7 @@ impl SecretKey {
@@ -128,7 +128,7 @@ index 716bbd0..e73e9dd 100644
                  bail!("unsupported ECDH curve {:?}", curve);
              }
 diff --git a/src/crypto/eddsa_legacy.rs b/src/crypto/eddsa_legacy.rs
-index 9609dca..b059d3d 100644
+index 9609dca..a136327 100644
 --- a/src/crypto/eddsa_legacy.rs
 +++ b/src/crypto/eddsa_legacy.rs
 @@ -5,13 +5,17 @@ use crate::{
@@ -154,7 +154,7 @@ index 9609dca..b059d3d 100644
      fn to_writer<W: std::io::Write>(&self, writer: &mut W) -> crate::errors::Result<()> {
          match self {
              Self::Ed25519(key) => key.to_writer(writer),
-+            Self::Ed448(key) => librepgp::sos(key.as_bytes()).to_writer(writer),
++            Self::Ed448(key) => librepgp::secret_sos(key.as_bytes()).to_writer(writer),
              Self::Unsupported { opaque, .. } => Ok(writer.write_all(opaque)?),
          }
      }
@@ -344,7 +344,7 @@ index 2b7e6fc..9386267 100644
          }
      };
 diff --git a/src/packet/secret_key_parser.rs b/src/packet/secret_key_parser.rs
-index e8159ec..8c07b54 100644
+index 10a6e05..5841d31 100644
 --- a/src/packet/secret_key_parser.rs
 +++ b/src/packet/secret_key_parser.rs
 @@ -6,7 +6,7 @@ use crate::{
@@ -356,7 +356,7 @@ index e8159ec..8c07b54 100644
  };
  
  /// Parse the whole private key, both public and private fields.
-@@ -54,6 +54,14 @@ fn private_key_parser_v4_v6<B: BufRead>(
+@@ -53,6 +53,14 @@ fn private_key_parser_v4_v6<B: BufRead>(
  
      let alg = i.read_u8().map(PublicKeyAlgorithm::from)?;
  
@@ -364,14 +364,14 @@ index e8159ec..8c07b54 100644
 +        let len = i.read_be_u32()?;
 +        let data = i.take_bytes(len.try_into()?)?;
 +        let public = librepgp::read_v5_public(alg, &data)?;
-+        let secret = SecretParams::from_slice(&i.rest()?, *key_ver, alg, &public)?;
++        let secret = SecretParams::from_slice(&i.rest_zeroizing()?, *key_ver, alg, &public)?;
 +        return Ok((*key_ver, alg, created_at, None, public, secret));
 +    }
 +
      let pub_len = if *key_ver == KeyVersion::V6 {
          // "scalar octet count for the following public key material" -> pass on for checking
          let pub_len = i.read_be_u32()?;
-@@ -102,8 +110,8 @@ pub(crate) fn parse<B: BufRead>(
+@@ -101,8 +109,8 @@ pub(crate) fn parse<B: BufRead>(
      let key_ver = i.read_u8().map(KeyVersion::from)?;
      let key = match key_ver {
          KeyVersion::V2 | KeyVersion::V3 => private_key_parser_v2_v3(&key_ver, i)?,
@@ -755,20 +755,36 @@ index 7e9ca87..a06933d 100644
      }
  
 diff --git a/src/types/mpi.rs b/src/types/mpi.rs
-index 162e640..f815a2e 100644
+index 63f4faa..3af91a7 100644
 --- a/src/types/mpi.rs
 +++ b/src/types/mpi.rs
-@@ -27,7 +27,8 @@ impl Mpi {
-     /// Wraps the given bytes as an MPI, must be normalized before
-     /// Avoid if possible.
-     ///
--    /// Only used internally to handle reversed Curve 25519 "Mpis".
-+    /// Only used internally to handle reversed Curve 25519 "Mpis", and LibrePGP's octet strings,
-+    /// which keep their leading zeros and count them (see `bit_size`).
-     pub(crate) fn from_raw(bytes: Bytes) -> Self {
-         Mpi(bytes)
+@@ -24,6 +24,15 @@ const MAX_EXTERN_MPI_BITS: u16 = 16384;
+ pub struct Mpi(#[debug("{}", hex::encode(_0))] Bytes);
+ 
+ impl Mpi {
++    /// Wraps the given bytes as an MPI, must be normalized before
++    /// Avoid if possible.
++    ///
++    /// Only used internally to handle LibrePGP's octet strings, which keep their leading zeros and
++    /// count them (see `bit_size`).
++    pub(crate) fn from_raw(bytes: Bytes) -> Self {
++        Mpi(bytes)
++    }
++
+     pub fn len(&self) -> usize {
+         self.0.len()
      }
-@@ -77,6 +78,7 @@ impl Mpi {
+@@ -94,7 +103,8 @@ impl SecretMpi {
+ 
+     /// Wraps the given bytes as an MPI, without normalizing them.
+     ///
+-    /// Only used to handle reversed Curve25519 "MPIs" and opaque secrets.
++    /// Only used to handle LibrePGP's octet strings, which keep their leading zeros, and opaque
++    /// secrets.
+     pub(crate) fn from_raw(raw: &[u8]) -> Self {
+         Self(Zeroizing::new(raw.to_vec()))
+     }
+@@ -130,6 +140,7 @@ impl From<&BoxedUint> for SecretMpi {
  #[inline]
  fn bit_size(val: &[u8]) -> usize {
      match val.first() {
@@ -776,6 +792,16 @@ index 162e640..f815a2e 100644
          Some(first) => (val.len() * 8) - first.leading_zeros() as usize,
          None => 0,
      }
+diff --git a/src/types/params.rs b/src/types/params.rs
+index fd2ada2..3e649d1 100644
+--- a/src/types/params.rs
++++ b/src/types/params.rs
+@@ -1,4 +1,5 @@
+ mod encrypted_secret;
++pub(crate) mod librepgp;
+ mod plain_secret;
+ mod public;
+ mod secret;
 diff --git a/src/types/params/encrypted_secret.rs b/src/types/params/encrypted_secret.rs
 index 37626f3..e660547 100644
 --- a/src/types/params/encrypted_secret.rs
@@ -791,12 +817,12 @@ index 37626f3..e660547 100644
          // We're willing to unlock.
  
          let alg = pub_key.algorithm();
-diff --git b/src/types/params/librepgp.rs b/src/types/params/librepgp.rs
+diff --git a/src/types/params/librepgp.rs b/src/types/params/librepgp.rs
 new file mode 100644
-index 0000000..c37a2ac
+index 0000000..39493f7
 --- /dev/null
 +++ b/src/types/params/librepgp.rs
-@@ -0,0 +1,356 @@
+@@ -0,0 +1,363 @@
 +//! What LibrePGP's version 5 key packets have that RFC 9580's don't
 +//! (draft-koch-librepgp-05, sections 5.5.2, 5.5.3 and 5.6): the short OIDs of
 +//! X25519, X448 and Ed448, octet strings that keep their leading zeros, and
@@ -821,7 +847,7 @@ index 0000000..c37a2ac
 +    types::{
 +        EcdhKdfType, EcdhPublicParams, EcdhPublicParamsCurve, EddsaLegacyPublicParams,
 +        EncryptedSecretParams, KeyDetails, KeyVersion, Mpi, PlainSecretParams, PublicParams,
-+        S2kParams, S2kUsage, SecretParams, StringToKey, Tag, pad_key,
++        S2kParams, S2kUsage, SecretMpi, SecretParams, StringToKey, Tag, pad_key,
 +    },
 +};
 +
@@ -836,6 +862,11 @@ index 0000000..c37a2ac
 +/// `octets` as a "Strange Octet String": an MPI that keeps its leading zeros.
 +pub(crate) fn sos(octets: &[u8]) -> Mpi {
 +    Mpi::from_raw(Bytes::copy_from_slice(octets))
++}
++
++/// `sos` of a secret, wiped when dropped.
++pub(crate) fn secret_sos(octets: &[u8]) -> SecretMpi {
++    SecretMpi::from_raw(octets)
 +}
 +
 +/// Reads an octet string, with its leading zeros.
@@ -997,7 +1028,7 @@ index 0000000..c37a2ac
 +            curve_params: EcdhPublicParamsCurve::Curve25519 { .. },
 +            ..
 +        }) => {
-+            let secret = Mpi::try_from_reader(&mut data)?;
++            let secret = SecretMpi::try_from_reader(&mut data)?;
 +            PlainSecretParams::ECDH(ecdh::SecretKey::Curve25519Legacy(
 +                ecdh::Curve25519Legacy::try_from_bytes_rev(secret.as_ref())?,
 +            ))
@@ -1006,11 +1037,13 @@ index 0000000..c37a2ac
 +            curve_params: EcdhPublicParamsCurve::X448 { .. },
 +            ..
 +        }) => {
-+            let secret = Zeroizing::new(pad_key::<56>(Mpi::try_from_reader(&mut data)?.as_ref())?);
++            let secret = SecretMpi::try_from_reader(&mut data)?;
++            let secret = Zeroizing::new(pad_key::<56>(secret.as_ref())?);
 +            PlainSecretParams::ECDH(ecdh::SecretKey::X448(secret))
 +        }
 +        PublicParams::EdDSALegacy(EddsaLegacyPublicParams::Ed448 { .. }) => {
-+            let secret = Zeroizing::new(pad_key::<57>(Mpi::try_from_reader(&mut data)?.as_ref())?);
++            let secret = SecretMpi::try_from_reader(&mut data)?;
++            let secret = Zeroizing::new(pad_key::<57>(secret.as_ref())?);
 +            PlainSecretParams::EdDSALegacy(eddsa_legacy::SecretKey::Ed448(
 +                crate::crypto::ed448::SecretKey::try_from_bytes(*secret)?,
 +            ))
@@ -1036,10 +1069,10 @@ index 0000000..c37a2ac
 +    let mut out = Zeroizing::new(Vec::new());
 +    match params {
 +        PlainSecretParams::EdDSALegacy(eddsa_legacy::SecretKey::Ed25519(key)) => {
-+            sos(key.as_bytes()).to_writer(&mut *out)?;
++            secret_sos(key.as_bytes()).to_writer(&mut *out)?;
 +        }
 +        PlainSecretParams::ECDH(ecdh::SecretKey::Curve25519Legacy(key)) => {
-+            sos(&Zeroizing::new(key.to_bytes_rev())[..]).to_writer(&mut *out)?;
++            secret_sos(&Zeroizing::new(key.to_bytes_rev())[..]).to_writer(&mut *out)?;
 +        }
 +        params => params.to_writer(&mut *out, KeyVersion::V5)?,
 +    }
@@ -1298,416 +1331,7 @@ index 48f141f..2133d37 100644
          match self {
              SecretParams::Plain(k) => {
                  let mut sum = 1; // s2k usage unprotected
-diff --git a/src/types/params.rs b/src/types/params.rs
-index fd2ada2..3e649d1 100644
---- a/src/types/params.rs
-+++ b/src/types/params.rs
-@@ -1,4 +1,5 @@
- mod encrypted_secret;
-+pub(crate) mod librepgp;
- mod plain_secret;
- mod public;
- mod secret;
-diff --git b/tests/librepgp/vera-ocb.sec.asc b/tests/librepgp/vera-ocb.sec.asc
-new file mode 100644
-index 0000000..e5a3853
---- /dev/null
-+++ b/tests/librepgp/vera-ocb.sec.asc
-@@ -0,0 +1,24 @@
-+-----BEGIN PGP PRIVATE KEY BLOCK-----
-+
-+lQCMBWlbp8AWAAAALQkrBgEEAdpHDwEBB0DoWOTeWd7cRPuXEMR6FJxXs9XvZjQQ
-+J3R8UWyMIkDWpf0dCQIDCFNurM6XjTIGYOV80+76MaBUWRdJHHXS2QAAAAAyn1jp
-+ZarL52Kkc5dkbnJN3DYB1GQM28n2T0n8UmjhbjA9YgrytwpLhRLQWNBGQwjKgtm1
-+ABdWZXJhIDx2ZXJhQGV4YW1wbGUub3JnPokAlQUTFgoARyIhBXeN92lan4qpkB76
-+isXNR0bpnwMXuMTALqIIWpme6OQVBQJpW6fAAhsDBQsJCAcCAiICBhUKCQgLAgQW
-+AgMBAh4HAheAAACcsAEAzcJK37qF0+T5jTEs2dA0BQ66+cEokw9RQdHPTkE/2S0B
-+ANMjX+kH/YBsBgWDzhNz2LqeVjZLUkbUgRoULKTBJroGnQCRBWlbp8ASAAAAMgor
-+BgEEAZdVAQUBAQdA8rbe7oX/V4yySXCF5vd25RIpdJ0tEFMd5uXRmWuF8hcDAQgH
-+/R0JAgMI+rXBAlAshFtgFFiYi1NgcaXnyj9j1a7oAAAAADLua9hCu01zCGFVEYmh
-+xF5eMkYi55+WitOL2wAQsn6SjyHtm7BnL9kitVdf8xbd646CgYkAegUYFgoALCIh
-+BXeN92lan4qpkB76isXNR0bpnwMXuMTALqIIWpme6OQVBQJpW6fAAhsMAAC3tgEA
-+n1CFONvGXuJ3ukoYnG2F2ewjV0u8nYsI3t/464GiJe8BAIJP8ysLP+KNqXnt8MVD
-+3WtksG+uHjvFWYuiNM8y+HkOnQCMBWlbp8AWAAAALQkrBgEEAdpHDwEBB0BnvuZx
-+khczQshQMNVHbDnU8Ynq7NBPEY9Xlj6yOvGX6P0dCQIDCNA8QuCpUTdyYNn4UCnm
-+xXW4Qmo9ztTcdAAAAAAyJeYKzekGalMHdaPT1hVWVhoHjbUVLc+M2plMs8fOyrTV
-+VzvYhPIZ6STJBH0y8WHGlv2JAPMFGBYKACwiIQV3jfdpWp+KqZAe+orFzUdG6Z8D
-+F7jEwC6iCFqZnujkFQUCaVunwAIbAgB5eCAFGRYKACkiIQUdnp1zqtD5vEjJHnwH
-+oG1PsGUphCYvC4bhR25/8QODygUCaVunwAAAPoAA/1QTATQCdm/0tYm8Im5gqsVc
-+vVUhtGiX4aqlw2CYFHivAQDSdD3tlSLYRbB09T4GEdXRPHq6oS5yONs//2+PfMzr
-+BZHIAQDECkAeogt1o9dqoELaHB4V65Sev0pZaV6/Swh7izsULwD9HNxcKIRl8e/+
-+mAhkKQXdU0/NyoIYlyhMs4+n2P54hwA=
-+-----END PGP PRIVATE KEY BLOCK-----
-diff --git b/tests/librepgp/vera.pub.asc b/tests/librepgp/vera.pub.asc
-new file mode 100644
-index 0000000..84be36f
---- /dev/null
-+++ b/tests/librepgp/vera.pub.asc
-@@ -0,0 +1,20 @@
-+-----BEGIN PGP PUBLIC KEY BLOCK-----
-+
-+mDcFaVunwBYAAAAtCSsGAQQB2kcPAQEHQOhY5N5Z3txE+5cQxHoUnFez1e9mNBAn
-+dHxRbIwiQNaltBdWZXJhIDx2ZXJhQGV4YW1wbGUub3JnPoiVBRMWCgBHIiEFd433
-+aVqfiqmQHvqKxc1HRumfAxe4xMAuoghamZ7o5BUFAmlbp8ACGwMFCwkIBwICIgIG
-+FQoJCAsCBBYCAwECHgcCF4AAAJywAQDNwkrfuoXT5PmNMSzZ0DQFDrr5wSiTD1FB
-+0c9OQT/ZLQEA0yNf6Qf9gGwGBYPOE3PYup5WNktSRtSBGhQspMEmuga4PAVpW6fA
-+EgAAADIKKwYBBAGXVQEFAQEHQPK23u6F/1eMsklwheb3duUSKXSdLRBTHebl0Zlr
-+hfIXAwEIB4h6BRgWCgAsIiEFd433aVqfiqmQHvqKxc1HRumfAxe4xMAuoghamZ7o
-+5BUFAmlbp8ACGwwAALe2AQCfUIU428Ze4ne6ShicbYXZ7CNXS7ydiwje3/jrgaIl
-+7wEAgk/zKws/4o2pee3wxUPda2Swb64eO8VZi6I0zzL4eQ64NwVpW6fAFgAAAC0J
-+KwYBBAHaRw8BAQdAZ77mcZIXM0LIUDDVR2w51PGJ6uzQTxGPV5Y+sjrxl+iI8wUY
-+FgoALCIhBXeN92lan4qpkB76isXNR0bpnwMXuMTALqIIWpme6OQVBQJpW6fAAhsC
-+AHl4IAUZFgoAKSIhBR2enXOq0Pm8SMkefAegbU+wZSmEJi8LhuFHbn/xA4PKBQJp
-+W6fAAAA+gAD/VBMBNAJ2b/S1ibwibmCqxVy9VSG0aJfhqqXDYJgUeK8BANJ0Pe2V
-+IthFsHT1PgYR1dE8erqhLnI42z//b498zOsFkcgBAMQKQB6iC3Wj12qgQtocHhXr
-+lJ6/SllpXr9LCHuLOxQvAP0c3FwohGXx7/6YCGQpBd1TT83KghiXKEyzj6fY/niH
-+AA==
-+=lo30
-+-----END PGP PUBLIC KEY BLOCK-----
-diff --git b/tests/librepgp/vera.sec.asc b/tests/librepgp/vera.sec.asc
-new file mode 100644
-index 0000000..15342c5
---- /dev/null
-+++ b/tests/librepgp/vera.sec.asc
-@@ -0,0 +1,22 @@
-+-----BEGIN PGP PRIVATE KEY BLOCK-----
-+
-+lGEFaVunwBYAAAAtCSsGAQQB2kcPAQEHQOhY5N5Z3txE+5cQxHoUnFez1e9mNBAn
-+dHxRbIwiQNalAAAAAAAiAP0Qk7+0BUnyM7uV53RWwQ8pfi7+mASlOBZXKvjiVeAQ
-+vBAVtBdWZXJhIDx2ZXJhQGV4YW1wbGUub3JnPoiVBRMWCgBHIiEFd433aVqfiqmQ
-+HvqKxc1HRumfAxe4xMAuoghamZ7o5BUFAmlbp8ACGwMFCwkIBwICIgIGFQoJCAsC
-+BBYCAwECHgcCF4AAAJywAQDNwkrfuoXT5PmNMSzZ0DQFDrr5wSiTD1FB0c9OQT/Z
-+LQEA0yNf6Qf9gGwGBYPOE3PYup5WNktSRtSBGhQspMEmugacZgVpW6fAEgAAADIK
-+KwYBBAGXVQEFAQEHQPK23u6F/1eMsklwheb3duUSKXSdLRBTHebl0ZlrhfIXAwEI
-+BwAAAAAAIgD/ZkkHj1TZBQaFXJ7ctn2nv33NJg0O7Iek8CLo+lskwegRLoh6BRgW
-+CgAsIiEFd433aVqfiqmQHvqKxc1HRumfAxe4xMAuoghamZ7o5BUFAmlbp8ACGwwA
-+ALe2AQCfUIU428Ze4ne6ShicbYXZ7CNXS7ydiwje3/jrgaIl7wEAgk/zKws/4o2p
-+ee3wxUPda2Swb64eO8VZi6I0zzL4eQ6cYQVpW6fAFgAAAC0JKwYBBAHaRw8BAQdA
-+Z77mcZIXM0LIUDDVR2w51PGJ6uzQTxGPV5Y+sjrxl+gAAAAAACIA/AjkdveKqqEc
-+8tFXl/DPJyIXHOiuoBNEvu4Iw0XCbGZ2EYWI8wUYFgoALCIhBXeN92lan4qpkB76
-+isXNR0bpnwMXuMTALqIIWpme6OQVBQJpW6fAAhsCAHl4IAUZFgoAKSIhBR2enXOq
-+0Pm8SMkefAegbU+wZSmEJi8LhuFHbn/xA4PKBQJpW6fAAAA+gAD/VBMBNAJ2b/S1
-+ibwibmCqxVy9VSG0aJfhqqXDYJgUeK8BANJ0Pe2VIthFsHT1PgYR1dE8erqhLnI4
-+2z//b498zOsFkcgBAMQKQB6iC3Wj12qgQtocHhXrlJ6/SllpXr9LCHuLOxQvAP0c
-+3FwohGXx7/6YCGQpBd1TT83KghiXKEyzj6fY/niHAA==
-+=wRB6
-+-----END PGP PRIVATE KEY BLOCK-----
-diff --git b/tests/librepgp/walt.pub.asc b/tests/librepgp/walt.pub.asc
-new file mode 100644
-index 0000000..837d0a6
---- /dev/null
-+++ b/tests/librepgp/walt.pub.asc
-@@ -0,0 +1,17 @@
-+-----BEGIN PGP PUBLIC KEY BLOCK-----
-+
-+mEkFaVunwBYAAAA/AytlcQHGIFcwO9kSH1LcnCLe9z5Xz36L32+tgyb45IjbD/r6
-+qal6SDrYYV12vOQkH6WXWbWZa90WnUJzT9GAtBdXYWx0IDx3YWx0QGV4YW1wbGUu
-+b3JnPojjBRMWCgBjIiEFrCbsZkcQeRFHn+SbM25QB3oWqGUhK+bGXnoyxvxbTzEF
-+Amlbp8AbFIAAAAAABAAObWFudTIsMi41KzEuMTIsMiwyAhsDBQsJCAcCAiICBhUK
-+CQgLAgQWAgMBAh4HAheAAADoCwHInEL8aVhxscSt8zyBhEA8DGywX17vOH84if9E
-+Qz3jyYcHFtbm8OUBN5Jf2JDkWNQF8k50vDNPU5SAAcdnC/dGwAgSo8vcHZGmzO+P
-+tR+Dq7NJKg0L1pxXGayfwmZPQkOr/SWmnh0o3Bgq2RVnC7cAVbV+IgC4TAVpW6fA
-+EgAAAEIDK2VvAb9Pk0Cvq/bbCqn7NrYHGTETYrk/0fOFn4FCE/vOfw2pA/nQI0HM
-+X92Pb3VoYveOxrGnmtClPE+aGgMBCgmIyAUYFgoASCIhBawm7GZHEHkRR5/kmzNu
-+UAd6FqhlISvmxl56Msb8W08xBQJpW6fAGxSAAAAAAAQADm1hbnUyLDIuNSsxLjEy
-+LDIsMgIbDAAAKfEBxiH4tny6gbY0+f5YPwor9V8zppgnA1Z4peWUCfLBEpU/k4NU
-+4u5nwKjG/ifyEfRL6E+sP/c9sjhsgAHIhIBcxkaXETIAGp5wizHzvH2qqBdsVua4
-+Fk4701VU7d5d8bAvb18U27rQcmHL76K1XNlF01+m2zoA
-+=CU9r
-+-----END PGP PUBLIC KEY BLOCK-----
-diff --git b/tests/librepgp/walt.sec.asc b/tests/librepgp/walt.sec.asc
-new file mode 100644
-index 0000000..8177fc1
---- /dev/null
-+++ b/tests/librepgp/walt.sec.asc
-@@ -0,0 +1,22 @@
-+-----BEGIN PGP PRIVATE KEY BLOCK-----
-+
-+lLoFaVunwBYAAAA/AytlcQHGIFcwO9kSH1LcnCLe9z5Xz36L32+tgyb45IjbD/r6
-+qal6SDrYYV12vOQkH6WXWbWZa90WnUJzT9GA/hwHAwJkJyUEV9ykeP8axtaOx8fE
-+vGQQgJ4KfpZ7AAAATxrKbObdQ66P2zaakgKN+23L6jKCcs+UxTP8+P8tg/Ak2bK+
-+BpMoNiqnuHh1KaxkiMAxV2HvgjzD5tOzvPrtU8bibwicqwdIXARRKk0JEyG0F1dh
-+bHQgPHdhbHRAZXhhbXBsZS5vcmc+iOMFExYKAGMiIQWsJuxmRxB5EUef5JszblAH
-+ehaoZSEr5sZeejLG/FtPMQUCaVunwBsUgAAAAAAEAA5tYW51MiwyLjUrMS4xMiwy
-+LDICGwMFCwkIBwICIgIGFQoJCAsCBBYCAwECHgcCF4AAAOgLAcicQvxpWHGxxK3z
-+PIGEQDwMbLBfXu84fziJ/0RDPePJhwcW1ubw5QE3kl/YkORY1AXyTnS8M09TlIAB
-+x2cL90bACBKjy9wdkabM74+1H4Ors0kqDQvWnFcZrJ/CZk9CQ6v9JaaeHSjcGCrZ
-+FWcLtwBVtX4iAJy8BWlbp8ASAAAAQgMrZW8Bv0+TQK+r9tsKqfs2tgcZMRNiuT/R
-+84WfgUIT+85/DakD+dAjQcxf3Y9vdWhi947Gsaea0KU8T5oaAwEKCf4cBwMCWFqQ
-+kaFtWDn/7qXgd3mcw0BzCUml1fOL8gAAAE5MrJ7zIcT89GhKNF2TZsTN57t8qjy+
-++8DZjZHV5oJ9S8cQIYWYQpkSLhwDJVNbID+beWux/VrZ5pC+nlxwjlnvur6uf1uu
-+Ty9bqcUTgBCIyAUYFgoASCIhBawm7GZHEHkRR5/kmzNuUAd6FqhlISvmxl56Msb8
-+W08xBQJpW6fAGxSAAAAAAAQADm1hbnUyLDIuNSsxLjEyLDIsMgIbDAAAKfEBxiH4
-+tny6gbY0+f5YPwor9V8zppgnA1Z4peWUCfLBEpU/k4NU4u5nwKjG/ifyEfRL6E+s
-+P/c9sjhsgAHIhIBcxkaXETIAGp5wizHzvH2qqBdsVua4Fk4701VU7d5d8bAvb18U
-+27rQcmHL76K1XNlF01+m2zoA
-+=QHEu
-+-----END PGP PRIVATE KEY BLOCK-----
-diff --git b/tests/librepgp/xena.pub.asc b/tests/librepgp/xena.pub.asc
-new file mode 100644
-index 0000000..66173e1
---- /dev/null
-+++ b/tests/librepgp/xena.pub.asc
-@@ -0,0 +1,27 @@
-+-----BEGIN PGP PUBLIC KEY BLOCK-----
-+
-+mFYFaVunwBMAAABMCCqGSM49AwEHAgME6WK/2vXLli7yfaRmKFgfZJoxF1j0Rnh6
-+MFo61n+EeZsKlH8fTBDydw7DxCQSK2L4EAj+5rTTOM7bRdUz4eSZpLQXWGVuYSA8
-+eGVuYUBleGFtcGxlLm9yZz6IsQUTEwgAYyIhBdhXBq24Zc7ZIuW4L4AnJZRTnti3
-+u3LtUcBd1D7uVLa9BQJpW6fAGxSAAAAAAAQADm1hbnUyLDIuNSsxLjEyLDIsMgIb
-+AwULCQgHAgIiAgYVCgkICwIEFgIDAQIeBwIXgAAAjmEBAPV+1CTcq9mMklSWYpyI
-+efi938Kbyk0xn6i6isIGC3E0AP0TBdztIFez8Z1Hek5SjWEM9qFwBiw7KGEyANBU
-+Td0f07h7BWlbp8ASAAAAcQkrJAMDAggBAQsDAwQ/vUHP56Zn7omiI5DGYnRLLmqT
-+rRGySNUOlx2wTGi/1bjMdYYHBthz7kFSsrm7IJojMRjN9iyFp4oqHxq32XAUuob8
-+IP2czwyoWa0yApYvkKB0V/0Cp6vC+sx+ltOVWcoDAQkJiJYFGBMIAEgiIQXYVwat
-+uGXO2SLluC+AJyWUU57Yt7ty7VHAXdQ+7lS2vQUCaVunwBsUgAAAAAAEAA5tYW51
-+MiwyLjUrMS4xMiwyLDICGwwAAGizAQCt/2NXAxmkfaiZWhu3fqcpk4fwdf46VfU8
-+668j/u8ygAD/WzHUfKsrzA1xfysG/2CM94+zwawFPGOdyGlwJFXm/a64NQVpW6fA
-+EgAAACsDK2VuAQdApzqAU7fjh/2C2+4jrTc2IcrtgtsydgGSxhYk1gkRRRkDAQgH
-+iJYFGBMIAEgiIQXYVwatuGXO2SLluC+AJyWUU57Yt7ty7VHAXdQ+7lS2vQUCaVun
-+wBsUgAAAAAAEAA5tYW51MiwyLjUrMS4xMiwyLDICGwwAACHvAP4/pamdjfzzYOpj
-+LwPkulkmqx+gjrmZHXGXowdwG27r+QEA6qWGsOBG/m/QYouNomLiqQ7jC5Um8cFT
-+ViG09P+J0TW4mwVpW6fAEgAAAJEFK4EEACMEIwQBhYM7qpPQBWgyb5+KsxKPFc8k
-+lSBzucDJlz2O80554Urso7EqRx0BZikTymU/aUdakAJNIQiYlhoOxL/ThUBEElwA
-+F5apjEVd1kXH/h3ZdFeYvdBzugE1Sm1nfkb7nmzQHlKZrMk0c3mFxxANLrTzAQ+2
-+XnSE8w8MKwwf2klFuly1quUDAQoJiJYFGBMIAEgiIQXYVwatuGXO2SLluC+AJyWU
-+U57Yt7ty7VHAXdQ+7lS2vQUCaVunwBsUgAAAAAAEAA5tYW51MiwyLjUrMS4xMiwy
-+LDICGwwAAPvhAP9bXX27/bo+8igme5qUhAAqjW4sk/9WfwtcfaMxAojfbgD/ft+K
-+b8ag9BVamSnhpgQJfWhHNQqdxNLLnzMUXZaXDFM=
-+=EztG
-+-----END PGP PUBLIC KEY BLOCK-----
-diff --git b/tests/librepgp/xena.sec.asc b/tests/librepgp/xena.sec.asc
-new file mode 100644
-index 0000000..1d622d6
---- /dev/null
-+++ b/tests/librepgp/xena.sec.asc
-@@ -0,0 +1,32 @@
-+-----BEGIN PGP PRIVATE KEY BLOCK-----
-+
-+lIAFaVunwBMAAABMCCqGSM49AwEHAgME6WK/2vXLli7yfaRmKFgfZJoxF1j0Rnh6
-+MFo61n+EeZsKlH8fTBDydw7DxCQSK2L4EAj+5rTTOM7bRdUz4eSZpAAAAAAAIgD9
-+Ersh4Gh4aRVIe7mccFS+BwwK1InF/gB6TqGOx/w1IjcPSLQXWGVuYSA8eGVuYUBl
-+eGFtcGxlLm9yZz6IsQUTEwgAYyIhBdhXBq24Zc7ZIuW4L4AnJZRTnti3u3LtUcBd
-+1D7uVLa9BQJpW6fAGxSAAAAAAAQADm1hbnUyLDIuNSsxLjEyLDIsMgIbAwULCQgH
-+AgIiAgYVCgkICwIEFgIDAQIeBwIXgAAAjmEBAPV+1CTcq9mMklSWYpyIefi938Kb
-+yk0xn6i6isIGC3E0AP0TBdztIFez8Z1Hek5SjWEM9qFwBiw7KGEyANBUTd0f05y1
-+BWlbp8ASAAAAcQkrJAMDAggBAQsDAwQ/vUHP56Zn7omiI5DGYnRLLmqTrRGySNUO
-+lx2wTGi/1bjMdYYHBthz7kFSsrm7IJojMRjN9iyFp4oqHxq32XAUuob8IP2czwyo
-+Wa0yApYvkKB0V/0Cp6vC+sx+ltOVWcoDAQkJAAAAAAAyAYCANwbOyyMS/3Q+rgGp
-+Co7J5wH5GeV1T0vXOpCvk4FQ3ajx8EFoQwa0kv9wyewe8ksZNYiWBRgTCABIIiEF
-+2FcGrbhlztki5bgvgCcllFOe2Le7cu1RwF3UPu5Utr0FAmlbp8AbFIAAAAAABAAO
-+bWFudTIsMi41KzEuMTIsMiwyAhsMAABoswEArf9jVwMZpH2omVobt36nKZOH8HX+
-+OlX1POuvI/7vMoAA/1sx1HyrK8wNcX8rBv9gjPePs8GsBTxjnchpcCRV5v2unF8F
-+aVunwBIAAAArAytlbgEHQKc6gFO344f9gtvuI603NiHK7YLbMnYBksYWJNYJEUUZ
-+AwEIBwAAAAAAIgD/fq7nh2uK7PfDHp1JMwoZ/Z9+PDCsFKM4wyvWro6B/tAR/oiW
-+BRgTCABIIiEF2FcGrbhlztki5bgvgCcllFOe2Le7cu1RwF3UPu5Utr0FAmlbp8Ab
-+FIAAAAAABAAObWFudTIsMi41KzEuMTIsMiwyAhsMAAAh7wD+P6WpnY3882DqYy8D
-+5LpZJqsfoI65mR1xl6MHcBtu6/kBAOqlhrDgRv5v0GKLjaJi4qkO4wuVJvHBU1Yh
-+tPT/idE1nOYFaVunwBIAAACRBSuBBAAjBCMEAYWDO6qT0AVoMm+firMSjxXPJJUg
-+c7nAyZc9jvNOeeFK7KOxKkcdAWYpE8plP2lHWpACTSEImJYaDsS/04VARBJcABeW
-+qYxFXdZFx/4d2XRXmL3Qc7oBNUptZ35G+55s0B5SmazJNHN5hccQDS608wEPtl50
-+hPMPDCsMH9pJRbpctarlAwEKCQAAAAAAQwIIhNzqE8phihT1j5hg1/RW7FoCPP/M
-+T3z1/FdYlgeJgr3dskrgy8SjEM6CPrfAnHFdDaADWCDK3v+AF0EVMEPRzQwiL4iW
-+BRgTCABIIiEF2FcGrbhlztki5bgvgCcllFOe2Le7cu1RwF3UPu5Utr0FAmlbp8Ab
-+FIAAAAAABAAObWFudTIsMi41KzEuMTIsMiwyAhsMAAD74QD/W119u/26PvIoJnua
-+lIQAKo1uLJP/Vn8LXH2jMQKI324A/37fim/GoPQVWpkp4aYECX1oRzUKncTSy58z
-+FF2WlwxT
-+=7ABF
-+-----END PGP PRIVATE KEY BLOCK-----
-diff --git b/tests/librepgp/yuri.pub.asc b/tests/librepgp/yuri.pub.asc
-new file mode 100644
-index 0000000..a01c9ed
---- /dev/null
-+++ b/tests/librepgp/yuri.pub.asc
-@@ -0,0 +1,15 @@
-+-----BEGIN PGP PUBLIC KEY BLOCK-----
-+
-+mDMEaVunwBYJKwYBBAHaRw8BAQdA/5ttGbkpp+UmsVlFHBOzHN7P8IA/nNVQcYU/
-+6lps7Pe0F1l1cmkgPHl1cmlAZXhhbXBsZS5vcmc+iK8EExYKAFcWIQQqhwbvanng
-+thXtEpdf03lnWYpDUwUCaVunwBsUgAAAAAAEAA5tYW51MiwyLjUrMS4xMiwyLDIC
-+GwMFCwkIBwICIgIGFQoJCAsCBBYCAwECHgcCF4AACgkQX9N5Z1mKQ1PbUAD9HA/N
-+4/2uzL7mYs6tj0rp+EXmEiAGN+2UeMn8e78h3woBANWlw20lbD3u+hvrVV3fNU0x
-+w6Qaqn3o8F9JmkMktyAPuEwFaVunwBIAAABCAytlbwG/cDtNXL6RKUvSsXKyDkZM
-+BM3G9XiJPqX3BWZqHTyb64CFkRPeWMwVexOJHk7g3fdEUv1zsEPvFSkDAQoJiJQE
-+GBYKADwWIQQqhwbvanngthXtEpdf03lnWYpDUwUCaVunwBsUgAAAAAAEAA5tYW51
-+MiwyLjUrMS4xMiwyLDICGwwACgkQX9N5Z1mKQ1M5jQD+IlQZRkCRh3R28Z5L45UB
-+gN1vKSB8XvcLPuj5NUsTLUgBAKPZ1L3a6CtGLwUnc48dmVhR9sCMV9a4vNxLqFga
-+9F0M
-+=oyGF
-+-----END PGP PUBLIC KEY BLOCK-----
-diff --git b/tests/librepgp/yuri.sec.asc b/tests/librepgp/yuri.sec.asc
-new file mode 100644
-index 0000000..39c5ad9
---- /dev/null
-+++ b/tests/librepgp/yuri.sec.asc
-@@ -0,0 +1,17 @@
-+-----BEGIN PGP PRIVATE KEY BLOCK-----
-+
-+lFgEaVunwBYJKwYBBAHaRw8BAQdA/5ttGbkpp+UmsVlFHBOzHN7P8IA/nNVQcYU/
-+6lps7PcAAP4s4b8rwU/IzNb/l4PEjlAwaLu/QOD3mKNKhARWavJuLhKutBdZdXJp
-+IDx5dXJpQGV4YW1wbGUub3JnPoivBBMWCgBXFiEEKocG72p54LYV7RKXX9N5Z1mK
-+Q1MFAmlbp8AbFIAAAAAABAAObWFudTIsMi41KzEuMTIsMiwyAhsDBQsJCAcCAiIC
-+BhUKCQgLAgQWAgMBAh4HAheAAAoJEF/TeWdZikNT21AA/RwPzeP9rsy+5mLOrY9K
-+6fhF5hIgBjftlHjJ/Hu/Id8KAQDVpcNtJWw97vob61Vd3zVNMcOkGqp96PBfSZpD
-+JLcgD5yOBWlbp8ASAAAAQgMrZW8Bv3A7TVy+kSlL0rFysg5GTATNxvV4iT6l9wVm
-+ah08m+uAhZET3ljMFXsTiR5O4N33RFL9c7BD7xUpAwEKCQAAAAAAOgG/S7dHcpHo
-+X2HDDMhnmekxCwKzu5tdwNoqvTL1M633rYs0XSA7//S6zh1ZCtUukKKkENcni9g+
-+140dYoiUBBgWCgA8FiEEKocG72p54LYV7RKXX9N5Z1mKQ1MFAmlbp8AbFIAAAAAA
-+BAAObWFudTIsMi41KzEuMTIsMiwyAhsMAAoJEF/TeWdZikNTOY0A/iJUGUZAkYd0
-+dvGeS+OVAYDdbykgfF73Cz7o+TVLEy1IAQCj2dS92ugrRi8FJ3OPHZlYUfbAjFfW
-+uLzcS6hYGvRdDA==
-+=t4xG
-+-----END PGP PRIVATE KEY BLOCK-----
-diff --git b/tests/librepgp/zeros-ed25519.sec.asc b/tests/librepgp/zeros-ed25519.sec.asc
-new file mode 100644
-index 0000000..67735b6
---- /dev/null
-+++ b/tests/librepgp/zeros-ed25519.sec.asc
-@@ -0,0 +1,17 @@
-+-----BEGIN PGP PRIVATE KEY BLOCK-----
-+
-+lGEFaysiTxYAAAAtCSsGAQQB2kcPAQEHQJiZc+dQvctGXw4lqAGoIa6aztPWKT8q
-+9BbivkoqNUjOAAAAAAAiAQDL5FtAUB+gaWtjuJgqia5BKSCkBM3gkPaHN5VuOcpx
-+0Q+ttAV2NTMzMoixBRMWCgBjIiEFO+BRiKG+so49lfne71eYXRmRPg77qgrsoWu/
-+k7zyMKwFAmsrIk8bFIAAAAAABAAObWFudTIsMi41KzEuMTIsMiwyAhsDBQsJCAcC
-+AiICBhUKCQgLAgQWAgMBAh4HAheAAABGTAEA8v976bYW7QV43MVxvzKsVfCmjBxt
-+n7YFgFEI5nTVyDsA/2clkhAGLUKL1VWqrweZb48gqWigYqG/2k63RgttsoIOnGEF
-+aysiUBYAAAAtCSsGAQQB2kcPAQEHQJ1KxRXyHRVMg7IdBCmLk8GfYCta1omXv2Ep
-+CvI4yoMVAAAAAAAiAQAADCVYo3VsCXXm0EVhfrXN1uzWNZrv8Oqy+muaeyeHMREj
-+iQEPBRgWCgBIIiEFO+BRiKG+so49lfne71eYXRmRPg77qgrsoWu/k7zyMKwFAmsr
-+IlAbFIAAAAAABAAObWFudTIsMi41KzEuMTIsMiwyAhsCAHl4IAUZFgoAKSIhBRXR
-+y3832wFioo1Acod4n/alhNT6uQ1XbMLEity2MaHXBQJrKyJQAAC8WwD/bikPkctm
-+4NDdguyXKEeMKscoG0tclzQI34lGohIwX1IBAO9UxR5JIOE5LYJCyBOVBMBzVpBk
-+ckEIlFmHNqCaetsO1swBAIXmetzUOiPCVZpawBsMagZniHmrMhE9WeMiIqZfa8Id
-+AP9RMu/rCCLz5hqzO2DacyUEsV2lGpm3REgbxE55AxzTBg==
-+-----END PGP PRIVATE KEY BLOCK-----
-diff --git b/tests/librepgp/zeros-ed448.sec.asc b/tests/librepgp/zeros-ed448.sec.asc
-new file mode 100644
-index 0000000..cb785f2
---- /dev/null
-+++ b/tests/librepgp/zeros-ed448.sec.asc
-@@ -0,0 +1,19 @@
-+-----BEGIN PGP PRIVATE KEY BLOCK-----
-+
-+lIwFaysiCBYAAAA/AytlcQHHYu4Ddj/g5Z4soyHTb5zSN4XEnSd6RygbkXOY+zU0
-+8V3byJXRErbGN7kvcd8TUPt2MzRl4Zl0moSAAAAAAAA7Aci4grsBxgmDe5BlCIeb
-+VYueIsd607VsJ7Td7LJ5e1vQ+zgBBWzEfiEkNmnUfKraj3Xwj4QFavUQQm8cwLQD
-+azExiOMFExYKAGMiIQXdb6FcrDXT7wHScuqNyexytBIn318vvWljMGAECs4PcwUC
-+aysiCBsUgAAAAAAEAA5tYW51MiwyLjUrMS4xMiwyLDICGwMFCwkIBwICIgIGFQoJ
-+CAsCBBYCAwECHgcCF4AAAGtRAcidj4mioGp3JLqfQDUUL6JcVWYTL/dNvOSaMkUV
-+c/M4mudP6YXAts9x0wURzbi06oqhHmNekoLhkgABxiAnN36ODspQRgzibHt1qVvd
-++fnIf01YU5zu7xqZPn8iXHK3rlz8PYklXdRHKZmxz1pq3Hj3ZFsHAJyOBWsrIggS
-+AAAAQgMrZW8Bvin9PFYOVbAG/N5c+WafC2O8EjvArPmLdw7Ub929HO1z0qoreu4F
-+rmge0G3PdLCqABBe9xahNIvAAwEKCQAAAAAAOgG/WIvSrKLZ6iDd1+5Q/krS9/ev
-+w4mK9C9woHIiJnd7Q/C4fq8E0eTPRhsygTg12wV32REs+cD+euIgpYjIBRgWCgBI
-+IiEF3W+hXKw10+8B0nLqjcnscrQSJ99fL71pYzBgBArOD3MFAmsrIggbFIAAAAAA
-+BAAObWFudTIsMi41KzEuMTIsMiwyAhsMAAAc0gHIAE+R/aw6MATn/PWmFUWJCTzk
-+kVDsXtyw9uRtgkrjPJu3vt4Z4w7j00/Ng4jLY5spwvXRjWMBoGAAAcUUsW+6WDpY
-+DVcEVS3DYPg3SDMRBH2ZIwEa+j3trBGr6Mkx2vOcczTPz2E1ZnTz5xCoNJp+GchF
-+GwA=
-+-----END PGP PRIVATE KEY BLOCK-----
-diff --git b/tests/librepgp/zoe.pub.asc b/tests/librepgp/zoe.pub.asc
-new file mode 100644
-index 0000000..db551f0
---- /dev/null
-+++ b/tests/librepgp/zoe.pub.asc
-@@ -0,0 +1,30 @@
-+-----BEGIN PGP PUBLIC KEY BLOCK-----
-+
-+mQERBWlbp8ABAAABBwgA0JwO8wF2kUyg6/VDXV1/JH/x9c3nPMoHmRb9wOpBfLpK
-+vm/5Gy7RagIn4CEImpy/38ROISx4aHcrRSBRqAg60f61R0WXR03UgdlG/AiXO+OP
-+fS+xsXWxRtmoGvu9uV0lGXCobyFo12dMFn+Al5AP85xJteqeKaMq0qnyHJXwireg
-+5R47xmK+mi6ZP7+JwtWP4TRxYvor5v+LaP16+W+Fbb9bvCORhlIXTwRNIrMnDYT5
-+pE3YqJhBVokHypRhRAXlOlMZvuXm6P8jJH5jL2rXsmBjoZ0+bk6Kg+7gJdTVofZm
-+Bwplye3/20ugIxpKg2g8rOa2ZUVR1CoWVOiKJ5IyxwARAQABtBVab2UgPHpvZUBl
-+eGFtcGxlLm9yZz6JAVMFEwEKAEciIQXvqyFW5/8riWy6MWOfgrpcJi9i0ZZcOoXm
-+ZdoUozvgCAUCaVunwAIbAwULCQgHAgIiAgYVCgkICwIEFgIDAQIeBwIXgAAAWLYH
-+/RAy0P7duLuhW4CjqHURedtOnV4qnKC61+K7Z7R4FTa5+QDo607B0exLlfi8cAJ3
-+Rc8yfm2hNf06NY9nP7wZ77jlSChRZrCycKxSZow6YKzcW7ILIiJF2H+rD4I5Pn4S
-+b4CYcoQTW7tzUWs78SRU5w99hkm0ah/IUIi17Gr3l4Fi7/LaSX/MVWTFm6U5Cifc
-+WwD5yHuDXQo3R4PKdnEIuSb9AJGhwJWHLc3fVIQX6lFUJB2G4IPNyek5R4NzipP9
-+yw5p3lDK7DwBjCYhTbXYyWdJo+SfuAiPwRiLKQ9sLSA2x7WJOmgYhW+nPyzl9FsW
-+ts86lZaOoc0HS1GOqY99lXS5AREFaVunwAEAAAEHCACqJlTyItGO7C+cCV10YAa4
-+cxOYP1ofrOXKhkwpmBR0H5vJEniW4nTRxUfe1RvUKPHjRVtp1A5/uPLLcIlwFlT7
-+pxKfLDWYxk1VKEu079dDfo0t0N/jHwhvWZykvn1CAB3BybA/zV22GXu2AyuNCTO8
-+DPEnYv07wtFmGcfY4By3+GP0mikPgik4KXdPy7ykSskEJ39CBmBKEw+fW777ChkJ
-+/r/hSDv1YGNQBNbv9QayuR+RIVYwhQjhvwOYuSgJmz5fvQX69NQA1aZy9rkfH+4X
-+8ZGo7AW6JMWMo8UYT+e28HwqAgeWE3worjdDA5g5wogvlG029xQpS5tcQJt20PBt
-+ABEBAAGJATgFGAEKACwiIQXvqyFW5/8riWy6MWOfgrpcJi9i0ZZcOoXmZdoUozvg
-+CAUCaVunwAIbDAAAWagH/1rxWZ1z6WJdiEGaJypNaLWPq4lTIYEuNC0lgECqvzrX
-+/p3f/fmBzlmWaDbGc+RD8DqfBxBXQ+fEh4y3X2X3AEv1Fe7FuuEoTtVk3G3WWfvM
-+k4ARFbDOAS+9Z3TyZDAvKLw2n8AS58K7pbIEBBstDUNPE6yPFiBJ9SXs4G9XAkBQ
-+aHmgIJFdtggazt1UmtzIL1lR0HXrunnT3f4TUGVSzjG3RcD32urd2Rh30S589Ch7
-+ekSmcE5YRwVQ3xE5ROFMr7ibRJvb9dZBpuI3/HOHJgmgxNfZaKMTVDtBcUlmZztr
-+Dc6uUFlU4wl1HHoLJi1vL9g4ePGPp6XxxRmOd2BScmQ=
-+=z2I/
-+-----END PGP PUBLIC KEY BLOCK-----
-diff --git b/tests/librepgp/zoe.sec.asc b/tests/librepgp/zoe.sec.asc
-new file mode 100644
-index 0000000..3526264
---- /dev/null
-+++ b/tests/librepgp/zoe.sec.asc
-@@ -0,0 +1,59 @@
-+-----BEGIN PGP PRIVATE KEY BLOCK-----
-+
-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
-+=Z8Ca
-+-----END PGP PRIVATE KEY BLOCK-----
-diff --git b/tests/librepgp.rs b/tests/librepgp.rs
+diff --git a/tests/librepgp.rs b/tests/librepgp.rs
 new file mode 100644
 index 0000000..b0c3deb
 --- /dev/null
@@ -1965,3 +1589,402 @@ index 0000000..b0c3deb
 +        }
 +    }
 +}
+diff --git a/tests/librepgp/vera-ocb.sec.asc b/tests/librepgp/vera-ocb.sec.asc
+new file mode 100644
+index 0000000..e5a3853
+--- /dev/null
++++ b/tests/librepgp/vera-ocb.sec.asc
+@@ -0,0 +1,24 @@
++-----BEGIN PGP PRIVATE KEY BLOCK-----
++
++lQCMBWlbp8AWAAAALQkrBgEEAdpHDwEBB0DoWOTeWd7cRPuXEMR6FJxXs9XvZjQQ
++J3R8UWyMIkDWpf0dCQIDCFNurM6XjTIGYOV80+76MaBUWRdJHHXS2QAAAAAyn1jp
++ZarL52Kkc5dkbnJN3DYB1GQM28n2T0n8UmjhbjA9YgrytwpLhRLQWNBGQwjKgtm1
++ABdWZXJhIDx2ZXJhQGV4YW1wbGUub3JnPokAlQUTFgoARyIhBXeN92lan4qpkB76
++isXNR0bpnwMXuMTALqIIWpme6OQVBQJpW6fAAhsDBQsJCAcCAiICBhUKCQgLAgQW
++AgMBAh4HAheAAACcsAEAzcJK37qF0+T5jTEs2dA0BQ66+cEokw9RQdHPTkE/2S0B
++ANMjX+kH/YBsBgWDzhNz2LqeVjZLUkbUgRoULKTBJroGnQCRBWlbp8ASAAAAMgor
++BgEEAZdVAQUBAQdA8rbe7oX/V4yySXCF5vd25RIpdJ0tEFMd5uXRmWuF8hcDAQgH
++/R0JAgMI+rXBAlAshFtgFFiYi1NgcaXnyj9j1a7oAAAAADLua9hCu01zCGFVEYmh
++xF5eMkYi55+WitOL2wAQsn6SjyHtm7BnL9kitVdf8xbd646CgYkAegUYFgoALCIh
++BXeN92lan4qpkB76isXNR0bpnwMXuMTALqIIWpme6OQVBQJpW6fAAhsMAAC3tgEA
++n1CFONvGXuJ3ukoYnG2F2ewjV0u8nYsI3t/464GiJe8BAIJP8ysLP+KNqXnt8MVD
++3WtksG+uHjvFWYuiNM8y+HkOnQCMBWlbp8AWAAAALQkrBgEEAdpHDwEBB0BnvuZx
++khczQshQMNVHbDnU8Ynq7NBPEY9Xlj6yOvGX6P0dCQIDCNA8QuCpUTdyYNn4UCnm
++xXW4Qmo9ztTcdAAAAAAyJeYKzekGalMHdaPT1hVWVhoHjbUVLc+M2plMs8fOyrTV
++VzvYhPIZ6STJBH0y8WHGlv2JAPMFGBYKACwiIQV3jfdpWp+KqZAe+orFzUdG6Z8D
++F7jEwC6iCFqZnujkFQUCaVunwAIbAgB5eCAFGRYKACkiIQUdnp1zqtD5vEjJHnwH
++oG1PsGUphCYvC4bhR25/8QODygUCaVunwAAAPoAA/1QTATQCdm/0tYm8Im5gqsVc
++vVUhtGiX4aqlw2CYFHivAQDSdD3tlSLYRbB09T4GEdXRPHq6oS5yONs//2+PfMzr
++BZHIAQDECkAeogt1o9dqoELaHB4V65Sev0pZaV6/Swh7izsULwD9HNxcKIRl8e/+
++mAhkKQXdU0/NyoIYlyhMs4+n2P54hwA=
++-----END PGP PRIVATE KEY BLOCK-----
+diff --git a/tests/librepgp/vera.pub.asc b/tests/librepgp/vera.pub.asc
+new file mode 100644
+index 0000000..84be36f
+--- /dev/null
++++ b/tests/librepgp/vera.pub.asc
+@@ -0,0 +1,20 @@
++-----BEGIN PGP PUBLIC KEY BLOCK-----
++
++mDcFaVunwBYAAAAtCSsGAQQB2kcPAQEHQOhY5N5Z3txE+5cQxHoUnFez1e9mNBAn
++dHxRbIwiQNaltBdWZXJhIDx2ZXJhQGV4YW1wbGUub3JnPoiVBRMWCgBHIiEFd433
++aVqfiqmQHvqKxc1HRumfAxe4xMAuoghamZ7o5BUFAmlbp8ACGwMFCwkIBwICIgIG
++FQoJCAsCBBYCAwECHgcCF4AAAJywAQDNwkrfuoXT5PmNMSzZ0DQFDrr5wSiTD1FB
++0c9OQT/ZLQEA0yNf6Qf9gGwGBYPOE3PYup5WNktSRtSBGhQspMEmuga4PAVpW6fA
++EgAAADIKKwYBBAGXVQEFAQEHQPK23u6F/1eMsklwheb3duUSKXSdLRBTHebl0Zlr
++hfIXAwEIB4h6BRgWCgAsIiEFd433aVqfiqmQHvqKxc1HRumfAxe4xMAuoghamZ7o
++5BUFAmlbp8ACGwwAALe2AQCfUIU428Ze4ne6ShicbYXZ7CNXS7ydiwje3/jrgaIl
++7wEAgk/zKws/4o2pee3wxUPda2Swb64eO8VZi6I0zzL4eQ64NwVpW6fAFgAAAC0J
++KwYBBAHaRw8BAQdAZ77mcZIXM0LIUDDVR2w51PGJ6uzQTxGPV5Y+sjrxl+iI8wUY
++FgoALCIhBXeN92lan4qpkB76isXNR0bpnwMXuMTALqIIWpme6OQVBQJpW6fAAhsC
++AHl4IAUZFgoAKSIhBR2enXOq0Pm8SMkefAegbU+wZSmEJi8LhuFHbn/xA4PKBQJp
++W6fAAAA+gAD/VBMBNAJ2b/S1ibwibmCqxVy9VSG0aJfhqqXDYJgUeK8BANJ0Pe2V
++IthFsHT1PgYR1dE8erqhLnI42z//b498zOsFkcgBAMQKQB6iC3Wj12qgQtocHhXr
++lJ6/SllpXr9LCHuLOxQvAP0c3FwohGXx7/6YCGQpBd1TT83KghiXKEyzj6fY/niH
++AA==
++=lo30
++-----END PGP PUBLIC KEY BLOCK-----
+diff --git a/tests/librepgp/vera.sec.asc b/tests/librepgp/vera.sec.asc
+new file mode 100644
+index 0000000..15342c5
+--- /dev/null
++++ b/tests/librepgp/vera.sec.asc
+@@ -0,0 +1,22 @@
++-----BEGIN PGP PRIVATE KEY BLOCK-----
++
++lGEFaVunwBYAAAAtCSsGAQQB2kcPAQEHQOhY5N5Z3txE+5cQxHoUnFez1e9mNBAn
++dHxRbIwiQNalAAAAAAAiAP0Qk7+0BUnyM7uV53RWwQ8pfi7+mASlOBZXKvjiVeAQ
++vBAVtBdWZXJhIDx2ZXJhQGV4YW1wbGUub3JnPoiVBRMWCgBHIiEFd433aVqfiqmQ
++HvqKxc1HRumfAxe4xMAuoghamZ7o5BUFAmlbp8ACGwMFCwkIBwICIgIGFQoJCAsC
++BBYCAwECHgcCF4AAAJywAQDNwkrfuoXT5PmNMSzZ0DQFDrr5wSiTD1FB0c9OQT/Z
++LQEA0yNf6Qf9gGwGBYPOE3PYup5WNktSRtSBGhQspMEmugacZgVpW6fAEgAAADIK
++KwYBBAGXVQEFAQEHQPK23u6F/1eMsklwheb3duUSKXSdLRBTHebl0ZlrhfIXAwEI
++BwAAAAAAIgD/ZkkHj1TZBQaFXJ7ctn2nv33NJg0O7Iek8CLo+lskwegRLoh6BRgW
++CgAsIiEFd433aVqfiqmQHvqKxc1HRumfAxe4xMAuoghamZ7o5BUFAmlbp8ACGwwA
++ALe2AQCfUIU428Ze4ne6ShicbYXZ7CNXS7ydiwje3/jrgaIl7wEAgk/zKws/4o2p
++ee3wxUPda2Swb64eO8VZi6I0zzL4eQ6cYQVpW6fAFgAAAC0JKwYBBAHaRw8BAQdA
++Z77mcZIXM0LIUDDVR2w51PGJ6uzQTxGPV5Y+sjrxl+gAAAAAACIA/AjkdveKqqEc
++8tFXl/DPJyIXHOiuoBNEvu4Iw0XCbGZ2EYWI8wUYFgoALCIhBXeN92lan4qpkB76
++isXNR0bpnwMXuMTALqIIWpme6OQVBQJpW6fAAhsCAHl4IAUZFgoAKSIhBR2enXOq
++0Pm8SMkefAegbU+wZSmEJi8LhuFHbn/xA4PKBQJpW6fAAAA+gAD/VBMBNAJ2b/S1
++ibwibmCqxVy9VSG0aJfhqqXDYJgUeK8BANJ0Pe2VIthFsHT1PgYR1dE8erqhLnI4
++2z//b498zOsFkcgBAMQKQB6iC3Wj12qgQtocHhXrlJ6/SllpXr9LCHuLOxQvAP0c
++3FwohGXx7/6YCGQpBd1TT83KghiXKEyzj6fY/niHAA==
++=wRB6
++-----END PGP PRIVATE KEY BLOCK-----
+diff --git a/tests/librepgp/walt.pub.asc b/tests/librepgp/walt.pub.asc
+new file mode 100644
+index 0000000..837d0a6
+--- /dev/null
++++ b/tests/librepgp/walt.pub.asc
+@@ -0,0 +1,17 @@
++-----BEGIN PGP PUBLIC KEY BLOCK-----
++
++mEkFaVunwBYAAAA/AytlcQHGIFcwO9kSH1LcnCLe9z5Xz36L32+tgyb45IjbD/r6
++qal6SDrYYV12vOQkH6WXWbWZa90WnUJzT9GAtBdXYWx0IDx3YWx0QGV4YW1wbGUu
++b3JnPojjBRMWCgBjIiEFrCbsZkcQeRFHn+SbM25QB3oWqGUhK+bGXnoyxvxbTzEF
++Amlbp8AbFIAAAAAABAAObWFudTIsMi41KzEuMTIsMiwyAhsDBQsJCAcCAiICBhUK
++CQgLAgQWAgMBAh4HAheAAADoCwHInEL8aVhxscSt8zyBhEA8DGywX17vOH84if9E
++Qz3jyYcHFtbm8OUBN5Jf2JDkWNQF8k50vDNPU5SAAcdnC/dGwAgSo8vcHZGmzO+P
++tR+Dq7NJKg0L1pxXGayfwmZPQkOr/SWmnh0o3Bgq2RVnC7cAVbV+IgC4TAVpW6fA
++EgAAAEIDK2VvAb9Pk0Cvq/bbCqn7NrYHGTETYrk/0fOFn4FCE/vOfw2pA/nQI0HM
++X92Pb3VoYveOxrGnmtClPE+aGgMBCgmIyAUYFgoASCIhBawm7GZHEHkRR5/kmzNu
++UAd6FqhlISvmxl56Msb8W08xBQJpW6fAGxSAAAAAAAQADm1hbnUyLDIuNSsxLjEy
++LDIsMgIbDAAAKfEBxiH4tny6gbY0+f5YPwor9V8zppgnA1Z4peWUCfLBEpU/k4NU
++4u5nwKjG/ifyEfRL6E+sP/c9sjhsgAHIhIBcxkaXETIAGp5wizHzvH2qqBdsVua4
++Fk4701VU7d5d8bAvb18U27rQcmHL76K1XNlF01+m2zoA
++=CU9r
++-----END PGP PUBLIC KEY BLOCK-----
+diff --git a/tests/librepgp/walt.sec.asc b/tests/librepgp/walt.sec.asc
+new file mode 100644
+index 0000000..8177fc1
+--- /dev/null
++++ b/tests/librepgp/walt.sec.asc
+@@ -0,0 +1,22 @@
++-----BEGIN PGP PRIVATE KEY BLOCK-----
++
++lLoFaVunwBYAAAA/AytlcQHGIFcwO9kSH1LcnCLe9z5Xz36L32+tgyb45IjbD/r6
++qal6SDrYYV12vOQkH6WXWbWZa90WnUJzT9GA/hwHAwJkJyUEV9ykeP8axtaOx8fE
++vGQQgJ4KfpZ7AAAATxrKbObdQ66P2zaakgKN+23L6jKCcs+UxTP8+P8tg/Ak2bK+
++BpMoNiqnuHh1KaxkiMAxV2HvgjzD5tOzvPrtU8bibwicqwdIXARRKk0JEyG0F1dh
++bHQgPHdhbHRAZXhhbXBsZS5vcmc+iOMFExYKAGMiIQWsJuxmRxB5EUef5JszblAH
++ehaoZSEr5sZeejLG/FtPMQUCaVunwBsUgAAAAAAEAA5tYW51MiwyLjUrMS4xMiwy
++LDICGwMFCwkIBwICIgIGFQoJCAsCBBYCAwECHgcCF4AAAOgLAcicQvxpWHGxxK3z
++PIGEQDwMbLBfXu84fziJ/0RDPePJhwcW1ubw5QE3kl/YkORY1AXyTnS8M09TlIAB
++x2cL90bACBKjy9wdkabM74+1H4Ors0kqDQvWnFcZrJ/CZk9CQ6v9JaaeHSjcGCrZ
++FWcLtwBVtX4iAJy8BWlbp8ASAAAAQgMrZW8Bv0+TQK+r9tsKqfs2tgcZMRNiuT/R
++84WfgUIT+85/DakD+dAjQcxf3Y9vdWhi947Gsaea0KU8T5oaAwEKCf4cBwMCWFqQ
++kaFtWDn/7qXgd3mcw0BzCUml1fOL8gAAAE5MrJ7zIcT89GhKNF2TZsTN57t8qjy+
+++8DZjZHV5oJ9S8cQIYWYQpkSLhwDJVNbID+beWux/VrZ5pC+nlxwjlnvur6uf1uu
++Ty9bqcUTgBCIyAUYFgoASCIhBawm7GZHEHkRR5/kmzNuUAd6FqhlISvmxl56Msb8
++W08xBQJpW6fAGxSAAAAAAAQADm1hbnUyLDIuNSsxLjEyLDIsMgIbDAAAKfEBxiH4
++tny6gbY0+f5YPwor9V8zppgnA1Z4peWUCfLBEpU/k4NU4u5nwKjG/ifyEfRL6E+s
++P/c9sjhsgAHIhIBcxkaXETIAGp5wizHzvH2qqBdsVua4Fk4701VU7d5d8bAvb18U
++27rQcmHL76K1XNlF01+m2zoA
++=QHEu
++-----END PGP PRIVATE KEY BLOCK-----
+diff --git a/tests/librepgp/xena.pub.asc b/tests/librepgp/xena.pub.asc
+new file mode 100644
+index 0000000..66173e1
+--- /dev/null
++++ b/tests/librepgp/xena.pub.asc
+@@ -0,0 +1,27 @@
++-----BEGIN PGP PUBLIC KEY BLOCK-----
++
++mFYFaVunwBMAAABMCCqGSM49AwEHAgME6WK/2vXLli7yfaRmKFgfZJoxF1j0Rnh6
++MFo61n+EeZsKlH8fTBDydw7DxCQSK2L4EAj+5rTTOM7bRdUz4eSZpLQXWGVuYSA8
++eGVuYUBleGFtcGxlLm9yZz6IsQUTEwgAYyIhBdhXBq24Zc7ZIuW4L4AnJZRTnti3
++u3LtUcBd1D7uVLa9BQJpW6fAGxSAAAAAAAQADm1hbnUyLDIuNSsxLjEyLDIsMgIb
++AwULCQgHAgIiAgYVCgkICwIEFgIDAQIeBwIXgAAAjmEBAPV+1CTcq9mMklSWYpyI
++efi938Kbyk0xn6i6isIGC3E0AP0TBdztIFez8Z1Hek5SjWEM9qFwBiw7KGEyANBU
++Td0f07h7BWlbp8ASAAAAcQkrJAMDAggBAQsDAwQ/vUHP56Zn7omiI5DGYnRLLmqT
++rRGySNUOlx2wTGi/1bjMdYYHBthz7kFSsrm7IJojMRjN9iyFp4oqHxq32XAUuob8
++IP2czwyoWa0yApYvkKB0V/0Cp6vC+sx+ltOVWcoDAQkJiJYFGBMIAEgiIQXYVwat
++uGXO2SLluC+AJyWUU57Yt7ty7VHAXdQ+7lS2vQUCaVunwBsUgAAAAAAEAA5tYW51
++MiwyLjUrMS4xMiwyLDICGwwAAGizAQCt/2NXAxmkfaiZWhu3fqcpk4fwdf46VfU8
++668j/u8ygAD/WzHUfKsrzA1xfysG/2CM94+zwawFPGOdyGlwJFXm/a64NQVpW6fA
++EgAAACsDK2VuAQdApzqAU7fjh/2C2+4jrTc2IcrtgtsydgGSxhYk1gkRRRkDAQgH
++iJYFGBMIAEgiIQXYVwatuGXO2SLluC+AJyWUU57Yt7ty7VHAXdQ+7lS2vQUCaVun
++wBsUgAAAAAAEAA5tYW51MiwyLjUrMS4xMiwyLDICGwwAACHvAP4/pamdjfzzYOpj
++LwPkulkmqx+gjrmZHXGXowdwG27r+QEA6qWGsOBG/m/QYouNomLiqQ7jC5Um8cFT
++ViG09P+J0TW4mwVpW6fAEgAAAJEFK4EEACMEIwQBhYM7qpPQBWgyb5+KsxKPFc8k
++lSBzucDJlz2O80554Urso7EqRx0BZikTymU/aUdakAJNIQiYlhoOxL/ThUBEElwA
++F5apjEVd1kXH/h3ZdFeYvdBzugE1Sm1nfkb7nmzQHlKZrMk0c3mFxxANLrTzAQ+2
++XnSE8w8MKwwf2klFuly1quUDAQoJiJYFGBMIAEgiIQXYVwatuGXO2SLluC+AJyWU
++U57Yt7ty7VHAXdQ+7lS2vQUCaVunwBsUgAAAAAAEAA5tYW51MiwyLjUrMS4xMiwy
++LDICGwwAAPvhAP9bXX27/bo+8igme5qUhAAqjW4sk/9WfwtcfaMxAojfbgD/ft+K
++b8ag9BVamSnhpgQJfWhHNQqdxNLLnzMUXZaXDFM=
++=EztG
++-----END PGP PUBLIC KEY BLOCK-----
+diff --git a/tests/librepgp/xena.sec.asc b/tests/librepgp/xena.sec.asc
+new file mode 100644
+index 0000000..1d622d6
+--- /dev/null
++++ b/tests/librepgp/xena.sec.asc
+@@ -0,0 +1,32 @@
++-----BEGIN PGP PRIVATE KEY BLOCK-----
++
++lIAFaVunwBMAAABMCCqGSM49AwEHAgME6WK/2vXLli7yfaRmKFgfZJoxF1j0Rnh6
++MFo61n+EeZsKlH8fTBDydw7DxCQSK2L4EAj+5rTTOM7bRdUz4eSZpAAAAAAAIgD9
++Ersh4Gh4aRVIe7mccFS+BwwK1InF/gB6TqGOx/w1IjcPSLQXWGVuYSA8eGVuYUBl
++eGFtcGxlLm9yZz6IsQUTEwgAYyIhBdhXBq24Zc7ZIuW4L4AnJZRTnti3u3LtUcBd
++1D7uVLa9BQJpW6fAGxSAAAAAAAQADm1hbnUyLDIuNSsxLjEyLDIsMgIbAwULCQgH
++AgIiAgYVCgkICwIEFgIDAQIeBwIXgAAAjmEBAPV+1CTcq9mMklSWYpyIefi938Kb
++yk0xn6i6isIGC3E0AP0TBdztIFez8Z1Hek5SjWEM9qFwBiw7KGEyANBUTd0f05y1
++BWlbp8ASAAAAcQkrJAMDAggBAQsDAwQ/vUHP56Zn7omiI5DGYnRLLmqTrRGySNUO
++lx2wTGi/1bjMdYYHBthz7kFSsrm7IJojMRjN9iyFp4oqHxq32XAUuob8IP2czwyo
++Wa0yApYvkKB0V/0Cp6vC+sx+ltOVWcoDAQkJAAAAAAAyAYCANwbOyyMS/3Q+rgGp
++Co7J5wH5GeV1T0vXOpCvk4FQ3ajx8EFoQwa0kv9wyewe8ksZNYiWBRgTCABIIiEF
++2FcGrbhlztki5bgvgCcllFOe2Le7cu1RwF3UPu5Utr0FAmlbp8AbFIAAAAAABAAO
++bWFudTIsMi41KzEuMTIsMiwyAhsMAABoswEArf9jVwMZpH2omVobt36nKZOH8HX+
++OlX1POuvI/7vMoAA/1sx1HyrK8wNcX8rBv9gjPePs8GsBTxjnchpcCRV5v2unF8F
++aVunwBIAAAArAytlbgEHQKc6gFO344f9gtvuI603NiHK7YLbMnYBksYWJNYJEUUZ
++AwEIBwAAAAAAIgD/fq7nh2uK7PfDHp1JMwoZ/Z9+PDCsFKM4wyvWro6B/tAR/oiW
++BRgTCABIIiEF2FcGrbhlztki5bgvgCcllFOe2Le7cu1RwF3UPu5Utr0FAmlbp8Ab
++FIAAAAAABAAObWFudTIsMi41KzEuMTIsMiwyAhsMAAAh7wD+P6WpnY3882DqYy8D
++5LpZJqsfoI65mR1xl6MHcBtu6/kBAOqlhrDgRv5v0GKLjaJi4qkO4wuVJvHBU1Yh
++tPT/idE1nOYFaVunwBIAAACRBSuBBAAjBCMEAYWDO6qT0AVoMm+firMSjxXPJJUg
++c7nAyZc9jvNOeeFK7KOxKkcdAWYpE8plP2lHWpACTSEImJYaDsS/04VARBJcABeW
++qYxFXdZFx/4d2XRXmL3Qc7oBNUptZ35G+55s0B5SmazJNHN5hccQDS608wEPtl50
++hPMPDCsMH9pJRbpctarlAwEKCQAAAAAAQwIIhNzqE8phihT1j5hg1/RW7FoCPP/M
++T3z1/FdYlgeJgr3dskrgy8SjEM6CPrfAnHFdDaADWCDK3v+AF0EVMEPRzQwiL4iW
++BRgTCABIIiEF2FcGrbhlztki5bgvgCcllFOe2Le7cu1RwF3UPu5Utr0FAmlbp8Ab
++FIAAAAAABAAObWFudTIsMi41KzEuMTIsMiwyAhsMAAD74QD/W119u/26PvIoJnua
++lIQAKo1uLJP/Vn8LXH2jMQKI324A/37fim/GoPQVWpkp4aYECX1oRzUKncTSy58z
++FF2WlwxT
++=7ABF
++-----END PGP PRIVATE KEY BLOCK-----
+diff --git a/tests/librepgp/yuri.pub.asc b/tests/librepgp/yuri.pub.asc
+new file mode 100644
+index 0000000..a01c9ed
+--- /dev/null
++++ b/tests/librepgp/yuri.pub.asc
+@@ -0,0 +1,15 @@
++-----BEGIN PGP PUBLIC KEY BLOCK-----
++
++mDMEaVunwBYJKwYBBAHaRw8BAQdA/5ttGbkpp+UmsVlFHBOzHN7P8IA/nNVQcYU/
++6lps7Pe0F1l1cmkgPHl1cmlAZXhhbXBsZS5vcmc+iK8EExYKAFcWIQQqhwbvanng
++thXtEpdf03lnWYpDUwUCaVunwBsUgAAAAAAEAA5tYW51MiwyLjUrMS4xMiwyLDIC
++GwMFCwkIBwICIgIGFQoJCAsCBBYCAwECHgcCF4AACgkQX9N5Z1mKQ1PbUAD9HA/N
++4/2uzL7mYs6tj0rp+EXmEiAGN+2UeMn8e78h3woBANWlw20lbD3u+hvrVV3fNU0x
++w6Qaqn3o8F9JmkMktyAPuEwFaVunwBIAAABCAytlbwG/cDtNXL6RKUvSsXKyDkZM
++BM3G9XiJPqX3BWZqHTyb64CFkRPeWMwVexOJHk7g3fdEUv1zsEPvFSkDAQoJiJQE
++GBYKADwWIQQqhwbvanngthXtEpdf03lnWYpDUwUCaVunwBsUgAAAAAAEAA5tYW51
++MiwyLjUrMS4xMiwyLDICGwwACgkQX9N5Z1mKQ1M5jQD+IlQZRkCRh3R28Z5L45UB
++gN1vKSB8XvcLPuj5NUsTLUgBAKPZ1L3a6CtGLwUnc48dmVhR9sCMV9a4vNxLqFga
++9F0M
++=oyGF
++-----END PGP PUBLIC KEY BLOCK-----
+diff --git a/tests/librepgp/yuri.sec.asc b/tests/librepgp/yuri.sec.asc
+new file mode 100644
+index 0000000..39c5ad9
+--- /dev/null
++++ b/tests/librepgp/yuri.sec.asc
+@@ -0,0 +1,17 @@
++-----BEGIN PGP PRIVATE KEY BLOCK-----
++
++lFgEaVunwBYJKwYBBAHaRw8BAQdA/5ttGbkpp+UmsVlFHBOzHN7P8IA/nNVQcYU/
++6lps7PcAAP4s4b8rwU/IzNb/l4PEjlAwaLu/QOD3mKNKhARWavJuLhKutBdZdXJp
++IDx5dXJpQGV4YW1wbGUub3JnPoivBBMWCgBXFiEEKocG72p54LYV7RKXX9N5Z1mK
++Q1MFAmlbp8AbFIAAAAAABAAObWFudTIsMi41KzEuMTIsMiwyAhsDBQsJCAcCAiIC
++BhUKCQgLAgQWAgMBAh4HAheAAAoJEF/TeWdZikNT21AA/RwPzeP9rsy+5mLOrY9K
++6fhF5hIgBjftlHjJ/Hu/Id8KAQDVpcNtJWw97vob61Vd3zVNMcOkGqp96PBfSZpD
++JLcgD5yOBWlbp8ASAAAAQgMrZW8Bv3A7TVy+kSlL0rFysg5GTATNxvV4iT6l9wVm
++ah08m+uAhZET3ljMFXsTiR5O4N33RFL9c7BD7xUpAwEKCQAAAAAAOgG/S7dHcpHo
++X2HDDMhnmekxCwKzu5tdwNoqvTL1M633rYs0XSA7//S6zh1ZCtUukKKkENcni9g+
++140dYoiUBBgWCgA8FiEEKocG72p54LYV7RKXX9N5Z1mKQ1MFAmlbp8AbFIAAAAAA
++BAAObWFudTIsMi41KzEuMTIsMiwyAhsMAAoJEF/TeWdZikNTOY0A/iJUGUZAkYd0
++dvGeS+OVAYDdbykgfF73Cz7o+TVLEy1IAQCj2dS92ugrRi8FJ3OPHZlYUfbAjFfW
++uLzcS6hYGvRdDA==
++=t4xG
++-----END PGP PRIVATE KEY BLOCK-----
+diff --git a/tests/librepgp/zeros-ed25519.sec.asc b/tests/librepgp/zeros-ed25519.sec.asc
+new file mode 100644
+index 0000000..67735b6
+--- /dev/null
++++ b/tests/librepgp/zeros-ed25519.sec.asc
+@@ -0,0 +1,17 @@
++-----BEGIN PGP PRIVATE KEY BLOCK-----
++
++lGEFaysiTxYAAAAtCSsGAQQB2kcPAQEHQJiZc+dQvctGXw4lqAGoIa6aztPWKT8q
++9BbivkoqNUjOAAAAAAAiAQDL5FtAUB+gaWtjuJgqia5BKSCkBM3gkPaHN5VuOcpx
++0Q+ttAV2NTMzMoixBRMWCgBjIiEFO+BRiKG+so49lfne71eYXRmRPg77qgrsoWu/
++k7zyMKwFAmsrIk8bFIAAAAAABAAObWFudTIsMi41KzEuMTIsMiwyAhsDBQsJCAcC
++AiICBhUKCQgLAgQWAgMBAh4HAheAAABGTAEA8v976bYW7QV43MVxvzKsVfCmjBxt
++n7YFgFEI5nTVyDsA/2clkhAGLUKL1VWqrweZb48gqWigYqG/2k63RgttsoIOnGEF
++aysiUBYAAAAtCSsGAQQB2kcPAQEHQJ1KxRXyHRVMg7IdBCmLk8GfYCta1omXv2Ep
++CvI4yoMVAAAAAAAiAQAADCVYo3VsCXXm0EVhfrXN1uzWNZrv8Oqy+muaeyeHMREj
++iQEPBRgWCgBIIiEFO+BRiKG+so49lfne71eYXRmRPg77qgrsoWu/k7zyMKwFAmsr
++IlAbFIAAAAAABAAObWFudTIsMi41KzEuMTIsMiwyAhsCAHl4IAUZFgoAKSIhBRXR
++y3832wFioo1Acod4n/alhNT6uQ1XbMLEity2MaHXBQJrKyJQAAC8WwD/bikPkctm
++4NDdguyXKEeMKscoG0tclzQI34lGohIwX1IBAO9UxR5JIOE5LYJCyBOVBMBzVpBk
++ckEIlFmHNqCaetsO1swBAIXmetzUOiPCVZpawBsMagZniHmrMhE9WeMiIqZfa8Id
++AP9RMu/rCCLz5hqzO2DacyUEsV2lGpm3REgbxE55AxzTBg==
++-----END PGP PRIVATE KEY BLOCK-----
+diff --git a/tests/librepgp/zeros-ed448.sec.asc b/tests/librepgp/zeros-ed448.sec.asc
+new file mode 100644
+index 0000000..cb785f2
+--- /dev/null
++++ b/tests/librepgp/zeros-ed448.sec.asc
+@@ -0,0 +1,19 @@
++-----BEGIN PGP PRIVATE KEY BLOCK-----
++
++lIwFaysiCBYAAAA/AytlcQHHYu4Ddj/g5Z4soyHTb5zSN4XEnSd6RygbkXOY+zU0
++8V3byJXRErbGN7kvcd8TUPt2MzRl4Zl0moSAAAAAAAA7Aci4grsBxgmDe5BlCIeb
++VYueIsd607VsJ7Td7LJ5e1vQ+zgBBWzEfiEkNmnUfKraj3Xwj4QFavUQQm8cwLQD
++azExiOMFExYKAGMiIQXdb6FcrDXT7wHScuqNyexytBIn318vvWljMGAECs4PcwUC
++aysiCBsUgAAAAAAEAA5tYW51MiwyLjUrMS4xMiwyLDICGwMFCwkIBwICIgIGFQoJ
++CAsCBBYCAwECHgcCF4AAAGtRAcidj4mioGp3JLqfQDUUL6JcVWYTL/dNvOSaMkUV
++c/M4mudP6YXAts9x0wURzbi06oqhHmNekoLhkgABxiAnN36ODspQRgzibHt1qVvd
+++fnIf01YU5zu7xqZPn8iXHK3rlz8PYklXdRHKZmxz1pq3Hj3ZFsHAJyOBWsrIggS
++AAAAQgMrZW8Bvin9PFYOVbAG/N5c+WafC2O8EjvArPmLdw7Ub929HO1z0qoreu4F
++rmge0G3PdLCqABBe9xahNIvAAwEKCQAAAAAAOgG/WIvSrKLZ6iDd1+5Q/krS9/ev
++w4mK9C9woHIiJnd7Q/C4fq8E0eTPRhsygTg12wV32REs+cD+euIgpYjIBRgWCgBI
++IiEF3W+hXKw10+8B0nLqjcnscrQSJ99fL71pYzBgBArOD3MFAmsrIggbFIAAAAAA
++BAAObWFudTIsMi41KzEuMTIsMiwyAhsMAAAc0gHIAE+R/aw6MATn/PWmFUWJCTzk
++kVDsXtyw9uRtgkrjPJu3vt4Z4w7j00/Ng4jLY5spwvXRjWMBoGAAAcUUsW+6WDpY
++DVcEVS3DYPg3SDMRBH2ZIwEa+j3trBGr6Mkx2vOcczTPz2E1ZnTz5xCoNJp+GchF
++GwA=
++-----END PGP PRIVATE KEY BLOCK-----
+diff --git a/tests/librepgp/zoe.pub.asc b/tests/librepgp/zoe.pub.asc
+new file mode 100644
+index 0000000..db551f0
+--- /dev/null
++++ b/tests/librepgp/zoe.pub.asc
+@@ -0,0 +1,30 @@
++-----BEGIN PGP PUBLIC KEY BLOCK-----
++
++mQERBWlbp8ABAAABBwgA0JwO8wF2kUyg6/VDXV1/JH/x9c3nPMoHmRb9wOpBfLpK
++vm/5Gy7RagIn4CEImpy/38ROISx4aHcrRSBRqAg60f61R0WXR03UgdlG/AiXO+OP
++fS+xsXWxRtmoGvu9uV0lGXCobyFo12dMFn+Al5AP85xJteqeKaMq0qnyHJXwireg
++5R47xmK+mi6ZP7+JwtWP4TRxYvor5v+LaP16+W+Fbb9bvCORhlIXTwRNIrMnDYT5
++pE3YqJhBVokHypRhRAXlOlMZvuXm6P8jJH5jL2rXsmBjoZ0+bk6Kg+7gJdTVofZm
++Bwplye3/20ugIxpKg2g8rOa2ZUVR1CoWVOiKJ5IyxwARAQABtBVab2UgPHpvZUBl
++eGFtcGxlLm9yZz6JAVMFEwEKAEciIQXvqyFW5/8riWy6MWOfgrpcJi9i0ZZcOoXm
++ZdoUozvgCAUCaVunwAIbAwULCQgHAgIiAgYVCgkICwIEFgIDAQIeBwIXgAAAWLYH
++/RAy0P7duLuhW4CjqHURedtOnV4qnKC61+K7Z7R4FTa5+QDo607B0exLlfi8cAJ3
++Rc8yfm2hNf06NY9nP7wZ77jlSChRZrCycKxSZow6YKzcW7ILIiJF2H+rD4I5Pn4S
++b4CYcoQTW7tzUWs78SRU5w99hkm0ah/IUIi17Gr3l4Fi7/LaSX/MVWTFm6U5Cifc
++WwD5yHuDXQo3R4PKdnEIuSb9AJGhwJWHLc3fVIQX6lFUJB2G4IPNyek5R4NzipP9
++yw5p3lDK7DwBjCYhTbXYyWdJo+SfuAiPwRiLKQ9sLSA2x7WJOmgYhW+nPyzl9FsW
++ts86lZaOoc0HS1GOqY99lXS5AREFaVunwAEAAAEHCACqJlTyItGO7C+cCV10YAa4
++cxOYP1ofrOXKhkwpmBR0H5vJEniW4nTRxUfe1RvUKPHjRVtp1A5/uPLLcIlwFlT7
++pxKfLDWYxk1VKEu079dDfo0t0N/jHwhvWZykvn1CAB3BybA/zV22GXu2AyuNCTO8
++DPEnYv07wtFmGcfY4By3+GP0mikPgik4KXdPy7ykSskEJ39CBmBKEw+fW777ChkJ
++/r/hSDv1YGNQBNbv9QayuR+RIVYwhQjhvwOYuSgJmz5fvQX69NQA1aZy9rkfH+4X
++8ZGo7AW6JMWMo8UYT+e28HwqAgeWE3worjdDA5g5wogvlG029xQpS5tcQJt20PBt
++ABEBAAGJATgFGAEKACwiIQXvqyFW5/8riWy6MWOfgrpcJi9i0ZZcOoXmZdoUozvg
++CAUCaVunwAIbDAAAWagH/1rxWZ1z6WJdiEGaJypNaLWPq4lTIYEuNC0lgECqvzrX
++/p3f/fmBzlmWaDbGc+RD8DqfBxBXQ+fEh4y3X2X3AEv1Fe7FuuEoTtVk3G3WWfvM
++k4ARFbDOAS+9Z3TyZDAvKLw2n8AS58K7pbIEBBstDUNPE6yPFiBJ9SXs4G9XAkBQ
++aHmgIJFdtggazt1UmtzIL1lR0HXrunnT3f4TUGVSzjG3RcD32urd2Rh30S589Ch7
++ekSmcE5YRwVQ3xE5ROFMr7ibRJvb9dZBpuI3/HOHJgmgxNfZaKMTVDtBcUlmZztr
++Dc6uUFlU4wl1HHoLJi1vL9g4ePGPp6XxxRmOd2BScmQ=
++=z2I/
++-----END PGP PUBLIC KEY BLOCK-----
+diff --git a/tests/librepgp/zoe.sec.asc b/tests/librepgp/zoe.sec.asc
+new file mode 100644
+index 0000000..3526264
+--- /dev/null
++++ b/tests/librepgp/zoe.sec.asc
+@@ -0,0 +1,59 @@
++-----BEGIN PGP PRIVATE KEY BLOCK-----
++
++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
++=Z8Ca
++-----END PGP PRIVATE KEY BLOCK-----
