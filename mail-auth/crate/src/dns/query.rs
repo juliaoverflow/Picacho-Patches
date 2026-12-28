@@ -44,39 +44,39 @@ impl From<QueryError> for Error {
 #[cfg(not(any(test, feature = "test")))]
 impl MessageAuthenticator {
     pub(crate) fn resolve_txt(&self, key: &str) -> impl Future<Output = QueryResult<Vec<Vec<u8>>>> {
-        self.query_txt(key)
+        Box::pin(self.query_txt(key))
     }
 
     pub(crate) fn resolve_mx(
         &self,
         key: &str,
     ) -> impl Future<Output = QueryResult<Vec<(u16, Box<str>)>>> {
-        self.query_mx(key)
+        Box::pin(self.query_mx(key))
     }
 
     pub(crate) fn resolve_ipv4(
         &self,
         key: &str,
     ) -> impl Future<Output = QueryResult<Arc<[Ipv4Addr]>>> {
-        self.query_ipv4(key)
+        Box::pin(self.query_ipv4(key))
     }
 
     pub(crate) fn resolve_ipv6(
         &self,
         key: &str,
     ) -> impl Future<Output = QueryResult<Arc<[Ipv6Addr]>>> {
-        self.query_ipv6(key)
+        Box::pin(self.query_ipv6(key))
     }
 
     pub(crate) fn resolve_ptr(
         &self,
         addr: IpAddr,
     ) -> impl Future<Output = QueryResult<Arc<[Box<str>]>>> {
-        self.query_ptr(addr)
+        Box::pin(self.query_ptr(addr))
     }
 
     pub(crate) fn resolve_exists(&self, key: &str) -> impl Future<Output = crate::Result<bool>> {
-        self.query_exists(key)
+        Box::pin(self.query_exists(key))
     }
 }
 
@@ -87,7 +87,7 @@ impl MessageAuthenticator {
             return mock_query(key);
         }
 
-        self.query_txt(key).await
+        Box::pin(self.query_txt(key)).await
     }
 
     pub(crate) async fn resolve_mx(&self, key: &str) -> QueryResult<Vec<(u16, Box<str>)>> {
@@ -95,7 +95,7 @@ impl MessageAuthenticator {
             return mock_query(key);
         }
 
-        self.query_mx(key).await
+        Box::pin(self.query_mx(key)).await
     }
 
     pub(crate) async fn resolve_ipv4(&self, key: &str) -> QueryResult<Arc<[Ipv4Addr]>> {
@@ -103,7 +103,7 @@ impl MessageAuthenticator {
             return mock_query(key);
         }
 
-        self.query_ipv4(key).await
+        Box::pin(self.query_ipv4(key)).await
     }
 
     pub(crate) async fn resolve_ipv6(&self, key: &str) -> QueryResult<Arc<[Ipv6Addr]>> {
@@ -111,7 +111,7 @@ impl MessageAuthenticator {
             return mock_query(key);
         }
 
-        self.query_ipv6(key).await
+        Box::pin(self.query_ipv6(key)).await
     }
 
     pub(crate) async fn resolve_ptr(&self, addr: IpAddr) -> QueryResult<Arc<[Box<str>]>> {
@@ -119,7 +119,7 @@ impl MessageAuthenticator {
             return mock_query(&addr.to_string());
         }
 
-        self.query_ptr(addr).await
+        Box::pin(self.query_ptr(addr)).await
     }
 
     pub(crate) async fn resolve_exists(&self, key: &str) -> crate::Result<bool> {
@@ -130,7 +130,7 @@ impl MessageAuthenticator {
             };
         }
 
-        self.query_exists(key).await
+        Box::pin(self.query_exists(key)).await
     }
 }
 
@@ -408,6 +408,37 @@ mod test {
             Ok(false)
         );
         assert_eq!(is_cached(&caches, MISSING), [false; 4]);
+    }
+
+    // `ipv4_exists` answers from the A cache, queries otherwise and stores nothing.
+    #[tokio::test]
+    async fn ipv4_exists_uses_the_cache() {
+        let resolver = resolver();
+        let caches = DummyCaches::new();
+        let expires = Instant::now() + Duration::from_secs(60);
+        let exists = |name| resolver.ipv4_exists(name, Some(&caches.ipv4));
+        let records = |records| {
+            Ok(RecordSet {
+                records,
+                dnssec_status: DnssecStatus::Indeterminate,
+            })
+        };
+
+        assert_eq!(
+            exists(SERVFAIL).await,
+            Err(Error::Dns(DnsError::Resolver(String::new())))
+        );
+        assert_eq!(exists(MISSING).await, Ok(false));
+        assert_eq!(is_cached(&caches, MISSING), [false; 4]);
+
+        for (entry, expected) in [
+            (Err(NXDOMAIN), false),
+            (records(Arc::new([])), false),
+            (records(Arc::new([Ipv4Addr::LOCALHOST])), true),
+        ] {
+            caches.ipv4.insert(SERVFAIL.into(), entry, expires);
+            assert_eq!(exists(SERVFAIL).await, Ok(expected));
+        }
     }
 
     // A cached parse result only answers lookups of its own record type.

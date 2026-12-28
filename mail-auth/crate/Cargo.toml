@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "mail-auth"
-version = "0.17.3"
+version = "0.17.5"
 authors = ["Stalwart Labs <hello@stalw.art>"]
 build = false
 autolib = false
@@ -56,7 +56,10 @@ dns-doh = [
     "dep:web-time",
     "dep:hickory-proto",
 ]
-dns-hickory = ["dep:hickory-resolver"]
+dns-hickory = [
+    "dep:hickory-resolver",
+    "dep:once_cell",
+]
 generate = [
     "rsa",
     "rand",
@@ -190,6 +193,12 @@ features = [
 optional = true
 default-features = false
 
+[dependencies.once_cell]
+version = "1.20"
+features = ["std"]
+optional = true
+default-features = false
+
 [dependencies.rand]
 version = "0.10"
 optional = true
@@ -251,7 +260,6 @@ features = [
 version = "0.13"
 features = [
     "rustls",
-    "webpki-roots",
     "http2",
     "json",
     "query",

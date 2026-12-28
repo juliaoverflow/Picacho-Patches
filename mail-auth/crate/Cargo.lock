@@ -1932,7 +1932,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "mail-auth"
-version = "0.17.3"
+version = "0.17.5"
 dependencies = [
  "aws-lc-rs",
  "criterion",
@@ -1946,6 +1946,7 @@ dependencies = [
  "mail-parser",
  "memchr",
  "ml-dsa",
+ "once_cell",
  "rand",
  "reqwest",
  "rsa",
@@ -2558,7 +2559,6 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
- "webpki-roots",
 ]
 
 [[package]]
