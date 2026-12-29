@@ -88,8 +88,9 @@ impl DsaPublicParams {
             g > nz_one && *g < (p.clone()).into() && g.pow_mod(q, p) == **nz_one,
             "g does not generate a subgroup of order q"
         );
-        // `q` divides `p - 1`, and verifying brings it to the width of `p`.
-        ensure!(*q.as_ref() < *p.as_ref(), "q is not smaller than p");
+        // `q` divides `p - 1`, so `p` is far longer. Verifying multiplies two numbers as
+        // long as `q` in the width of `p`, and panics where that doesn't hold them.
+        ensure!(p.bit_width() >= 2 * q.bit_width(), "p is too short for q");
 
         let key = dsa::VerifyingKey::from_components(components, y)?;
 

@@ -129,7 +129,9 @@ checking and verifying asserts it: a key with a shorter one panicked
 (crypto-bigint, in release builds too) wherever it was parsed, so a mail could
 carry it in an Autocrypt header. `DsaPublicParams::try_from_mpi`
 (`src/types/params/public/dsa.rs`) now brings both to the width of `p`, and
-refuses a `q` that isn't smaller than `p`, which verifying would cut short.
+refuses a `p` less than twice as long as `q`, with which verifying a signature
+overflows (no real key comes near: `p` has 1,024 bits and more, `q` 256 at
+most).
 
 `tests/odd_lengths.rs` makes key packets of every algorithm by hand, with
 parameters of lengths no program writes, reads each and verifies and encrypts

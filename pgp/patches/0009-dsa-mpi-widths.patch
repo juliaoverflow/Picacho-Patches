@@ -16,7 +16,7 @@ index 761c19c..1578bdc 100644
  name = "parsing_time"
  path = "tests/parsing_time.rs"
 diff --git a/src/types/params/public/dsa.rs b/src/types/params/public/dsa.rs
-index 25c659a..ddf1c89 100644
+index 25c659a..987c460 100644
 --- a/src/types/params/public/dsa.rs
 +++ b/src/types/params/public/dsa.rs
 @@ -1,9 +1,10 @@
@@ -50,12 +50,13 @@ index 25c659a..ddf1c89 100644
          let (p, q, g) = (components.p(), components.q(), components.g());
  
          // A short `q`, a `g` of 1, or a `g` whose order does not divide `q` lets anyone forge
-@@ -77,8 +88,10 @@ impl DsaPublicParams {
+@@ -77,8 +88,11 @@ impl DsaPublicParams {
              g > nz_one && *g < (p.clone()).into() && g.pow_mod(q, p) == **nz_one,
              "g does not generate a subgroup of order q"
          );
-+        // `q` divides `p - 1`, and verifying brings it to the width of `p`.
-+        ensure!(*q.as_ref() < *p.as_ref(), "q is not smaller than p");
++        // `q` divides `p - 1`, so `p` is far longer. Verifying multiplies two numbers as
++        // long as `q` in the width of `p`, and panics where that doesn't hold them.
++        ensure!(p.bit_width() >= 2 * q.bit_width(), "p is too short for q");
  
 -        let key = dsa::VerifyingKey::from_components(components, y.into())?;
 +        let key = dsa::VerifyingKey::from_components(components, y)?;
@@ -64,10 +65,10 @@ index 25c659a..ddf1c89 100644
      }
 diff --git b/tests/odd_lengths.rs b/tests/odd_lengths.rs
 new file mode 100644
-index 0000000..d841091
+index 0000000..0c6d96b
 --- /dev/null
 +++ b/tests/odd_lengths.rs
-@@ -0,0 +1,244 @@
+@@ -0,0 +1,261 @@
 +//! Public key packets made by hand, with parameters of lengths that no program writes: none of
 +//! them may panic, whether it's read, or used to verify or encrypt.
 +//!
@@ -171,6 +172,23 @@ index 0000000..d841091
 +            assert!(read, "p of {p_octets} octets");
 +        }
 +    }
++}
++
++#[test]
++fn a_dsa_p_too_short_for_q_is_refused() {
++    // 2 has order 168 modulo 2^168 - 1, and `q` is a multiple of that longer
++    // than half of `p`: verifying would overflow.
++    // 168 << 153: 161 bits.
++    let mut q = vec![0x01, 0x50];
++    q.extend([0; 19]);
++    let material = [
++        mpi(&[0xff; 21]),
++        mpi(&q),
++        mpi(&[2]),
++        mpi(&[2]),
++    ]
++    .concat();
++    assert_eq!(run(17, &material), Ok(false));
 +}
 +
 +#[test]

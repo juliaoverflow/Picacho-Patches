@@ -104,6 +104,23 @@ fn dsa_keys_with_short_g_and_y_are_read_and_used() {
 }
 
 #[test]
+fn a_dsa_p_too_short_for_q_is_refused() {
+    // 2 has order 168 modulo 2^168 - 1, and `q` is a multiple of that longer
+    // than half of `p`: verifying would overflow.
+    // 168 << 153: 161 bits.
+    let mut q = vec![0x01, 0x50];
+    q.extend([0; 19]);
+    let material = [
+        mpi(&[0xff; 21]),
+        mpi(&q),
+        mpi(&[2]),
+        mpi(&[2]),
+    ]
+    .concat();
+    assert_eq!(run(17, &material), Ok(false));
+}
+
+#[test]
 fn keys_with_parameters_of_any_length_dont_panic() {
     const LENGTHS: [usize; 12] = [0, 1, 2, 7, 8, 9, 31, 32, 33, 65, 133, 257];
     let value = |len: usize, first: u8| {
