@@ -65,10 +65,10 @@ index 25c659a..987c460 100644
      }
 diff --git b/tests/odd_lengths.rs b/tests/odd_lengths.rs
 new file mode 100644
-index 0000000..0c6d96b
+index 0000000..6991694
 --- /dev/null
 +++ b/tests/odd_lengths.rs
-@@ -0,0 +1,261 @@
+@@ -0,0 +1,269 @@
 +//! Public key packets made by hand, with parameters of lengths that no program writes: none of
 +//! them may panic, whether it's read, or used to verify or encrypt.
 +//!
@@ -188,6 +188,14 @@ index 0000000..0c6d96b
 +        mpi(&[2]),
 +    ]
 +    .concat();
++    assert_eq!(run(17, &material), Ok(false));
++
++    // `p` shorter than `q` itself: checking a signature by it panics.
++    let mut q = vec![0x80];
++    q.extend([0; 19]);
++    let mut less = vec![0xff; 8];
++    less[7] = 0xfe;
++    let material = [mpi(&[0xff; 8]), mpi(&q), mpi(&less), mpi(&less)].concat();
 +    assert_eq!(run(17, &material), Ok(false));
 +}
 +

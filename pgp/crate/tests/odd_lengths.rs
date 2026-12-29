@@ -118,6 +118,14 @@ fn a_dsa_p_too_short_for_q_is_refused() {
     ]
     .concat();
     assert_eq!(run(17, &material), Ok(false));
+
+    // `p` shorter than `q` itself: checking a signature by it panics.
+    let mut q = vec![0x80];
+    q.extend([0; 19]);
+    let mut less = vec![0xff; 8];
+    less[7] = 0xfe;
+    let material = [mpi(&[0xff; 8]), mpi(&q), mpi(&less), mpi(&less)].concat();
+    assert_eq!(run(17, &material), Ok(false));
 }
 
 #[test]
