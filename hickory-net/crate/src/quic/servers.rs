@@ -85,6 +85,15 @@ pub fn forget_servers() {
     known().clear();
 }
 
+/// Has the servers that didn't answer over QUIC tried again at once: for a change of network.
+/// What else is known of them stays, so one handshake lost just after the change doesn't have a
+/// server that answered lately left alone.
+pub fn try_silent_servers_again() {
+    for server in known().iter_mut() {
+        server.unanswered = None;
+    }
+}
+
 impl Server {
     fn read<T>(&self, read: impl FnOnce(&Known) -> T) -> Option<T> {
         known().iter().find(|k| k.server == *self).map(read)
@@ -237,5 +246,25 @@ mod tests {
         now += SUPPORTED_FOR;
         server.failed(now);
         assert!(server.is_left_alone(now));
+    }
+
+    #[test]
+    fn a_change_of_network_keeps_what_answered() {
+        let server = Server {
+            at: SocketAddr::from(([192, 0, 2, 77], 853)),
+            name: Arc::from("changed.example"),
+            from: None,
+        };
+        let now = Instant::now();
+        server.change(|k| {
+            k.answered = Some(now);
+            k.unanswered = Some((now, FIRST_WAIT));
+        });
+        try_silent_servers_again();
+        assert!(!server.is_left_alone());
+        assert_eq!(server.read(|k| k.answered), Some(Some(now)));
+        // A handshake lost now doesn't count against one that answered lately.
+        server.change(|k| k.failed(now));
+        assert!(!server.is_left_alone());
     }
 }

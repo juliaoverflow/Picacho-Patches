@@ -81,6 +81,8 @@ hickory-resolver connects again and sends it there.
 The longest a silent server of 0006 is left alone is two minutes, not an hour:
 after an outage of over an hour, a chosen service's lookups stayed off for up
 to another hour.
+`try_silent_servers_again` has them tried again at once, for a change of
+network, and keeps what else is known of them.
 
 Remove a patch when Picacho moves to an upstream release that does the same.
 
