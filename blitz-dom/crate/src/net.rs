@@ -674,14 +674,7 @@ pub(crate) fn decode_picture(
     });
     let mut data = match kept {
         Some((w, h)) => {
-            // Shrunk before it's made RGBA, so that isn't done at full size.
-            let small = image.thumbnail_exact(w, h);
-            drop(image);
-            crate::node::RasterImageData::new(
-                width,
-                height,
-                Arc::new(small.into_rgba8().into_raw()),
-            )
+            crate::node::RasterImageData::new(width, height, Arc::new(shrink(image, w, h)))
         }
         None => crate::node::RasterImageData::new(
             width,
@@ -694,6 +687,36 @@ pub(crate) fn decode_picture(
         data.source = Some(bytes.clone());
     }
     Ok(data)
+}
+
+/// The RGBA pixels of `image` made `width` × `height`.
+fn shrink(image: image::DynamicImage, width: u32, height: u32) -> Vec<u8> {
+    // Without alpha, shrunk before it's made RGBA, so that isn't done at full size.
+    if !image.color().has_alpha() {
+        let small = image.thumbnail_exact(width, height);
+        drop(image);
+        return small.into_rgba8().into_raw();
+    }
+    // Colors are averaged by their alpha: the color of what is see-through,
+    // black as often as not, would darken the edges.
+    let mut full = image.into_rgba8();
+    for pixel in full.pixels_mut() {
+        let alpha = u32::from(pixel.0[3]);
+        for c in &mut pixel.0[..3] {
+            *c = ((u32::from(*c) * alpha + 127) / 255) as u8;
+        }
+    }
+    let mut small = image::imageops::thumbnail(&full, width, height);
+    drop(full);
+    for pixel in small.pixels_mut() {
+        let alpha = u32::from(pixel.0[3]);
+        if alpha > 0 {
+            for c in &mut pixel.0[..3] {
+                *c = ((u32::from(*c) * 255 + alpha / 2) / alpha).min(255) as u8;
+            }
+        }
+    }
+    small.into_raw()
 }
 
 #[cfg(test)]

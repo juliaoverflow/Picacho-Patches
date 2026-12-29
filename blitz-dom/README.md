@@ -159,6 +159,9 @@ down), and its file is kept to decode it again when a wider view asks for more.
 Its own size stays its size for layout. blitz-paint's 0005 draws such a
 picture; without a limit nothing changes.
 
+A picture with alpha is shrunk with its colors multiplied by it, so the color
+of what is see-through doesn't darken the edges.
+
 Remove when upstream decodes pictures at the size they're shown.
 
 ## Upgrading
