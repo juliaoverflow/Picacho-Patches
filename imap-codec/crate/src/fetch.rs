@@ -672,7 +672,7 @@ mod tests {
             (MAX_NAMES, "a", "(FLAGS (", "))"),
             (MAX_NAMES, "a", "(X-GM-LABELS (", "))"),
             (1_000, "/a", "(ANNOTATION (", "))"),
-            (100, "a b", "(ANNOTATION (/a (", ")))"),
+            (100, r#"a "b""#, "(ANNOTATION (/a (", ")))"),
         ] {
             assert!(att(most, item, open, close), "{open}");
             assert!(!att(most + 1, item, open, close), "{open}");
@@ -681,17 +681,21 @@ mod tests {
 
     #[test]
     fn test_lists_of_names_are_bounded() {
-        use crate::{decode::Decoder, ResponseCodec};
+        use crate::{ResponseCodec, decode::Decoder};
 
-        let names = |count: usize| vec!["a"; count].join(" ");
-        for (open, close) in [
-            ("* FLAGS (", ")"),
-            ("* CAPABILITY ", ""),
-            ("* OK [PERMANENTFLAGS (", ")] ok"),
+        // Whether the list is read as one. A response code that doesn't read
+        // is taken for the text after `OK`, and keeps no list.
+        for (open, close, read) in [
+            ("* FLAGS (", ")", "Flags("),
+            ("* CAPABILITY ", "", "Capability("),
+            ("* OK [PERMANENTFLAGS (", ")] ok", "PermanentFlags("),
         ] {
-            let decodes = |count| {
-                let line = format!("{open}{}{close}\r\n", names(count));
-                ResponseCodec::default().decode(line.as_bytes()).is_ok()
+            let decodes = |count: usize| {
+                let names = vec!["a"; count].join(" ");
+                let line = format!("{open}{names}{close}\r\n");
+                ResponseCodec::default()
+                    .decode(line.as_bytes())
+                    .is_ok_and(|(_, response)| format!("{response:?}").contains(read))
             };
             assert!(decodes(MAX_NAMES), "{open}");
             assert!(!decodes(MAX_NAMES + 1), "{open}");
