@@ -1,6 +1,6 @@
 //! Interacting with the different kinds of PDF fonts.
 
-use crate::context::Context;
+use crate::context::{ActiveStreams, Context};
 use crate::context::InterpreterCache;
 use crate::device::Device;
 use crate::interpret::state::State;
@@ -96,7 +96,7 @@ pub struct Type3Glyph<'a> {
     pub(crate) cache: InterpreterCache<'a>,
     pub(crate) xref: &'a XRef,
     pub(crate) settings: InterpreterSettings,
-    pub(crate) nesting_depth: u32,
+    pub(crate) active_streams: ActiveStreams,
 }
 
 impl<'a> Type3Glyph<'a> {
@@ -153,7 +153,6 @@ pub(crate) fn get_glyph<'a>(
     match font.glyph(glyph, char_code) {
         FontGlyph::Outline(outline) => Glyph::Outline(outline),
         FontGlyph::Type3(glyph) => {
-            let nesting_depth = ctx.nesting_depth().saturating_add(1);
 
             Glyph::Type3(Box::new(Type3Glyph {
                 stroke_paint: ctx.get_paint(true),
@@ -164,7 +163,7 @@ pub(crate) fn get_glyph<'a>(
                 cache: ctx.interpreter_cache.clone(),
                 xref: ctx.xref,
                 settings: ctx.settings.clone(),
-                nesting_depth,
+                active_streams: ctx.active_streams().clone(),
             }))
         }
     }

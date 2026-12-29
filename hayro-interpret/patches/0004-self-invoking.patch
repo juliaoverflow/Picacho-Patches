@@ -1,0 +1,311 @@
+Content streams that draw themselves are skipped: hayro commit 77ebc12 (#2171), for 0.10.0.
+
+diff --git a/src/context.rs b/src/context.rs
+index 401b017..991d308 100644
+--- a/src/context.rs
++++ b/src/context.rs
+@@ -15,12 +15,16 @@ use crate::{
+ use hayro_syntax::content::ops::Transform;
+ use hayro_syntax::object::Dict;
+ use hayro_syntax::object::Name;
++use hayro_syntax::object::ObjectIdentifier;
+ use hayro_syntax::page::Resources;
+ use hayro_syntax::xref::XRef;
+ use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape};
+-use smallvec::smallvec;
++use smallvec::{SmallVec, smallvec};
+ 
+-pub(crate) const MAX_NESTED_INTERPRETATION_DEPTH: u32 = 50;
++const MAX_NESTED_INTERPRETATION_DEPTH: usize = 50;
++
++/// The content streams being interpreted, outermost first.
++pub(crate) type ActiveStreams = SmallVec<[ObjectIdentifier; 4]>;
+ 
+ /// A cache shared by interpreter invocations on the same document.
+ // TODO: Cache keys are only unique within a document (streams, for example, are keyed by
+@@ -60,7 +64,7 @@ pub struct Context<'a> {
+     pub(crate) interpreter_cache: InterpreterCache<'a>,
+     pub(crate) xref: &'a XRef,
+     pub(crate) ocg_state: OcgState,
+-    nesting_depth: u32,
++    active_streams: ActiveStreams,
+     pub(crate) shape_paints: Option<(Paint<'a>, Paint<'a>)>,
+     pub(crate) glyph_scratch: Vec<PositionedGlyph<'a>>,
+ }
+@@ -76,7 +80,8 @@ impl<'a> Context<'a> {
+     ) -> Self {
+         let state = State::new(initial_transform);
+ 
+-        Self::new_with(initial_transform, bbox, cache, xref, settings, state, 0)
++        let active = ActiveStreams::new();
++        Self::new_with(initial_transform, bbox, cache, xref, settings, state, active)
+     }
+ 
+     pub(crate) fn new_with(
+@@ -86,7 +91,7 @@ impl<'a> Context<'a> {
+         xref: &'a XRef,
+         settings: InterpreterSettings,
+         state: State<'a>,
+-        nesting_depth: u32,
++        active_streams: ActiveStreams,
+     ) -> Self {
+         let ocg_state = {
+             let root_ref = xref.root_id();
+@@ -107,7 +112,7 @@ impl<'a> Context<'a> {
+             path: BezPath::new(),
+             interpreter_cache: cache.clone(),
+             ocg_state,
+-            nesting_depth,
++            active_streams,
+             shape_paints: None,
+             glyph_scratch: Vec::new(),
+         }
+@@ -361,22 +366,27 @@ impl<'a> Context<'a> {
+         self.stack.len()
+     }
+ 
+-    pub(crate) fn nesting_depth(&self) -> u32 {
+-        self.nesting_depth
++    pub(crate) fn active_streams(&self) -> &ActiveStreams {
++        &self.active_streams
+     }
+ 
+-    pub(crate) fn begin_nested_interpretation(&mut self) -> bool {
+-        if self.nesting_depth >= MAX_NESTED_INTERPRETATION_DEPTH {
++    /// Whether `stream` may be interpreted here: not one of those being
++    /// interpreted already (it would draw itself over and over), nor deeper
++    /// than the limit.
++    pub(crate) fn begin_nested_interpretation(&mut self, stream: ObjectIdentifier) -> bool {
++        if self.active_streams.len() >= MAX_NESTED_INTERPRETATION_DEPTH
++            || self.active_streams.contains(&stream)
++        {
+             return false;
+         }
+ 
+-        self.nesting_depth += 1;
++        self.active_streams.push(stream);
+ 
+         true
+     }
+ 
+     pub(crate) fn end_nested_interpretation(&mut self) {
+-        self.nesting_depth = self.nesting_depth.saturating_sub(1);
++        self.active_streams.pop();
+     }
+ 
+     pub(crate) fn fallback_font(&self) -> Option<TextStateFont<'a>> {
+diff --git a/src/font/mod.rs b/src/font/mod.rs
+index 52a8468..7356179 100644
+--- a/src/font/mod.rs
++++ b/src/font/mod.rs
+@@ -1,6 +1,6 @@
+ //! Interacting with the different kinds of PDF fonts.
+ 
+-use crate::context::Context;
++use crate::context::{ActiveStreams, Context};
+ use crate::context::InterpreterCache;
+ use crate::device::Device;
+ use crate::interpret::state::State;
+@@ -96,7 +96,7 @@ pub struct Type3Glyph<'a> {
+     pub(crate) cache: InterpreterCache<'a>,
+     pub(crate) xref: &'a XRef,
+     pub(crate) settings: InterpreterSettings,
+-    pub(crate) nesting_depth: u32,
++    pub(crate) active_streams: ActiveStreams,
+ }
+ 
+ impl<'a> Type3Glyph<'a> {
+@@ -153,7 +153,6 @@ pub(crate) fn get_glyph<'a>(
+     match font.glyph(glyph, char_code) {
+         FontGlyph::Outline(outline) => Glyph::Outline(outline),
+         FontGlyph::Type3(glyph) => {
+-            let nesting_depth = ctx.nesting_depth().saturating_add(1);
+ 
+             Glyph::Type3(Box::new(Type3Glyph {
+                 stroke_paint: ctx.get_paint(true),
+@@ -164,7 +163,7 @@ pub(crate) fn get_glyph<'a>(
+                 cache: ctx.interpreter_cache.clone(),
+                 xref: ctx.xref,
+                 settings: ctx.settings.clone(),
+-                nesting_depth,
++                active_streams: ctx.active_streams().clone(),
+             }))
+         }
+     }
+diff --git a/src/font/type3.rs b/src/font/type3.rs
+index 506dfe9..38dcb11 100644
+--- a/src/font/type3.rs
++++ b/src/font/type3.rs
+@@ -19,10 +19,6 @@ pub(crate) fn render_glyph<'a>(
+     paint: &Paint<'a>,
+     device: &mut impl Device<'a>,
+ ) -> Option<()> {
+-    if glyph.nesting_depth > crate::context::MAX_NESTED_INTERPRETATION_DEPTH {
+-        return None;
+-    }
+-
+     let mut state = glyph.state.clone();
+     let root_transform = transform
+         * glyph_transform
+@@ -64,9 +60,13 @@ pub(crate) fn render_glyph<'a>(
+         glyph.xref,
+         glyph.settings.clone(),
+         state,
+-        glyph.nesting_depth,
++        glyph.active_streams.clone(),
+     );
+ 
++    if !context.begin_nested_interpretation(program.obj_id()) {
++        return None;
++    }
++
+     let resources = program
+         .dict()
+         .get(RESOURCES)
+diff --git a/src/pattern.rs b/src/pattern.rs
+index 9441513..711daa5 100644
+--- a/src/pattern.rs
++++ b/src/pattern.rs
+@@ -2,7 +2,7 @@
+ 
+ use crate::cache::Cache;
+ use crate::color::{Color, ColorSpace};
+-use crate::context::{Context, InterpreterCache};
++use crate::context::{ActiveStreams, Context, InterpreterCache};
+ use crate::device::Device;
+ use crate::font::GlyphRun;
+ use crate::interpret::state::{ActiveTransferFunction, PaintState, State};
+@@ -149,7 +149,7 @@ pub struct TilingPattern<'a> {
+     pub(crate) cache: InterpreterCache<'a>,
+     pub(crate) settings: InterpreterSettings,
+     pub(crate) xref: &'a XRef,
+-    nesting_depth: u32,
++    active_streams: ActiveStreams,
+ }
+ 
+ impl Debug for TilingPattern<'_> {
+@@ -188,7 +188,6 @@ impl<'a> TilingPattern<'a> {
+                 .unwrap_or_else(ColorSpace::device_gray);
+             Color::new(cs, paint.color.clone(), 1.0)
+         });
+-        let nesting_depth = ctx.nesting_depth().saturating_add(1);
+         let resources = Resources::new(dict.get(RESOURCES).unwrap_or_default());
+ 
+         Some(Self {
+@@ -204,16 +203,12 @@ impl<'a> TilingPattern<'a> {
+             resources,
+             cache: ctx.interpreter_cache.clone(),
+             xref: ctx.xref,
+-            nesting_depth,
++            active_streams: ctx.active_streams().clone(),
+         })
+     }
+ 
+     /// Interpret the contents of the pattern into the given device.
+     pub fn interpret(&self, device: &mut impl Device<'a>, initial_transform: Affine) -> Option<()> {
+-        if self.nesting_depth > crate::context::MAX_NESTED_INTERPRETATION_DEPTH {
+-            return None;
+-        }
+-
+         let state = State::new(initial_transform);
+ 
+         let mut context = Context::new_with(
+@@ -223,9 +218,13 @@ impl<'a> TilingPattern<'a> {
+             self.xref,
+             self.settings.clone(),
+             state,
+-            self.nesting_depth,
++            self.active_streams.clone(),
+         );
+ 
++        if !context.begin_nested_interpretation(self.stream.obj_id()) {
++            return None;
++        }
++
+         let decoded = self.stream.decoded_data().ok()?;
+         let iter = TypedIter::new(decoded.as_ref());
+ 
+diff --git a/src/x_object/form.rs b/src/x_object/form.rs
+index 37775ca..7f2a053 100644
+--- a/src/x_object/form.rs
++++ b/src/x_object/form.rs
+@@ -4,6 +4,7 @@ use crate::device::Device;
+ use crate::{ClipPath, FillRule, interpret};
+ use hayro_syntax::content::TypedIter;
+ use hayro_syntax::object::Dict;
++use hayro_syntax::object::ObjectIdentifier;
+ use hayro_syntax::object::Stream;
+ use hayro_syntax::object::dict::keys::*;
+ use hayro_syntax::page::Resources;
+@@ -11,6 +12,7 @@ use kurbo::{Affine, Rect, Shape};
+ use std::borrow::Cow;
+ 
+ pub(crate) struct FormXObject<'a> {
++    id: ObjectIdentifier,
+     pub(crate) decoded: Cow<'a, [u8]>,
+     pub(crate) matrix: Affine,
+     pub(crate) bbox: [f32; 4],
+@@ -42,6 +44,7 @@ impl<'a> FormXObject<'a> {
+         };
+ 
+         Some(Self {
++            id: stream.obj_id(),
+             decoded,
+             matrix,
+             is_transparency_group: group.is_some(),
+@@ -63,7 +66,7 @@ impl<'a> FormXObject<'a> {
+             return;
+         }
+ 
+-        if !context.begin_nested_interpretation() {
++        if !context.begin_nested_interpretation(self.id) {
+             return;
+         }
+ 
+diff --git a/src/x_object/soft_mask.rs b/src/x_object/soft_mask.rs
+index 90581c3..d16b8bc 100644
+--- a/src/x_object/soft_mask.rs
++++ b/src/x_object/soft_mask.rs
+@@ -1,6 +1,6 @@
+ use super::form::FormXObject;
+ use crate::color::{Color, ColorComponents, ColorSpace};
+-use crate::context::{Context, InterpreterCache};
++use crate::context::{ActiveStreams, Context, InterpreterCache};
+ use crate::device::Device;
+ use crate::function::{Function, TransferFunction};
+ use crate::interpret::state::State;
+@@ -41,7 +41,7 @@ struct Repr<'a> {
+     settings: InterpreterSettings,
+     background: Color,
+     xref: &'a XRef,
+-    nesting_depth: u32,
++    active_streams: ActiveStreams,
+ }
+ 
+ impl Hash for Repr<'_> {
+@@ -109,7 +109,6 @@ impl<'a> SoftMask<'a> {
+             ),
+             _ => return None,
+         };
+-        let nesting_depth = context.nesting_depth().saturating_add(1);
+         let parent_resources_key = group
+             .resources
+             .is_none()
+@@ -128,7 +127,7 @@ impl<'a> SoftMask<'a> {
+             xref: context.xref,
+             background,
+             parent_resources,
+-            nesting_depth,
++            active_streams: context.active_streams().clone(),
+         })))
+     }
+ 
+@@ -142,7 +141,7 @@ impl<'a> SoftMask<'a> {
+             self.0.xref,
+             self.0.settings.clone(),
+             state,
+-            self.0.nesting_depth,
++            self.0.active_streams.clone(),
+         );
+         self.0
+             .group
