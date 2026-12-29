@@ -11,7 +11,7 @@ patched here.
 
 | Software | Patches |
 | --- | --- |
-| [blitz-dom](blitz-dom) 0.3.0-beta.8 | Tables restacked for narrow screens; text selection hit where it is painted; blocks in tables; email legacy attributes; media device pixel ratio; reduced motion and contrast preferences; SVG images stay inside; inline SVG text stays text, and an SVG's pictures share a pixel budget |
+| [blitz-dom](blitz-dom) 0.3.0-beta.8 | Tables restacked for narrow screens; text selection hit where it is painted; blocks in tables; email legacy attributes; media device pixel ratio; reduced motion and contrast preferences; SVG images stay inside; inline SVG text stays text, and an SVG's pictures share a pixel budget; huge table spans no longer panic |
 | [blitz-paint](blitz-paint) 0.3.0-beta.8 | Inline gradient backgrounds; anonymous table rows; SVG image layers; a budget for gradients and shadows |
 | [boa_engine](boa_engine) 0.22.0 | ICU4X 2.4 accepted |
 | [boa_parser](boa_parser) 0.22.0 | ICU4X 2.4 accepted |

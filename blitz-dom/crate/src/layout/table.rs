@@ -73,6 +73,11 @@ pub struct TableCell {
     style: taffy::Style<Atom>,
 }
 
+/// The most columns one `colspan` or `<col span>` makes, as in HTML.
+const MAX_SPAN: u32 = 1000;
+/// Taffy lays out no more tracks than this (its `MAX_GRID_TRACKS`).
+const MAX_TRACKS: usize = 10_000;
+
 /// Tracks the current column position while walking the table's cells, so that
 /// cells are assigned the same columns Taffy's dense auto-placement will give them
 /// (skipping columns still occupied by rowspan cells from earlier rows).
@@ -103,7 +108,7 @@ impl ColumnCursor {
     }
 
     fn place(&mut self, colspan: u16, rowspan: u16) {
-        let end = self.col + colspan;
+        let end = self.col.saturating_add(colspan);
         if self.rowspans.len() < end as usize {
             self.rowspans.resize(end as usize, 0);
         }
@@ -328,7 +333,9 @@ pub(crate) fn build_table_context(
         column_sizes.pop();
         columns.pop();
     }
-    let num_columns = cursor.num_columns.max(column_sizes.len() as u16);
+    let num_columns = cursor
+        .num_columns
+        .max(u16::try_from(column_sizes.len()).unwrap_or(u16::MAX));
     column_sizes.resize(num_columns as usize, remaining_column);
     if is_fixed {
         // In the fixed table layout algorithm, percentage column widths resolve against
@@ -490,11 +497,10 @@ fn collect_columns(
         }
         DisplayInside::TableColumn => {
             let style = table_taffy_style(&node.primary_styles().unwrap(), wm);
-            let span: u16 = node
+            let span = node
                 .attr(local_name!("span"))
-                .and_then(|val| val.parse::<u16>().ok())
-                .map(|v| v.max(1))
-                .unwrap_or(1);
+                .and_then(|val| val.parse::<u32>().ok())
+                .map_or(1, |v| v.clamp(1, MAX_SPAN) as usize);
             let column: TrackSizingFunction = match style.size.width.tag() {
                 taffy::CompactLength::LENGTH_TAG => {
                     // A definite `max-width` clamps the column width; a zero width is treated as auto
@@ -522,7 +528,7 @@ fn collect_columns(
                 ),
                 _ => column,
             };
-            for _ in 0..span {
+            for _ in 0..span.min(MAX_TRACKS.saturating_sub(columns.len())) {
                 columns.push(TableColumn {
                     node_id,
                     group: None,
@@ -619,7 +625,7 @@ fn collect_table_cells(
         }
         DisplayInside::TableRow => {
             node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-            *row += 1;
+            *row = row.saturating_add(1);
             cursor.start_row();
 
             let height = node.primary_styles().and_then(|style| {
@@ -663,7 +669,7 @@ fn collect_table_cells(
         // own, so restacked columns stack rather than vanish.
         inside if inside == DisplayInside::TableCell || is_anonymous_cell_display(display) => {
             if inside != DisplayInside::TableCell && !in_row {
-                *row += 1;
+                *row = row.saturating_add(1);
                 cursor.start_row();
                 rows.push(TableRow {
                     node_id,
@@ -676,10 +682,10 @@ fn collect_table_cells(
             let node = &mut doc.nodes[node_id];
             // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
             let stylo_style = &node.primary_styles().unwrap();
-            let colspan: u16 = node
+            let colspan = node
                 .attr(local_name!("colspan"))
-                .and_then(|val| val.parse().ok())
-                .unwrap_or(1);
+                .and_then(|val| val.parse::<u32>().ok())
+                .map_or(1, |v| v.clamp(1, MAX_SPAN) as u16);
             let rowspan: u16 = node
                 .attr(local_name!("rowspan"))
                 .and_then(|val| val.parse::<u16>().ok())
@@ -769,7 +775,7 @@ fn collect_table_cells(
                 end: style_helpers::span(colspan),
             };
             style.grid_row = taffy::Line {
-                start: style_helpers::line(*row as i16),
+                start: style_helpers::line(i16::try_from(*row).unwrap_or(i16::MAX)),
                 end: style_helpers::span(rowspan),
             };
             if rowspan == 1 && style.size.height.tag() == taffy::CompactLength::LENGTH_TAG {
@@ -828,7 +834,10 @@ fn is_anonymous_cell_display(display: style::values::specified::box_::Display) -
     matches!(
         display.inside(),
         DisplayInside::Flow | DisplayInside::FlowRoot | DisplayInside::Flex | DisplayInside::Grid
-    ) && matches!(display.outside(), DisplayOutside::Block | DisplayOutside::Inline)
+    ) && matches!(
+        display.outside(),
+        DisplayOutside::Block | DisplayOutside::Inline
+    )
 }
 fn is_anonymous_cell(doc: &BaseDocument, node_id: NodeId) -> bool {
     let node = &doc.nodes[node_id];

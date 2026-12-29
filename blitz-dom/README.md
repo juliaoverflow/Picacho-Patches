@@ -138,6 +138,16 @@ Keep: Picacho relies on it for mail.
 
 Keep: Picacho relies on it for mail.
 
+### 0011 Table spans
+
+`src/layout/table.rs`. Columns and rows are counted in `u16`: two cells with
+`colspan=65535`, or 65,536 blocks in a `display: table` (0005), overflowed and
+panicked. `colspan` and `<col span>` are held to 1,000, as HTML holds them,
+`<col>` elements make at most 10,000 columns together (Taffy lays out no more),
+and the counts saturate: what comes past the last row goes in it.
+
+Remove when upstream counts them without overflow.
+
 ## Upgrading
 
 ```sh
