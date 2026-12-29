@@ -4,7 +4,6 @@ use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use std::{
     collections::{btree_map, BTreeMap, VecDeque},
     io::{self, Cursor, Read, Seek, SeekFrom, Write},
-    iter,
 };
 use tracing::error;
 
