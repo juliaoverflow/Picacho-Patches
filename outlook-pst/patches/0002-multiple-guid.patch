@@ -1,0 +1,55 @@
+A list of GUIDs has no count in front (MS-PST 2.3.3.4.1), as outlook-pst-ost 1.3.0 reads it (MIT).
+
+diff --git a/src/ltp/prop_context.rs b/src/ltp/prop_context.rs
+index 5f7a792..fcd1d47 100644
+--- a/src/ltp/prop_context.rs
++++ b/src/ltp/prop_context.rs
+@@ -711,14 +711,17 @@ impl PropertyValueReadWrite for PropertyValue {
+             }
+ 
+             PropertyType::MultipleGuid => {
+-                let count = f.read_u32::<LittleEndian>()? as usize;
+-                let mut values = Vec::with_capacity(count);
+-                for _ in 0..count {
+-                    let data1 = f.read_u32::<LittleEndian>()?;
+-                    let data2 = f.read_u16::<LittleEndian>()?;
+-                    let data3 = f.read_u16::<LittleEndian>()?;
++                // A packed array, as every multi-valued type of a fixed size
++                // (MS-PST 2.3.3.4.1): no count in front.
++                let mut values = Vec::new();
++                let mut guid = [0_u8; 16];
++                while f.read_exact(&mut guid).is_ok() {
++                    let mut cursor = guid.as_slice();
++                    let data1 = cursor.read_u32::<LittleEndian>()?;
++                    let data2 = cursor.read_u16::<LittleEndian>()?;
++                    let data3 = cursor.read_u16::<LittleEndian>()?;
+                     let mut data4 = [0; 8];
+-                    f.read_exact(&mut data4)?;
++                    cursor.read_exact(&mut data4)?;
+                     values.push(GuidValue {
+                         data1,
+                         data2,
+diff --git a/tests/limits.rs b/tests/limits.rs
+index 96da6d8..6519563 100644
+--- a/tests/limits.rs
++++ b/tests/limits.rs
+@@ -447,6 +447,19 @@ fn a_sub_node_block_that_leads_to_itself() {
+     refused("sub", p.write(false), "InvalidInternalBlockLevel");
+ }
+ 
++#[test]
++fn a_list_of_guids_has_no_count_in_front() {
++    // Read with one, the first four bytes of a GUID say how many follow.
++    let mut p = Pst::new();
++    store(&mut p, vec![(0x3003, 0x1048, Value::Heap(vec![0xFF; 32]))], 0);
++    folder(&mut p, 1);
++    let store = open("guids", p.write(false)).unwrap();
++    assert!(matches!(
++        store.properties().get(0x3003),
++        Some(PropertyValue::MultipleGuid(guids)) if guids.len() == 2
++    ));
++}
++
+ #[test]
+ fn a_table_of_too_many_rows() {
+     let mut p = Pst::new();

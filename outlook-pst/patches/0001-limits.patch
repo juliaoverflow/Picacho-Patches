@@ -1,0 +1,1160 @@
+Limits on what reading a file may take (limits), trees and B-tree pages that must lead down, and nothing reserved on a file's word.
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 8eeef91..918892d 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -107,3 +107,7 @@ version = "0.29"
+ [dev-dependencies.tracing-subscriber]
+ version = "0.3"
+ features = ["env-filter"]
++
++[[test]]
++name = "limits"
++path = "tests/limits.rs"
+diff --git a/src/lib.rs b/src/lib.rs
+index 2f32d65..a49d0cf 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -13,6 +13,7 @@ use std::{
+ use thiserror::Error;
+ use tracing::{error, instrument, warn};
+ 
++pub mod limits;
+ pub mod ltp;
+ pub mod messaging;
+ pub mod ndb;
+diff --git b/src/limits.rs b/src/limits.rs
+new file mode 100644
+index 0000000..c3e266a
+--- /dev/null
++++ b/src/limits.rs
+@@ -0,0 +1,113 @@
++//! Limits on what reading a file may take.
++//!
++//! A file says how its blocks and pages are linked, and can link one block
++//! any number of times: a few kilobytes then read as gigabytes. Reading
++//! past these limits fails, as reading a damaged file does.
++//!
++//! The limits are process-wide, so that an application can set them once
++//! for every file it opens.
++
++use std::{
++    io,
++    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
++};
++
++/// The default for [`max_tree_bytes`]: 512 MiB.
++pub const DEFAULT_MAX_TREE_BYTES: u64 = 512 << 20;
++/// The default for [`max_object_bytes`]: 1 GiB.
++pub const DEFAULT_MAX_OBJECT_BYTES: u64 = 1 << 30;
++/// The default for [`max_table_rows`]: 4 million.
++pub const DEFAULT_MAX_TABLE_ROWS: usize = 4_000_000;
++
++static MAX_TREE_BYTES: AtomicU64 = AtomicU64::new(DEFAULT_MAX_TREE_BYTES);
++static MAX_OBJECT_BYTES: AtomicU64 = AtomicU64::new(DEFAULT_MAX_OBJECT_BYTES);
++static MAX_TABLE_ROWS: AtomicUsize = AtomicUsize::new(DEFAULT_MAX_TABLE_ROWS);
++
++/// The most bytes one data tree may hold: an attachment, a large property,
++/// the blocks of a heap or of a table's rows. A block listed again counts
++/// again.
++pub fn max_tree_bytes() -> u64 {
++    MAX_TREE_BYTES.load(Ordering::Relaxed)
++}
++
++/// Sets [`max_tree_bytes`].
++pub fn set_max_tree_bytes(bytes: u64) {
++    MAX_TREE_BYTES.store(bytes, Ordering::Relaxed);
++}
++
++/// The most bytes the values read for one object (a store, folder, message,
++/// attachment or table) may take together: each property may name the same
++/// data again.
++pub fn max_object_bytes() -> u64 {
++    MAX_OBJECT_BYTES.load(Ordering::Relaxed)
++}
++
++/// Sets [`max_object_bytes`].
++pub fn set_max_object_bytes(bytes: u64) {
++    MAX_OBJECT_BYTES.store(bytes, Ordering::Relaxed);
++}
++
++/// The most rows a table may have.
++pub fn max_table_rows() -> usize {
++    MAX_TABLE_ROWS.load(Ordering::Relaxed)
++}
++
++/// Sets [`max_table_rows`].
++pub fn set_max_table_rows(rows: usize) {
++    MAX_TABLE_ROWS.store(rows, Ordering::Relaxed);
++}
++
++pub(crate) fn exceeded(what: &str) -> io::Error {
++    io::Error::new(io::ErrorKind::InvalidData, format!("{what} past its limit"))
++}
++
++/// What is left of one data tree's bytes and blocks.
++pub(crate) struct Budget {
++    bytes: u64,
++    blocks: u64,
++}
++
++impl Budget {
++    pub(crate) fn new() -> Self {
++        let bytes = max_tree_bytes();
++        // Far more blocks than that many bytes take, filled as they are;
++        // blocks of almost nothing must end too.
++        Self {
++            bytes,
++            blocks: bytes / 512 + 4096,
++        }
++    }
++
++    /// One more block of `bytes`.
++    pub(crate) fn take(&mut self, bytes: u64) -> io::Result<()> {
++        self.blocks = self
++            .blocks
++            .checked_sub(1)
++            .ok_or_else(|| exceeded("A data tree"))?;
++        self.bytes = self
++            .bytes
++            .checked_sub(bytes)
++            .ok_or_else(|| exceeded("A data tree"))?;
++        Ok(())
++    }
++}
++
++/// What an object's values have taken so far.
++#[derive(Default)]
++pub(crate) struct Taken(std::cell::Cell<u64>);
++
++impl Taken {
++    pub(crate) fn add(&self, bytes: u64) -> io::Result<()> {
++        let taken = self.0.get().saturating_add(bytes);
++        self.0.set(taken);
++        if taken > max_object_bytes() {
++            return Err(exceeded("An object's values"));
++        }
++        Ok(())
++    }
++
++    /// How many bytes are left.
++    pub(crate) fn left(&self) -> u64 {
++        max_object_bytes().saturating_sub(self.0.get())
++    }
++}
+diff --git a/src/ltp/prop_context.rs b/src/ltp/prop_context.rs
+index b721ce9..5f7a792 100644
+--- a/src/ltp/prop_context.rs
++++ b/src/ltp/prop_context.rs
+@@ -11,6 +11,7 @@ use std::{
+ 
+ use super::{heap::*, prop_type::*, read_write::*, tree::*, *};
+ use crate::{
++    limits::Taken,
+     ndb::{
+         block::{DataBlockCache, DataTree, IntermediateTreeBlock, SubNodeTree},
+         block_id::BlockId,
+@@ -611,7 +612,7 @@ impl PropertyValueReadWrite for PropertyValue {
+                 let count = f.read_u32::<LittleEndian>()? as usize;
+ 
+                 // rgulDataOffsets
+-                let mut offsets = Vec::with_capacity(count);
++                let mut offsets = Vec::new();
+                 for _ in 0..count {
+                     offsets.push(f.read_u32::<LittleEndian>()? as usize);
+                 }
+@@ -632,9 +633,8 @@ impl PropertyValueReadWrite for PropertyValue {
+                         }
+ 
+                         if next > start {
+-                            let mut buffer = vec![0; next - start];
++                            let buffer = read_sized(f, next - start)?;
+                             start = next;
+-                            f.read_exact(&mut buffer)?;
+                             buffer
+                         } else {
+                             Default::default()
+@@ -660,7 +660,7 @@ impl PropertyValueReadWrite for PropertyValue {
+                 let count = f.read_u32::<LittleEndian>()? as usize;
+ 
+                 // rgulDataOffsets
+-                let mut offsets = Vec::with_capacity(count);
++                let mut offsets = Vec::new();
+                 for _ in 0..count {
+                     offsets.push(f.read_u32::<LittleEndian>()? as usize);
+                 }
+@@ -735,7 +735,7 @@ impl PropertyValueReadWrite for PropertyValue {
+                 let count = f.read_u32::<LittleEndian>()? as usize;
+ 
+                 // rgulDataOffsets
+-                let mut offsets = Vec::with_capacity(count);
++                let mut offsets = Vec::new();
+                 for _ in 0..count {
+                     offsets.push(f.read_u32::<LittleEndian>()? as usize);
+                 }
+@@ -756,9 +756,8 @@ impl PropertyValueReadWrite for PropertyValue {
+                         }
+ 
+                         if next > start {
+-                            let mut buffer = vec![0; next - start];
++                            let buffer = read_sized(f, next - start)?;
+                             start = next;
+-                            f.read_exact(&mut buffer)?;
+                             buffer
+                         } else {
+                             Default::default()
+@@ -956,6 +955,17 @@ impl PropertyValueReadWrite for PropertyValue {
+     }
+ }
+ 
++/// The `size` bytes a value says come next, allocated as they are read: a
++/// file can say any size.
++fn read_sized(f: &mut dyn Read, size: usize) -> io::Result<Vec<u8>> {
++    let mut buffer = Vec::new();
++    Read::take(f, size as u64).read_to_end(&mut buffer)?;
++    if buffer.len() != size {
++        return Err(io::ErrorKind::UnexpectedEof.into());
++    }
++    Ok(buffer)
++}
++
+ pub type PropertyTree = dyn HeapTree<Key = PropertyTreeRecordKey, Value = PropertyTreeRecordValue>;
+ 
+ pub trait PropertyContext {
+@@ -970,6 +980,7 @@ where
+     node: <Pst as PstFile>::NodeBTreeEntry,
+     tree: <Pst as PstFile>::PropertyTree,
+     block_cache: RefCell<DataBlockCache<Pst>>,
++    taken: Taken,
+ }
+ 
+ impl<Pst> PropertyContextInner<Pst>
+@@ -1008,6 +1019,7 @@ where
+             node,
+             tree,
+             block_cache: Default::default(),
++            taken: Default::default(),
+         }
+     }
+ 
+@@ -1040,6 +1052,7 @@ where
+                 }
+ 
+                 let data = self.tree.heap().find_entry(heap_id)?;
++                self.taken.add(data.len() as u64)?;
+                 let mut cursor = Cursor::new(data);
+                 PropertyValueReadWrite::read(&mut cursor, value.prop_type())
+             }
+@@ -1060,11 +1073,14 @@ where
+                     None => DataTree::read(f, encoding, &block)?,
+                 };
+                 let mut data = vec![];
++                // One past what's left is enough to know it's too much.
++                let left = self.taken.left().saturating_add(1);
+                 let result = data_tree
+                     .reader(f, encoding, block_btree, page_cache, &mut block_cache)
+-                    .and_then(|mut r| r.read_to_end(&mut data));
++                    .and_then(|r| r.take(left).read_to_end(&mut data));
+                 block_cache.insert(block.block().block(), data_tree);
+                 let _ = result?;
++                self.taken.add(data.len() as u64)?;
+                 let mut cursor = Cursor::new(data);
+                 PropertyValueReadWrite::read(&mut cursor, value.prop_type())
+             }
+diff --git a/src/ltp/table_context.rs b/src/ltp/table_context.rs
+index 45f51f0..d3627b4 100644
+--- a/src/ltp/table_context.rs
++++ b/src/ltp/table_context.rs
+@@ -12,6 +12,7 @@ use std::{
+ 
+ use super::{heap::*, prop_context::*, prop_type::*, read_write::*, tree::*, *};
+ use crate::{
++    limits::{self, Taken},
+     messaging::{
+         read_write::StoreReadWrite,
+         store::{AnsiStore, UnicodeStore},
+@@ -844,6 +845,7 @@ where
+     row_index: BTreeMap<TableRowId, RowIndex>,
+     rows: Vec<TableRowData>,
+     block_cache: RefCell<DataBlockCache<Pst>>,
++    taken: Taken,
+     _phantom: PhantomData<RowIndexTree>,
+ }
+ 
+@@ -914,6 +916,7 @@ where
+         let mut cursor = Cursor::new(heap.find_entry(header.user_root())?);
+         let context = TableContextInfo::read(&mut cursor)?;
+ 
++        let mut rows_left = limits::max_table_rows();
+         let rows = if let Some(rows) = context.rows {
+             match rows.id_type() {
+                 Ok(NodeIdType::HeapNode) => {
+@@ -955,6 +958,9 @@ where
+             .into_iter()
+             .map(|data| {
+                 let row_count = data.len() / context.end_existence_bitmap() as usize;
++                rows_left = rows_left
++                    .checked_sub(row_count)
++                    .ok_or_else(|| limits::exceeded("A table's rows"))?;
+                 let mut cursor = Cursor::new(data);
+                 let mut rows = Vec::with_capacity(row_count);
+                 for _ in 0..row_count {
+@@ -987,6 +993,7 @@ where
+             row_index,
+             rows,
+             block_cache: RefCell::new(block_cache),
++            taken: Default::default(),
+             _phantom: PhantomData,
+         })
+     }
+@@ -1000,6 +1007,7 @@ where
+             TableRowColumnValue::Small(small) => Ok(small.clone()),
+             TableRowColumnValue::Heap(heap_id) => {
+                 let data = self.heap.find_entry(*heap_id)?;
++                self.taken.add(data.len() as u64)?;
+                 let mut cursor = Cursor::new(data);
+                 PropertyValueReadWrite::read(&mut cursor, prop_type)
+             }
+@@ -1040,7 +1048,13 @@ where
+                         &mut page_cache,
+                         &mut block_cache,
+                     )
+-                    .and_then(|mut r| PropertyValueReadWrite::read(&mut r, prop_type));
++                    .and_then(|r| {
++                        let mut data = vec![];
++                        r.take(self.taken.left().saturating_add(1))
++                            .read_to_end(&mut data)?;
++                        self.taken.add(data.len() as u64)?;
++                        PropertyValueReadWrite::read(&mut Cursor::new(data), prop_type)
++                    });
+                 block_cache.insert(block.block().block(), data_tree);
+                 result
+             }
+diff --git a/src/ltp/tree.rs b/src/ltp/tree.rs
+index 8731c14..42849ee 100644
+--- a/src/ltp/tree.rs
++++ b/src/ltp/tree.rs
+@@ -3,12 +3,13 @@
+ use byteorder::{ReadBytesExt, WriteBytesExt};
+ use core::mem;
+ use std::{
++    collections::HashSet,
+     io::{self, Cursor, Read, Write},
+     marker::PhantomData,
+ };
+ 
+ use super::{heap::*, read_write::*, *};
+-use crate::{AnsiPstFile, PstFile, UnicodePstFile};
++use crate::{limits, AnsiPstFile, PstFile, UnicodePstFile};
+ 
+ /// [BTHHEADER](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-pst/8e4ae05c-3c24-4103-b7e5-ffef6f244834)
+ #[derive(Clone, Copy, Debug)]
+@@ -241,9 +242,15 @@ where
+ 
+         let mut level = header.levels();
+         let mut next_level = vec![header.root()];
++        // Each page is followed once: entries naming their own page would
++        // multiply at every level.
++        let mut seen = HashSet::new();
+ 
+         while level > 0 {
+             for heap_id in mem::take(&mut next_level).into_iter() {
++                if !seen.insert(u32::from(heap_id)) {
++                    return Err(limits::exceeded("A heap tree's pages"));
++                }
+                 let mut cursor = Cursor::new(self.heap.find_entry(heap_id)?);
+                 while let Ok(row) = HeapTreeIntermediateEntry::<K>::read(&mut cursor) {
+                     next_level.push(row.next_level());
+@@ -255,6 +262,9 @@ where
+ 
+         let mut results = Vec::new();
+         for heap_id in mem::take(&mut next_level).into_iter() {
++            if !seen.insert(u32::from(heap_id)) {
++                return Err(limits::exceeded("A heap tree's pages"));
++            }
+             let mut cursor = Cursor::new(self.heap.find_entry(heap_id)?);
+             while let Ok(row) = HeapTreeLeafEntry::<K, V>::read(&mut cursor) {
+                 results.push(row);
+diff --git a/src/messaging/named_prop.rs b/src/messaging/named_prop.rs
+index 30f2610..8a8aae5 100644
+--- a/src/messaging/named_prop.rs
++++ b/src/messaging/named_prop.rs
+@@ -146,8 +146,12 @@ impl NamedPropReadWrite for StringEntry {
+             );
+         }
+ 
+-        let mut buffer = vec![0; size as usize];
+-        f.read_exact(&mut buffer)?;
++        // Allocated as it is read: the file can say any size.
++        let mut buffer = Vec::new();
++        Read::take(f, u64::from(size)).read_to_end(&mut buffer)?;
++        if buffer.len() != size as usize {
++            return Err(io::ErrorKind::UnexpectedEof.into());
++        }
+ 
+         Ok(Self::new(size, buffer)?)
+     }
+diff --git a/src/ndb/block.rs b/src/ndb/block.rs
+index 9c70037..c701e22 100644
+--- a/src/ndb/block.rs
++++ b/src/ndb/block.rs
+@@ -9,7 +9,7 @@ use std::{
+ use tracing::error;
+ 
+ use super::{block_id::*, block_ref::*, byte_index::*, node_id::*, page::*, read_write::*, *};
+-use crate::{AnsiPstFile, PstFile, PstFileReadWriteBlockBTree, PstReader, UnicodePstFile};
++use crate::{limits::Budget, AnsiPstFile, PstFile, PstFileReadWriteBlockBTree, PstReader, UnicodePstFile};
+ 
+ pub const MAX_BLOCK_SIZE: u16 = 8192;
+ 
+@@ -678,10 +678,53 @@ where
+             >,
+         <<Pst as PstFile>::BlockBTree as RootBTree>::LeafPage:
+             RootBTreeLeafPageReadWrite<Pst> + BTreePageReadWrite,
++    {
++        if let Self::Intermediate(block, ..) = self {
++            check_data_tree_level(block.header().level())?;
++        }
++        let blocks = self.blocks_within(
++            f,
++            encoding,
++            block_btree,
++            page_cache,
++            block_cache,
++            &mut Budget::new(),
++        )?;
++        Ok(Box::new(blocks.into_iter()))
++    }
++
++    fn blocks_within<R>(
++        &self,
++        f: &mut R,
++        encoding: NdbCryptMethod,
++        block_btree: &PstFileReadWriteBlockBTree<Pst>,
++        page_cache: &mut RootBTreePageCache<<Pst as PstFile>::BlockBTree>,
++        block_cache: &mut DataBlockCache<Pst>,
++        budget: &mut Budget,
++    ) -> io::Result<Vec<<Pst as PstFile>::DataBlock>>
++    where
++        R: PstReader,
++        <Pst as PstFile>::DataBlock: Clone,
++        <Pst as PstFile>::BlockId: BlockId<Index = <Pst as PstFile>::BTreeKey> + BlockIdReadWrite,
++        <Pst as PstFile>::ByteIndex: ByteIndexReadWrite,
++        <Pst as PstFile>::BlockRef: BlockRefReadWrite,
++        <Pst as PstFile>::PageTrailer: PageTrailerReadWrite,
++        <Pst as PstFile>::BTreeKey: BTreePageKeyReadWrite,
++        <Pst as PstFile>::BlockBTree: RootBTreeReadWrite,
++        <<Pst as PstFile>::BlockBTree as RootBTree>::Entry: BTreeEntryReadWrite,
++        <<Pst as PstFile>::BlockBTree as RootBTree>::IntermediatePage:
++            RootBTreeIntermediatePageReadWrite<
++                Pst,
++                <<Pst as PstFile>::BlockBTree as RootBTree>::Entry,
++                <<Pst as PstFile>::BlockBTree as RootBTree>::LeafPage,
++            >,
++        <<Pst as PstFile>::BlockBTree as RootBTree>::LeafPage:
++            RootBTreeLeafPageReadWrite<Pst> + BTreePageReadWrite,
+     {
+         match self {
+             Self::Intermediate(block, ..) => {
+-                let mut blocks = Vec::with_capacity(block.entries().len());
++                let level = block.header().level();
++                let mut blocks = Vec::new();
+                 for entry in block.entries() {
+                     let data_tree = match block_cache.remove(&entry.block()) {
+                         Some(entry) => entry,
+@@ -694,15 +737,40 @@ where
+                             Self::read(&mut *f, encoding, &data_block)?
+                         }
+                     };
+-                    let entries = data_tree
+-                        .blocks(f, encoding, block_btree, page_cache, block_cache)
+-                        .map(|blocks| blocks.collect::<Vec<_>>());
++                    // A block that doesn't lead down could lead back to
++                    // itself.
++                    let entries = match &data_tree {
++                        Self::Intermediate(child, ..) if child.header().level() >= level => Err(
++                            NdbError::InvalidInternalBlockLevel(child.header().level()).into(),
++                        ),
++                        Self::Intermediate(..) => budget.take(0).and_then(|()| {
++                            data_tree.blocks_within(
++                                f,
++                                encoding,
++                                block_btree,
++                                page_cache,
++                                block_cache,
++                                budget,
++                            )
++                        }),
++                        Self::Leaf(_) => data_tree.blocks_within(
++                            f,
++                            encoding,
++                            block_btree,
++                            page_cache,
++                            block_cache,
++                            budget,
++                        ),
++                    };
+                     block_cache.insert(entry.block(), data_tree);
+-                    blocks.push(entries?);
++                    blocks.extend(entries?);
+                 }
+-                Ok(Box::new(blocks.into_iter().flatten()))
++                Ok(blocks)
++            }
++            Self::Leaf(block) => {
++                budget.take(block.data().len() as u64)?;
++                Ok(vec![block.as_ref().clone()])
+             }
+-            Self::Leaf(block) => Ok(Box::new(Some(block.as_ref()).cloned().into_iter())),
+         }
+     }
+ 
+@@ -826,10 +894,52 @@ where
+             >,
+         <<Pst as PstFile>::BlockBTree as RootBTree>::LeafPage:
+             RootBTreeLeafPageReadWrite<Pst> + BTreePageReadWrite,
++    {
++        if let Self::Intermediate(block, ..) = self {
++            check_data_tree_level(block.header().level())?;
++        }
++        let entries = self.sub_entries_within(
++            f,
++            encoding,
++            block_btree,
++            page_cache,
++            block_cache,
++            &mut Budget::new(),
++        )?;
++        Ok(Box::new(entries.into_iter()))
++    }
++
++    fn sub_entries_within<R>(
++        &self,
++        f: &mut R,
++        encoding: NdbCryptMethod,
++        block_btree: &PstFileReadWriteBlockBTree<Pst>,
++        page_cache: &mut RootBTreePageCache<<Pst as PstFile>::BlockBTree>,
++        block_cache: &mut DataBlockCache<Pst>,
++        budget: &mut Budget,
++    ) -> io::Result<Vec<<Pst as PstFile>::BlockBTreeEntry>>
++    where
++        R: PstReader,
++        <Pst as PstFile>::BlockId: BlockId<Index = <Pst as PstFile>::BTreeKey> + BlockIdReadWrite,
++        <Pst as PstFile>::ByteIndex: ByteIndexReadWrite,
++        <Pst as PstFile>::BlockRef: BlockRefReadWrite,
++        <Pst as PstFile>::PageTrailer: PageTrailerReadWrite,
++        <Pst as PstFile>::BTreeKey: BTreePageKeyReadWrite,
++        <Pst as PstFile>::BlockBTree: RootBTreeReadWrite,
++        <<Pst as PstFile>::BlockBTree as RootBTree>::Entry: BTreeEntryReadWrite,
++        <<Pst as PstFile>::BlockBTree as RootBTree>::IntermediatePage:
++            RootBTreeIntermediatePageReadWrite<
++                Pst,
++                <<Pst as PstFile>::BlockBTree as RootBTree>::Entry,
++                <<Pst as PstFile>::BlockBTree as RootBTree>::LeafPage,
++            >,
++        <<Pst as PstFile>::BlockBTree as RootBTree>::LeafPage:
++            RootBTreeLeafPageReadWrite<Pst> + BTreePageReadWrite,
+     {
+         match self {
+             Self::Intermediate(block, ..) => {
+-                let mut blocks = Vec::with_capacity(block.entries().len());
++                let level = block.header().level();
++                let mut blocks = Vec::new();
+                 for entry in block.entries() {
+                     if entry.block().is_internal() {
+                         let data_tree = match block_cache.remove(&entry.block()) {
+@@ -843,24 +953,46 @@ where
+                                 Self::read(&mut *f, encoding, &data_block)?
+                             }
+                         };
+-                        let entries = data_tree
+-                            .sub_entries(f, encoding, block_btree, page_cache, block_cache)
+-                            .map(|entries| entries.collect::<Vec<_>>());
++                        let entries = match &data_tree {
++                            Self::Intermediate(child, ..) if child.header().level() >= level => {
++                                Err(NdbError::InvalidInternalBlockLevel(child.header().level())
++                                    .into())
++                            }
++                            _ => budget.take(0).and_then(|()| {
++                                data_tree.sub_entries_within(
++                                    f,
++                                    encoding,
++                                    block_btree,
++                                    page_cache,
++                                    block_cache,
++                                    budget,
++                                )
++                            }),
++                        };
+                         block_cache.insert(entry.block(), data_tree);
+-                        blocks.push(entries?);
++                        blocks.extend(entries?);
+                     } else {
+                         let data_block =
+                             block_btree.find_entry(f, entry.block().search_key(), page_cache)?;
+-                        blocks.push(vec![data_block]);
++                        budget.take(u64::from(data_block.size()))?;
++                        blocks.push(data_block);
+                     }
+                 }
+-                Ok(Box::new(blocks.into_iter().flatten()))
++                Ok(blocks)
+             }
+-            Self::Leaf(_) => Ok(Box::new(iter::empty())),
++            Self::Leaf(_) => Ok(Vec::new()),
+         }
+     }
+ }
+ 
++/// XBLOCKs are of level 1, XXBLOCKs of level 2: a tree is no deeper.
++fn check_data_tree_level(level: u8) -> io::Result<()> {
++    if !(1..=2).contains(&level) {
++        return Err(NdbError::InvalidInternalBlockLevel(level).into());
++    }
++    Ok(())
++}
++
+ struct DataTreeCursor<Pst>
+ where
+     Pst: PstFile,
+@@ -1427,6 +1559,7 @@ where
+     {
+         match self {
+             Self::Intermediate(block) => {
++                check_sub_node_level(block.header().level())?;
+                 let entries = block.entries();
+                 let index =
+                     entries.partition_point(|entry| u32::from(entry.node()) <= u32::from(node));
+@@ -1436,6 +1569,7 @@ where
+                     .ok_or(NdbError::SubNodeNotFound(node))?;
+                 let block = block_btree.find_entry(f, entry.block().search_key(), page_cache)?;
+                 let page = Self::read(f, &block)?;
++                check_sub_node_child::<Pst>(&page)?;
+                 page.find_entry(f, block_btree, node, page_cache)
+             }
+             Self::Leaf(block) => {
+@@ -1477,6 +1611,7 @@ where
+     {
+         match self {
+             Self::Intermediate(block) => {
++                check_sub_node_level(block.header().level())?;
+                 let entries = block
+                     .entries()
+                     .iter()
+@@ -1484,6 +1619,7 @@ where
+                         let block =
+                             block_btree.find_entry(f, entry.block().search_key(), page_cache)?;
+                         let sub_nodes = Self::read(f, &block)?;
++                        check_sub_node_child::<Pst>(&sub_nodes)?;
+                         sub_nodes.entries(f, block_btree, page_cache)
+                     })
+                     .collect::<io::Result<Vec<_>>>()?;
+@@ -1497,5 +1633,20 @@ where
+     }
+ }
+ 
++fn check_sub_node_level(level: u8) -> io::Result<()> {
++    if level != 1 {
++        return Err(NdbError::InvalidInternalBlockLevel(level).into());
++    }
++    Ok(())
++}
++
++/// Below an SIBLOCK there are SLBLOCKs alone.
++fn check_sub_node_child<Pst: PstFile>(child: &SubNodeTree<Pst>) -> io::Result<()> {
++    match child {
++        SubNodeTree::Intermediate(_) => Err(NdbError::InvalidInternalBlockLevel(1).into()),
++        SubNodeTree::Leaf(_) => Ok(()),
++    }
++}
++
+ pub type UnicodeSubNodeTree = SubNodeTree<UnicodePstFile>;
+ pub type AnsiSubNodeTree = SubNodeTree<AnsiPstFile>;
+diff --git a/src/ndb/page.rs b/src/ndb/page.rs
+index aaa61b6..1a0c070 100644
+--- a/src/ndb/page.rs
++++ b/src/ndb/page.rs
+@@ -2278,11 +2278,19 @@ where
+                     .checked_sub(1)
+                     .and_then(|index| entries.get(index))
+                     .ok_or(NdbError::BTreePageNotFound(search_key))?;
++                let level = <Self::IntermediatePage as BTreePage>::level(page);
+                 let block = entry.block();
+                 let page = match page_cache.remove(&block.block()) {
+                     Some(page) => page,
+                     None => <Self as RootBTreeReadWrite>::read(f, block)?,
+                 };
++                // A page that doesn't lead down could lead back to itself.
++                if let Self::Intermediate(child, ..) = &page {
++                    let child = <Self::IntermediatePage as BTreePage>::level(child);
++                    if child >= level {
++                        return Err(NdbError::InvalidBTreePageLevel(child).into());
++                    }
++                }
+                 let entry = page.find_entry(f, key, page_cache);
+                 page_cache.insert(block.block(), page);
+                 entry
+diff --git b/tests/limits.rs b/tests/limits.rs
+new file mode 100644
+index 0000000..96da6d8
+--- /dev/null
++++ b/tests/limits.rs
+@@ -0,0 +1,457 @@
++//! Files of a few kilobytes that would recurse without end or read as
++//! gigabytes, and the limits that end them.
++
++use outlook_pst::{
++    limits,
++    ltp::prop_context::PropertyValue,
++    messaging::{
++        folder::Folder,
++        store::{Store, UnicodeStore},
++    },
++    UnicodePstFile,
++};
++use std::{io, rc::Rc};
++
++/// Writes PST files (Unicode, not encoded) that read as whole.
++struct Pst {
++    at: u64,
++    out: Vec<(u64, Vec<u8>)>,
++    blocks: Vec<(u64, u64, u16)>,
++    nodes: Vec<(u32, u64, u64)>,
++    n: u64,
++}
++
++fn crc(data: &[u8]) -> u32 {
++    data.iter().fold(0, |mut crc, byte| {
++        crc ^= u32::from(*byte);
++        for _ in 0..8 {
++            crc = (crc >> 1) ^ (0xEDB8_8320 & 0_u32.wrapping_sub(crc & 1));
++        }
++        crc
++    })
++}
++
++fn signature(at: u64, block: u64) -> u16 {
++    let v = (at ^ block) as u32;
++    ((v >> 16) ^ v) as u16
++}
++
++fn le(values: &[u64], size: usize) -> Vec<u8> {
++    values
++        .iter()
++        .flat_map(|v| v.to_le_bytes()[..size].to_vec())
++        .collect()
++}
++
++impl Pst {
++    fn new() -> Self {
++        Self {
++            at: 0x4800,
++            out: Vec::new(),
++            blocks: Vec::new(),
++            nodes: Vec::new(),
++            n: 4,
++        }
++    }
++
++    fn block_id(&mut self, internal: bool) -> u64 {
++        self.n += 1;
++        self.n << 2 | if internal { 2 } else { 0 }
++    }
++
++    fn put(&mut self, id: u64, data: &[u8]) -> u64 {
++        let size = (data.len() + 16 + 63) / 64 * 64;
++        let mut raw = data.to_vec();
++        raw.resize(size - 16, 0);
++        raw.extend(le(&[data.len() as u64], 2));
++        raw.extend(le(&[u64::from(signature(self.at, id))], 2));
++        raw.extend(le(&[u64::from(crc(data))], 4));
++        raw.extend(le(&[id], 8));
++        self.out.push((self.at, raw));
++        self.blocks.push((id, self.at, data.len() as u16));
++        self.at += size as u64;
++        id
++    }
++
++    fn data(&mut self, data: &[u8]) -> u64 {
++        let id = self.block_id(false);
++        self.put(id, data)
++    }
++
++    /// An XBLOCK (level 1) or XXBLOCK (level 2), as block `id`.
++    fn tree_as(&mut self, id: u64, level: u8, blocks: &[u64]) -> u64 {
++        let mut data = vec![1, level];
++        data.extend(le(&[blocks.len() as u64], 2));
++        data.extend([0; 4]);
++        data.extend(le(blocks, 8));
++        self.put(id, &data)
++    }
++
++    fn tree(&mut self, level: u8, blocks: &[u64]) -> u64 {
++        let id = self.block_id(true);
++        self.tree_as(id, level, blocks)
++    }
++
++    /// An SLBLOCK of (node, data, sub-nodes), or an SIBLOCK of (node,
++    /// block) at level 1, as block `id`.
++    fn sub_nodes_as(&mut self, id: u64, level: u8, count: usize, entries: &[u64]) -> u64 {
++        let mut data = vec![2, level];
++        data.extend(le(&[count as u64], 2));
++        data.extend([0; 4]);
++        data.extend(le(entries, 8));
++        self.put(id, &data)
++    }
++
++    fn sub_nodes(&mut self, entries: &[(u32, u64)]) -> u64 {
++        let id = self.block_id(true);
++        let flat: Vec<u64> = entries
++            .iter()
++            .flat_map(|(node, data)| [u64::from(*node), *data, 0])
++            .collect();
++        self.sub_nodes_as(id, 0, entries.len(), &flat)
++    }
++
++    fn node(&mut self, node: u32, data: u64, sub: u64) {
++        self.nodes.push((node, data, sub));
++    }
++
++    /// A B-tree page at `level`; `cycle`: its one entry leads to itself.
++    fn page(&mut self, kind: u8, entries: &[Vec<u8>], size: usize, level: u8) -> (u64, u64) {
++        let at = (self.at + 511) / 512 * 512;
++        let id = self.n + 100;
++        self.n += 1;
++        self.at = at + 512;
++        let mut body: Vec<u8> = entries.concat();
++        if level > 0 {
++            body = le(&[0, id, at], 8);
++        }
++        body.resize(488, 0);
++        let count = if level > 0 { 1 } else { entries.len() };
++        let size = if level > 0 { 24 } else { size };
++        body.extend([count as u8, (488 / size) as u8, size as u8, level, 0, 0, 0, 0]);
++        let mut page = body.clone();
++        page.extend([kind, kind]);
++        page.extend(le(&[u64::from(signature(at, id))], 2));
++        page.extend(le(&[u64::from(crc(&body))], 4));
++        page.extend(le(&[id], 8));
++        self.out.push((at, page));
++        (id, at)
++    }
++
++    /// The file; `looped`: the node B-tree's page leads to itself.
++    fn write(mut self, looped: bool) -> Vec<u8> {
++        self.nodes.sort_unstable();
++        self.blocks.sort_unstable();
++        let nodes: Vec<_> = self
++            .nodes
++            .iter()
++            .map(|(node, data, sub)| le(&[u64::from(*node), *data, *sub, 0], 8))
++            .collect();
++        let blocks: Vec<_> = self
++            .blocks
++            .iter()
++            .map(|(id, at, size)| {
++                let mut e = le(&[*id, *at], 8);
++                e.extend(le(&[u64::from(*size), 2], 2));
++                e.extend([0; 4]);
++                e
++            })
++            .collect();
++        let n = self.page(0x81, &nodes, 32, u8::from(looped));
++        let b = self.page(0x80, &blocks, 24, 0);
++
++        let mut root = le(&[0], 4);
++        root.extend(le(&[self.at, 0x4400, 0, 0], 8));
++        root.extend(le(&[n.0, n.1, b.0, b.1], 8));
++        root.extend([2, 0, 0, 0]);
++        let mut header = le(&[0x4D53, 23, 19], 2);
++        header.extend([1, 1]);
++        header.extend(le(&[0, 0], 4));
++        header.extend(le(&[0, 1000], 8));
++        header.extend(le(&[1], 4));
++        header.extend(le(&[0x400; 32], 4));
++        header.extend([0; 8]);
++        header.extend(root);
++        header.extend([0; 4]);
++        header.extend([0xFF; 256]);
++        header.extend([0x80, 0, 0, 0]);
++        header.extend(le(&[0x4000], 8));
++        header.resize(516, 0);
++
++        let mut file = vec![0; self.at as usize];
++        let mut head = b"!BDN".to_vec();
++        head.extend(le(&[u64::from(crc(&header[..471]))], 4));
++        head.extend(&header);
++        head.extend(le(&[u64::from(crc(&header))], 4));
++        file[..head.len()].copy_from_slice(&head);
++        for (at, data) in &self.out {
++            file[*at as usize..][..data.len()].copy_from_slice(data);
++        }
++        file
++    }
++}
++
++fn heap(kind: u8, allocs: &[Vec<u8>], root: u32) -> Vec<u8> {
++    let mut body = Vec::new();
++    let mut offsets = vec![12];
++    for a in allocs {
++        body.extend(a);
++        offsets.push(12 + body.len() as u64);
++    }
++    if body.len() % 2 != 0 {
++        body.push(0);
++    }
++    let mut out = le(&[12 + body.len() as u64], 2);
++    out.extend([0xEC, kind]);
++    out.extend(le(&[u64::from(root), 0], 4));
++    out.extend(body);
++    out.extend(le(&[allocs.len() as u64, 0], 2));
++    out.extend(le(&offsets, 2));
++    out
++}
++
++const fn hid(i: usize) -> u32 {
++    (i as u32) << 5
++}
++
++enum Value {
++    /// Kept on the heap.
++    Heap(Vec<u8>),
++    /// The number itself: a small value, or a sub-node.
++    Number(u32),
++}
++
++/// A property context of (id, type, value).
++fn properties(mut props: Vec<(u16, u16, Value)>) -> Vec<u8> {
++    props.sort_by_key(|p| p.0);
++    let mut allocs = vec![Vec::new(), Vec::new()];
++    let mut records = Vec::new();
++    for (id, kind, value) in props {
++        let value = match value {
++            Value::Heap(bytes) => {
++                allocs.push(bytes);
++                hid(allocs.len())
++            }
++            Value::Number(n) => n,
++        };
++        records.extend(le(&[u64::from(id), u64::from(kind)], 2));
++        records.extend(le(&[u64::from(value)], 4));
++    }
++    let mut header = vec![0xB5, 2, 6, 0];
++    header.extend(le(&[u64::from(hid(2))], 4));
++    allocs[0] = header;
++    allocs[1] = records;
++    heap(0xBC, &allocs, hid(1))
++}
++
++const KEY: [u8; 16] = [b'K'; 16];
++const TOP: u32 = 0x8022;
++
++fn utf16(text: &str) -> Vec<u8> {
++    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
++}
++
++fn store_properties(extra: Vec<(u16, u16, Value)>) -> Vec<(u16, u16, Value)> {
++    let mut entry = vec![0; 4];
++    entry.extend(KEY);
++    entry.extend(le(&[u64::from(TOP)], 4));
++    let mut props = vec![
++        (0x0FF9, 0x102, Value::Heap(KEY.to_vec())),
++        (0x3001, 0x1F, Value::Heap(utf16("Mail"))),
++        (0x35E0, 0x102, Value::Heap(entry)),
++    ];
++    props.extend(extra);
++    props
++}
++
++fn store(p: &mut Pst, extra: Vec<(u16, u16, Value)>, sub: u64) {
++    let data = p.data(&properties(store_properties(extra)));
++    p.node(0x21, data, sub);
++}
++
++/// The top folder, with `rows` rows in its hierarchy table.
++fn folder(p: &mut Pst, rows: usize) {
++    let data = p.data(&properties(vec![
++        (0x3001, 0x1F, Value::Heap(utf16("Inbox"))),
++        (0x3602, 3, Value::Number(1)),
++    ]));
++    p.node(TOP, data, 0);
++    let row = |i: usize| {
++        let mut row = le(&[u64::from(TOP), i as u64], 4);
++        row.push(0xC0);
++        row
++    };
++    let block = |p: &mut Pst, n: usize| p.data(&(0..n).flat_map(row).collect::<Vec<u8>>());
++    let mut blocks = Vec::new();
++    if rows >= 908 {
++        let full = block(p, 908);
++        blocks = vec![full; rows / 908];
++    }
++    if rows % 908 != 0 {
++        let last = block(p, rows % 908);
++        blocks.push(last);
++    }
++    let data = if blocks.len() == 1 {
++        blocks[0]
++    } else {
++        p.tree(1, &blocks)
++    };
++    let rows_node = 0x1F + hid(5);
++    // Columns: row id and row version.
++    let mut info = vec![0x7C, 2];
++    info.extend(le(&[8, 8, 8, 9], 2));
++    info.extend(le(&[u64::from(hid(2)), u64::from(rows_node), 0], 4));
++    for (tag, offset, bit) in [(0x67F2_0003_u32, 0_u16, 0_u8), (0x67F3_0003, 4, 1)] {
++        info.extend(tag.to_le_bytes());
++        info.extend(offset.to_le_bytes());
++        info.extend([4, bit]);
++    }
++    let mut index = vec![0xB5, 4, 4, 0];
++    index.extend([0; 4]);
++    let table = p.data(&heap(0x7C, &[info, index], hid(1)));
++    let sub = p.sub_nodes(&[(rows_node, data)]);
++    p.node(0x802D, table, sub);
++}
++
++/// Limits small enough for the files here, the same in every test.
++fn small_limits() {
++    limits::set_max_tree_bytes(1 << 20);
++    limits::set_max_object_bytes(2 << 20);
++    limits::set_max_table_rows(10_000);
++}
++
++fn open(name: &str, file: Vec<u8>) -> io::Result<Rc<UnicodeStore>> {
++    small_limits();
++    let path = std::env::temp_dir().join(format!("outlook-pst-{}-{name}.pst", std::process::id()));
++    std::fs::write(&path, file)?;
++    let store = UnicodePstFile::open(&path).and_then(|f| UnicodeStore::read(Rc::new(f)));
++    let _ = std::fs::remove_file(&path);
++    store
++}
++
++#[track_caller]
++fn refused(name: &str, file: Vec<u8>, why: &str) {
++    assert!(file.len() < 64 * 1024, "{} bytes", file.len());
++    let error = open(name, file).err().map(|e| format!("{e:?}"));
++    assert!(
++        error.as_deref().is_some_and(|e| e.contains(why)),
++        "{error:?}"
++    );
++}
++
++fn top(store: &Rc<UnicodeStore>) -> io::Result<Rc<dyn Folder>> {
++    let entry = store.properties().ipm_sub_tree_entry_id()?;
++    store.open_folder(&entry)
++}
++
++fn rows_of(folder: &Rc<dyn Folder>) -> Option<usize> {
++    folder.hierarchy_table().map(|t| t.rows_matrix().count())
++}
++
++#[test]
++fn large_honest_files_are_read() {
++    let mut p = Pst::new();
++    // 24 blocks of 8 KiB on a node of their own: 196 KB.
++    let leaf = p.data(&[b'A'; 8176]);
++    let tree = p.tree(1, &[leaf; 24]);
++    let node = 0x1F + hid(6);
++    let sub = p.sub_nodes(&[(node, tree)]);
++    store(&mut p, vec![(0x3003, 0x102, Value::Number(node))], sub);
++    folder(&mut p, 5_000);
++    let store = open("honest", p.write(false)).unwrap();
++    assert!(matches!(
++        store.properties().get(0x3003),
++        Some(PropertyValue::Binary(b)) if b.buffer().len() == 24 * 8176
++    ));
++    assert_eq!(rows_of(&top(&store).unwrap()), Some(5_000));
++}
++
++#[test]
++fn a_block_that_lists_itself() {
++    let mut p = Pst::new();
++    let x = p.block_id(true);
++    p.tree_as(x, 1, &[x]);
++    p.node(0x21, x, 0);
++    folder(&mut p, 1);
++    refused("loop", p.write(false), "InvalidInternalBlockLevel");
++}
++
++#[test]
++fn a_block_named_again_and_again() {
++    let mut p = Pst::new();
++    let leaf = p.data(&[b'A'; 8176]);
++    let x = p.tree(1, &[leaf; 1021]);
++    let xx = p.tree(2, &[x; 16]);
++    let node = 0x1F + hid(6);
++    let sub = p.sub_nodes(&[(node, xx)]);
++    store(&mut p, vec![(0x3003, 0x102, Value::Number(node))], sub);
++    folder(&mut p, 1);
++    refused("shared", p.write(false), "A data tree past its limit");
++}
++
++#[test]
++fn one_value_named_by_many_properties() {
++    let mut p = Pst::new();
++    let leaf = p.data(&[b'A'; 8176]);
++    let tree = p.tree(1, &[leaf; 4]);
++    let node = 0x1F + hid(6);
++    let sub = p.sub_nodes(&[(node, tree)]);
++    let props = (0..100_u16)
++        .map(|i| (0x6000 + i, 0x102, Value::Number(node)))
++        .collect();
++    store(&mut p, props, sub);
++    folder(&mut p, 1);
++    refused("many", p.write(false), "An object's values past its limit");
++}
++
++#[test]
++fn a_list_said_to_have_billions_of_texts() {
++    let mut p = Pst::new();
++    store(&mut p, vec![(0x3003, 0x101F, Value::Heap(vec![0xFF; 4]))], 0);
++    folder(&mut p, 1);
++    refused("count", p.write(false), "UnexpectedEof");
++}
++
++#[test]
++fn heap_tree_entries_that_name_their_own_page() {
++    let mut p = Pst::new();
++    // 22 levels of an index page whose two entries are itself.
++    let mut header = vec![0xB5, 2, 6, 22];
++    header.extend(le(&[u64::from(hid(2))], 4));
++    let mut entries = Vec::new();
++    for key in [1_u16, 2] {
++        entries.extend(key.to_le_bytes());
++        entries.extend(hid(2).to_le_bytes());
++    }
++    let data = p.data(&heap(0xBC, &[header, entries], hid(1)));
++    p.node(0x21, data, 0);
++    refused("heap", p.write(false), "A heap tree's pages past its limit");
++}
++
++#[test]
++fn a_b_tree_page_that_leads_to_itself() {
++    let mut p = Pst::new();
++    store(&mut p, Vec::new(), 0);
++    folder(&mut p, 1);
++    refused("page", p.write(true), "InvalidBTreePageLevel");
++}
++
++#[test]
++fn a_sub_node_block_that_leads_to_itself() {
++    let mut p = Pst::new();
++    let node = 0x1F + hid(6);
++    let x = p.block_id(true);
++    p.sub_nodes_as(x, 1, 1, &[u64::from(node), x]);
++    store(&mut p, vec![(0x3003, 0x102, Value::Number(node))], x);
++    folder(&mut p, 1);
++    refused("sub", p.write(false), "InvalidInternalBlockLevel");
++}
++
++#[test]
++fn a_table_of_too_many_rows() {
++    let mut p = Pst::new();
++    store(&mut p, Vec::new(), 0);
++    folder(&mut p, 20_000);
++    let store = open("rows", p.write(false)).unwrap();
++    assert_eq!(rows_of(&top(&store).unwrap()), None);
++}
