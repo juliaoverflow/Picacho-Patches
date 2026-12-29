@@ -2,19 +2,17 @@
 
 use core::fmt;
 
-use abnf_core::streaming::sp;
 use imap_types::{extensions::gmail::GmailLabel, fetch::MessageDataItem};
 use nom::{
     branch::alt,
     bytes::streaming::tag_no_case,
     character::streaming::char,
     combinator::{map, opt},
-    multi::separated_list1,
     sequence::{delimited, preceded},
 };
 
 use crate::{
-    core::{astring, atom, number64},
+    core::{MAX_NAMES, astring, atom, bounded_list1, number64},
     decode::IMAPResult,
     encode::{EncodeContext, EncodeIntoContext},
 };

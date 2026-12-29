@@ -107,10 +107,31 @@ index 0fdf44d..b5c963c 100644
          |entries| MessageDataItem::Annotation(Vec1::unvalidated(entries)),
      )(input)
 diff --git a/src/extensions/gmail.rs b/src/extensions/gmail.rs
-index e269fca..cf6262c 100644
+index e269fca..559c8f5 100644
 --- a/src/extensions/gmail.rs
 +++ b/src/extensions/gmail.rs
-@@ -37,7 +37,11 @@ pub(crate) fn gmail_msg_att(input: &[u8]) -> IMAPResult<&[u8], MessageDataItem>
+@@ -2,19 +2,17 @@
+ 
+ use core::fmt;
+ 
+-use abnf_core::streaming::sp;
+ use imap_types::{extensions::gmail::GmailLabel, fetch::MessageDataItem};
+ use nom::{
+     branch::alt,
+     bytes::streaming::tag_no_case,
+     character::streaming::char,
+     combinator::{map, opt},
+-    multi::separated_list1,
+     sequence::{delimited, preceded},
+ };
+ 
+ use crate::{
+-    core::{astring, atom, number64},
++    core::{MAX_NAMES, astring, atom, bounded_list1, number64},
+     decode::IMAPResult,
+     encode::{EncodeContext, EncodeIntoContext},
+ };
+@@ -37,7 +35,11 @@ pub(crate) fn gmail_msg_att(input: &[u8]) -> IMAPResult<&[u8], MessageDataItem>
          map(
              preceded(
                  tag_no_case(b"X-GM-LABELS "),
