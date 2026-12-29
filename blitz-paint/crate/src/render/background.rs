@@ -169,13 +169,20 @@ impl ElementCx<'_, '_> {
 
         // Each text clip group draws the element's text again for its mask.
         let mut text_groups = usize::from(text_run);
+        let mut grounded = false;
         for idx in (0..=lowest_shown).rev() {
             let layer = ImageLayerStyles::from_background(bg_styles, image_data, idx);
+            let gradient = matches!(layer.stylo_image, GenericImage::Gradient(_));
             if layer_paints_nothing(&layer)
                 || (layer.text_clip && !text_run && self.context.budget.spent())
-                || (matches!(layer.stylo_image, GenericImage::Gradient(_))
-                    && self.context.budget.spent())
             {
+                continue;
+            }
+            if gradient && self.context.budget.spent() {
+                if !grounded {
+                    grounded = true;
+                    self.draw_flat_ground(scene, bg_styles, image_data);
+                }
                 continue;
             }
             if layer.text_clip != text_run {
@@ -204,6 +211,11 @@ impl ElementCx<'_, '_> {
                     self.draw_image_layer(scene, &layer);
                 },
             );
+            // This layer was the one the budget couldn't pay for.
+            if gradient && self.context.budget.spent() && !grounded {
+                grounded = true;
+                self.draw_flat_ground(scene, bg_styles, image_data);
+            }
         }
         if text_run {
             self.end_text_clip_group(scene);
@@ -213,17 +225,22 @@ impl ElementCx<'_, '_> {
     /// Whether the layer is an opaque gradient over the whole border box,
     /// which is as far as any layer paints.
     fn layer_hides_those_below(&self, layer: &ImageLayerStyles) -> bool {
-        use BackgroundRepeatKeyword::{Repeat, Round};
         let GenericImage::Gradient(gradient) = layer.stylo_image else {
             return false;
         };
+        layer.clip == BoxModelBox::BorderBox
+            && layer.attachment != StyloBackgroundAttachment::Fixed
+            && self.layer_covers(layer)
+            && is_opaque_linear(gradient, &self.style.clone_color())
+    }
+
+    /// Whether the gradient layer's tiles leave no part of its box bare.
+    fn layer_covers(&self, layer: &ImageLayerStyles) -> bool {
+        use BackgroundRepeatKeyword::{Repeat, Round};
         let BackgroundRepeat(repeat_x, repeat_y) = layer.repeat;
         if layer.text_clip
-            || layer.clip != BoxModelBox::BorderBox
-            || layer.attachment == StyloBackgroundAttachment::Fixed
             || !matches!(repeat_x, Repeat | Round)
             || !matches!(repeat_y, Repeat | Round)
-            || !is_opaque_linear(gradient, &self.style.clone_color())
         {
             return false;
         }
@@ -240,6 +257,40 @@ impl ElementCx<'_, '_> {
             && origin.height() > 0.0
             && size.width * self.scale >= origin.width()
             && size.height * self.scale >= origin.height()
+    }
+
+    /// For an element whose gradients the budget can't pay for: a flat fill
+    /// in the first color of its topmost opaque one that covers it, which
+    /// costs what a `background-color` does. Without it light text meant for
+    /// a dark gradient would be left on a light page.
+    fn draw_flat_ground(
+        &self,
+        scene: &mut impl PaintScene,
+        bg_styles: &Background,
+        image_data: &[Option<ImageResourceData>],
+    ) {
+        let current_color = self.style.clone_color();
+        let layers = bg_styles.background_image.0.len().min(GROUND_LAYERS);
+        for idx in 0..layers {
+            let layer = ImageLayerStyles::from_background(bg_styles, image_data, idx);
+            let GenericImage::Gradient(gradient) = layer.stylo_image else {
+                continue;
+            };
+            let Some(color) = ground_color(gradient, &current_color) else {
+                continue;
+            };
+            if self.layer_covers(&layer) {
+                scene.fill(
+                    Fill::NonZero,
+                    self.transform,
+                    color,
+                    None,
+                    &self.box_path(layer.clip),
+                    AntiAliasing::Enabled,
+                );
+                return;
+            }
+        }
     }
 
     /// Starts an isolated group for `background-clip: text` layers; layers drawn
@@ -1108,6 +1159,45 @@ fn compute_space_count_and_stride(bg_size: f64, size: f64) -> (u32, f64) {
 const MAX_TEXT_CLIP_GROUPS: usize = 4;
 /// The most tiles a layer is drawn with one by one.
 const MAX_TILES: u64 = 500;
+/// How many of an element's layers, and of a gradient's stops, are looked at
+/// for its flat ground: it must stay cheap when nothing else can be paid for.
+const GROUND_LAYERS: usize = 8;
+
+/// The first color of `gradient`, when it is a short opaque linear one.
+fn ground_color(
+    gradient: &StyloGradient,
+    current_color: &style::color::AbsoluteColor,
+) -> Option<Color> {
+    use style::values::generics::image::{GenericGradient, GenericGradientItem};
+    let GenericGradient::Linear { items, .. } = gradient else {
+        return None;
+    };
+    if items.len() > GROUND_LAYERS || !is_opaque_linear(gradient, current_color) {
+        return None;
+    }
+    items.iter().find_map(|item| match item {
+        GenericGradientItem::SimpleColorStop(color)
+        | GenericGradientItem::ComplexColorStop { color, .. } => {
+            Some(color.resolve_to_absolute(current_color).as_srgb_color())
+        }
+        GenericGradientItem::InterpolationHint(_) => None,
+    })
+}
+
+/// The flat ground of an inline box with these layers, which are drawn over
+/// all of it.
+pub(crate) fn inline_ground(
+    images: &[ComputedImage],
+    current_color: &style::color::AbsoluteColor,
+) -> Option<Color> {
+    images
+        .iter()
+        .take(GROUND_LAYERS)
+        .find_map(|image| match image {
+            GenericImage::Gradient(gradient) => ground_color(gradient, current_color),
+            _ => None,
+        })
+}
 
 /// Whether `gradient` is a linear gradient with no see-through stop.
 pub(crate) fn is_opaque_linear(

@@ -13,7 +13,7 @@ use style::values::computed::{
 };
 use style::values::generics::text::{GenericTextDecorationInset, GenericTextDecorationLength};
 
-use crate::budget::area_units;
+use crate::budget::{area_units, off_screen};
 use crate::color::{Color, ToColorColor as _};
 use crate::text::{RunRecord, TextPaintOptions, draw_glyph_run, glyph_run_rect, glyph_runs};
 
@@ -745,7 +745,9 @@ pub(crate) fn draw_line_text_shadows(
             );
 
         for shadow in shadow_list.iter().rev() {
-            if shadow.color.components[3] <= 0.0 {
+            let reach =
+                (batch_bounds + shadow.offset).inflate(3.0 * shadow.std_dev, 3.0 * shadow.std_dev);
+            if shadow.color.components[3] <= 0.0 || off_screen(reach, transform, options.shown) {
                 continue;
             }
             let own = if shadow.is_blurred() {

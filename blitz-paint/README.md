@@ -61,9 +61,19 @@ each 16 glyphs a text shadow draws again. A mask costs one for each layer.
 Past that no more of them are painted; backgrounds' colors, pictures, borders
 and text are.
 
+Past the budget an element whose gradients can't be paid for still gets a flat
+fill in the first color of an opaque linear one that covers it (inline boxes
+too), so light text keeps its ground.
+
+A block's lines are all walked whether they show or not, so inline backgrounds,
+text shadows and text masks skip the lines off the page before anything is
+taken.
+
 Layers under an opaque linear gradient that covers the whole box aren't made
 at all, and an element has at most four `background-clip: text` groups, each of
-which draws its text again.
+which draws its text again. Nested elements draw it once for each level: the
+glyphs of each drawing are paid for (a unit for 16), and once nothing is left
+no new group starts.
 
 `background-repeat: space` (backgrounds and masks) fills once for each tile:
 tiles are paid for, one unit each, and past 500 of them, or past the budget,

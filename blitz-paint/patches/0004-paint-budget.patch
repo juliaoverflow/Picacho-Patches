@@ -85,7 +85,7 @@ index 1cfd17c..408749b 100644
  mod debug_overlay;
  mod filters;
 diff --git a/src/render/background.rs b/src/render/background.rs
-index ed4c650..bb76972 100644
+index ed4c650..ee2c7b2 100644
 --- a/src/render/background.rs
 +++ b/src/render/background.rs
 @@ -1,4 +1,5 @@
@@ -94,7 +94,7 @@ index ed4c650..bb76972 100644
  use crate::color::{Color, ToColorColor};
  use crate::gradient::to_peniko_gradient;
  use anyrender::{AntiAliasing, NonUniformRoundedRect, PaintScene};
-@@ -140,28 +141,54 @@ impl ElementCx<'_, '_> {
+@@ -140,28 +141,61 @@ impl ElementCx<'_, '_> {
          let background_clip_path = self.box_path(background_clip);
  
          // Draw background color (if any)
@@ -129,13 +129,20 @@ index ed4c650..bb76972 100644
 +
 +        // Each text clip group draws the element's text again for its mask.
 +        let mut text_groups = usize::from(text_run);
++        let mut grounded = false;
 +        for idx in (0..=lowest_shown).rev() {
              let layer = ImageLayerStyles::from_background(bg_styles, image_data, idx);
++            let gradient = matches!(layer.stylo_image, GenericImage::Gradient(_));
 +            if layer_paints_nothing(&layer)
 +                || (layer.text_clip && !text_run && self.context.budget.spent())
-+                || (matches!(layer.stylo_image, GenericImage::Gradient(_))
-+                    && self.context.budget.spent())
 +            {
++                continue;
++            }
++            if gradient && self.context.budget.spent() {
++                if !grounded {
++                    grounded = true;
++                    self.draw_flat_ground(scene, bg_styles, image_data);
++                }
 +                continue;
 +            }
              if layer.text_clip != text_run {
@@ -155,24 +162,40 @@ index ed4c650..bb76972 100644
              let background_clip_path = self.box_path(layer.clip);
  
              self.context.layer_manager.maybe_with_layer(
-@@ -183,6 +210,38 @@ impl ElementCx<'_, '_> {
+@@ -177,12 +211,88 @@ impl ElementCx<'_, '_> {
+                     self.draw_image_layer(scene, &layer);
+                 },
+             );
++            // This layer was the one the budget couldn't pay for.
++            if gradient && self.context.budget.spent() && !grounded {
++                grounded = true;
++                self.draw_flat_ground(scene, bg_styles, image_data);
++            }
+         }
+         if text_run {
+             self.end_text_clip_group(scene);
          }
      }
  
 +    /// Whether the layer is an opaque gradient over the whole border box,
 +    /// which is as far as any layer paints.
 +    fn layer_hides_those_below(&self, layer: &ImageLayerStyles) -> bool {
-+        use BackgroundRepeatKeyword::{Repeat, Round};
 +        let GenericImage::Gradient(gradient) = layer.stylo_image else {
 +            return false;
 +        };
++        layer.clip == BoxModelBox::BorderBox
++            && layer.attachment != StyloBackgroundAttachment::Fixed
++            && self.layer_covers(layer)
++            && is_opaque_linear(gradient, &self.style.clone_color())
++    }
++
++    /// Whether the gradient layer's tiles leave no part of its box bare.
++    fn layer_covers(&self, layer: &ImageLayerStyles) -> bool {
++        use BackgroundRepeatKeyword::{Repeat, Round};
 +        let BackgroundRepeat(repeat_x, repeat_y) = layer.repeat;
 +        if layer.text_clip
-+            || layer.clip != BoxModelBox::BorderBox
-+            || layer.attachment == StyloBackgroundAttachment::Fixed
 +            || !matches!(repeat_x, Repeat | Round)
 +            || !matches!(repeat_y, Repeat | Round)
-+            || !is_opaque_linear(gradient, &self.style.clone_color())
 +        {
 +            return false;
 +        }
@@ -191,10 +214,44 @@ index ed4c650..bb76972 100644
 +            && size.height * self.scale >= origin.height()
 +    }
 +
++    /// For an element whose gradients the budget can't pay for: a flat fill
++    /// in the first color of its topmost opaque one that covers it, which
++    /// costs what a `background-color` does. Without it light text meant for
++    /// a dark gradient would be left on a light page.
++    fn draw_flat_ground(
++        &self,
++        scene: &mut impl PaintScene,
++        bg_styles: &Background,
++        image_data: &[Option<ImageResourceData>],
++    ) {
++        let current_color = self.style.clone_color();
++        let layers = bg_styles.background_image.0.len().min(GROUND_LAYERS);
++        for idx in 0..layers {
++            let layer = ImageLayerStyles::from_background(bg_styles, image_data, idx);
++            let GenericImage::Gradient(gradient) = layer.stylo_image else {
++                continue;
++            };
++            let Some(color) = ground_color(gradient, &current_color) else {
++                continue;
++            };
++            if self.layer_covers(&layer) {
++                scene.fill(
++                    Fill::NonZero,
++                    self.transform,
++                    color,
++                    None,
++                    &self.box_path(layer.clip),
++                    AntiAliasing::Enabled,
++                );
++                return;
++            }
++        }
++    }
++
      /// Starts an isolated group for `background-clip: text` layers; layers drawn
      /// until [`end_text_clip_group`](Self::end_text_clip_group) are clipped to text.
      fn begin_text_clip_group(&self, scene: &mut impl PaintScene) {
-@@ -566,24 +625,37 @@ impl ElementCx<'_, '_> {
+@@ -566,24 +676,37 @@ impl ElementCx<'_, '_> {
  
          let BackgroundRepeat(repeat_x, repeat_y) = layer.repeat;
  
@@ -250,7 +307,7 @@ index ed4c650..bb76972 100644
  
          let base_transform = base_transform.pre_translate(Vec2 {
              x: x.translate,
-@@ -664,11 +736,16 @@ impl ElementCx<'_, '_> {
+@@ -664,11 +787,16 @@ impl ElementCx<'_, '_> {
          );
  
          // FIXME: https://wpt.live/css/css-backgrounds/background-size/background-size-near-zero-gradient.html
@@ -268,13 +325,52 @@ index ed4c650..bb76972 100644
          let bounding_box = self.frame.border_box.bounding_box();
          let current_color = self.style.clone_color();
  
-@@ -1021,6 +1098,34 @@ fn compute_space_count_and_stride(bg_size: f64, size: f64) -> (u32, f64) {
+@@ -1021,6 +1149,73 @@ fn compute_space_count_and_stride(bg_size: f64, size: f64) -> (u32, f64) {
      (count, stride)
  }
  
 +const MAX_TEXT_CLIP_GROUPS: usize = 4;
 +/// The most tiles a layer is drawn with one by one.
 +const MAX_TILES: u64 = 500;
++/// How many of an element's layers, and of a gradient's stops, are looked at
++/// for its flat ground: it must stay cheap when nothing else can be paid for.
++const GROUND_LAYERS: usize = 8;
++
++/// The first color of `gradient`, when it is a short opaque linear one.
++fn ground_color(
++    gradient: &StyloGradient,
++    current_color: &style::color::AbsoluteColor,
++) -> Option<Color> {
++    use style::values::generics::image::{GenericGradient, GenericGradientItem};
++    let GenericGradient::Linear { items, .. } = gradient else {
++        return None;
++    };
++    if items.len() > GROUND_LAYERS || !is_opaque_linear(gradient, current_color) {
++        return None;
++    }
++    items.iter().find_map(|item| match item {
++        GenericGradientItem::SimpleColorStop(color)
++        | GenericGradientItem::ComplexColorStop { color, .. } => {
++            Some(color.resolve_to_absolute(current_color).as_srgb_color())
++        }
++        GenericGradientItem::InterpolationHint(_) => None,
++    })
++}
++
++/// The flat ground of an inline box with these layers, which are drawn over
++/// all of it.
++pub(crate) fn inline_ground(
++    images: &[ComputedImage],
++    current_color: &style::color::AbsoluteColor,
++) -> Option<Color> {
++    images
++        .iter()
++        .take(GROUND_LAYERS)
++        .find_map(|image| match image {
++            GenericImage::Gradient(gradient) => ground_color(gradient, current_color),
++            _ => None,
++        })
++}
 +
 +/// Whether `gradient` is a linear gradient with no see-through stop.
 +pub(crate) fn is_opaque_linear(
@@ -354,14 +450,14 @@ index 9281f41..5f0b92e 100644
          }
  
 diff --git a/src/render.rs b/src/render.rs
-index 3998036..8b62e40 100644
+index 3998036..58f0aa6 100644
 --- a/src/render.rs
 +++ b/src/render.rs
 @@ -5,13 +5,17 @@ mod clip_path;
  mod form_controls;
  mod mask;
  
-+pub(crate) use background::is_opaque_linear;
++pub(crate) use background::{inline_ground, is_opaque_linear};
 +
  use blitz_dom::CopyStyleGetters;
  use std::cell::RefCell;
@@ -529,16 +625,16 @@ index 3998036..8b62e40 100644
          }
      }
 diff --git a/src/text/parley.rs b/src/text/parley.rs
-index 7701a52..be030aa 100644
+index 7701a52..52b4a94 100644
 --- a/src/text/parley.rs
 +++ b/src/text/parley.rs
 @@ -7,7 +7,9 @@ use peniko::Fill;
  use std::sync::Arc;
  use style::values::generics::image::GenericImage;
  
-+use crate::budget::{Budget, area_units, gradient_units};
++use crate::budget::{Budget, area_units, gradient_units, off_screen};
  use crate::color::{Color, ToColorColor as _};
-+use crate::render::{BlitzDomPainter, is_opaque_linear};
++use crate::render::{BlitzDomPainter, inline_ground, is_opaque_linear};
  use crate::text_decorations::{
      DecorationRunGeometry, DecorationStackEntry, LineDecoration, ResolvedDecoration,
      ResolvedTextShadow, WinAscentCache, draw_line_text_shadows, flush_line_decorations,
@@ -550,31 +646,40 @@ index 7701a52..be030aa 100644
  ) {
      for line in lines {
          for item in line.items() {
-@@ -56,16 +59,13 @@ pub(crate) fn draw_inline_backgrounds<'a>(
+@@ -42,6 +45,12 @@ pub(crate) fn draw_inline_backgrounds<'a>(
+                 continue;
+             }
+ 
++            // A block's lines are all walked, shown or not, and what is spent
++            // on those off the page would be missing from those on it.
++            if off_screen(glyph_run_rect(&glyph_run), transform, painter.shown()) {
++                continue;
++            }
++
+             let Some(styles) = doc.get_node(node_id).and_then(|node| node.primary_styles()) else {
+                 continue;
+             };
+@@ -56,16 +65,12 @@ pub(crate) fn draw_inline_backgrounds<'a>(
              // commonly set `background: linear-gradient(c, c)`, which paints
              // over a light `background-color` a later rule gives the same
              // element.
 -            let gradients: Vec<_> = background
--                .background_image
--                .0
--                .iter()
++            let has_gradient = background
+                 .background_image
+                 .0
+                 .iter()
 -                .filter_map(|image| match image {
 -                    GenericImage::Gradient(gradient) => Some(gradient),
 -                    _ => None,
 -                })
 -                .collect();
 -            if bg_color == Color::TRANSPARENT && gradients.is_empty() {
-+            let has_gradient = !painter.budget.spent()
-+                && background
-+                    .background_image
-+                    .0
-+                    .iter()
-+                    .any(|image| matches!(image, GenericImage::Gradient(_)));
++                .any(|image| matches!(image, GenericImage::Gradient(_)));
 +            if bg_color == Color::TRANSPARENT && !has_gradient {
                  continue;
              }
  
-@@ -77,20 +77,29 @@ pub(crate) fn draw_inline_backgrounds<'a>(
+@@ -77,20 +82,31 @@ pub(crate) fn draw_inline_backgrounds<'a>(
              let y1 = baseline + metrics.descent as f64;
              let rect = Rect::new(x, y0, x + w, y1);
  
@@ -595,12 +700,14 @@ index 7701a52..be030aa 100644
 +            // The first layer is on top: make them from there until one hides
 +            // what is below, then paint from the last.
 +            let mut gradients = Vec::new();
++            let mut refused = false;
 +            let area = area_units(rect, painter.width, painter.height);
 +            for image in background.background_image.0.iter() {
 +                let GenericImage::Gradient(gradient) = image else {
 +                    continue;
 +                };
 +                if !painter.budget.take(gradient_units(gradient) + area) {
++                    refused = true;
 +                    break;
 +                }
 +                gradients.push(crate::gradient::to_peniko_gradient(
@@ -618,7 +725,20 @@ index 7701a52..be030aa 100644
              // An opaque gradient hides the color: painting it anyway would
              // leave its antialiased edge as a hairline around the box.
              let covered = gradients.iter().any(|(gradient, _)| {
-@@ -142,7 +151,10 @@ pub(crate) struct DrawTextContext {
+@@ -99,6 +115,12 @@ pub(crate) fn draw_inline_backgrounds<'a>(
+                     .iter()
+                     .all(|stop| stop.color.to_alpha_color::<color::Srgb>().components[3] >= 1.0)
+             });
++            // Past the budget the text still gets its ground.
++            let bg_color = match refused {
++                true => inline_ground(&background.background_image.0, &current_color)
++                    .unwrap_or(bg_color),
++                false => bg_color,
++            };
+             if bg_color != Color::TRANSPARENT && !covered {
+                 scene.fill(
+                     Fill::NonZero,
+@@ -142,7 +164,10 @@ pub(crate) struct DrawTextContext {
  }
  
  #[derive(Clone, Copy)]
@@ -630,7 +750,7 @@ index 7701a52..be030aa 100644
      pub scale: f64,
      pub brush_override: Option<Color>,
      pub hint: bool,
-@@ -161,6 +173,7 @@ pub(crate) fn stroke_text<'a>(
+@@ -161,6 +186,7 @@ pub(crate) fn stroke_text<'a>(
          scale,
          brush_override,
          hint,
@@ -639,14 +759,14 @@ index 7701a52..be030aa 100644
      let DrawTextContext {
          stack,
 diff --git a/src/text_decorations.rs b/src/text_decorations.rs
-index 8f03e3a..daea74a 100644
+index 8f03e3a..fdb8079 100644
 --- a/src/text_decorations.rs
 +++ b/src/text_decorations.rs
 @@ -13,6 +13,7 @@ use style::values::computed::{
  };
  use style::values::generics::text::{GenericTextDecorationInset, GenericTextDecorationLength};
  
-+use crate::budget::area_units;
++use crate::budget::{area_units, off_screen};
  use crate::color::{Color, ToColorColor as _};
  use crate::text::{RunRecord, TextPaintOptions, draw_glyph_run, glyph_run_rect, glyph_runs};
  
@@ -672,7 +792,7 @@ index 8f03e3a..daea74a 100644
      let line_metrics = line.metrics();
      let line_baseline = line_metrics.baseline;
      let line_height = (line_metrics.block_max_coord - line_metrics.block_min_coord) as f64;
-@@ -726,10 +735,27 @@ pub(crate) fn draw_line_text_shadows(
+@@ -726,10 +735,29 @@ pub(crate) fn draw_line_text_shadows(
              glyph_bounds
          };
  
@@ -686,7 +806,10 @@ index 8f03e3a..daea74a 100644
 +            );
 +
          for shadow in shadow_list.iter().rev() {
-             if shadow.color.components[3] <= 0.0 {
+-            if shadow.color.components[3] <= 0.0 {
++            let reach =
++                (batch_bounds + shadow.offset).inflate(3.0 * shadow.std_dev, 3.0 * shadow.std_dev);
++            if shadow.color.components[3] <= 0.0 || off_screen(reach, transform, options.shown) {
                  continue;
              }
 +            let own = if shadow.is_blurred() {

@@ -5,7 +5,7 @@ mod clip_path;
 mod form_controls;
 mod mask;
 
-pub(crate) use background::is_opaque_linear;
+pub(crate) use background::{inline_ground, is_opaque_linear};
 
 use blitz_dom::CopyStyleGetters;
 use std::cell::RefCell;

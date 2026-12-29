@@ -1,10 +1,10 @@
 A picture with fewer pixels than its size is drawn at its size
 
 diff --git a/src/render/background.rs b/src/render/background.rs
-index bb76972..c0311c8 100644
+index ee2c7b2..4182428 100644
 --- a/src/render/background.rs
 +++ b/src/render/background.rs
-@@ -662,6 +662,13 @@ impl ElementCx<'_, '_> {
+@@ -713,6 +713,13 @@ impl ElementCx<'_, '_> {
              y: y.translate,
          });
          let tile_rect = Rect::new(0.0, 0.0, x.rect_len, y.rect_len);
@@ -18,7 +18,7 @@ index bb76972..c0311c8 100644
  
          for hc in 0..y.count {
              for wc in 0..x.count {
-@@ -676,7 +683,7 @@ impl ElementCx<'_, '_> {
+@@ -727,7 +734,7 @@ impl ElementCx<'_, '_> {
                      peniko::Fill::NonZero,
                      transform,
                      to_peniko_image(image_data, quality).as_ref(),
@@ -28,7 +28,7 @@ index bb76972..c0311c8 100644
                      AntiAliasing::Enabled,
                  );
 diff --git a/src/render.rs b/src/render.rs
-index 8b62e40..33a1280 100644
+index 58f0aa6..7a422fc 100644
 --- a/src/render.rs
 +++ b/src/render.rs
 @@ -933,8 +933,8 @@ fn to_peniko_image(image: &RasterImageData, quality: peniko::ImageQuality) -> pe

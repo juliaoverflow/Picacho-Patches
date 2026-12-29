@@ -7,9 +7,9 @@ use peniko::Fill;
 use std::sync::Arc;
 use style::values::generics::image::GenericImage;
 
-use crate::budget::{Budget, area_units, gradient_units};
+use crate::budget::{Budget, area_units, gradient_units, off_screen};
 use crate::color::{Color, ToColorColor as _};
-use crate::render::{BlitzDomPainter, is_opaque_linear};
+use crate::render::{BlitzDomPainter, inline_ground, is_opaque_linear};
 use crate::text_decorations::{
     DecorationRunGeometry, DecorationStackEntry, LineDecoration, ResolvedDecoration,
     ResolvedTextShadow, WinAscentCache, draw_line_text_shadows, flush_line_decorations,
@@ -45,6 +45,12 @@ pub(crate) fn draw_inline_backgrounds<'a>(
                 continue;
             }
 
+            // A block's lines are all walked, shown or not, and what is spent
+            // on those off the page would be missing from those on it.
+            if off_screen(glyph_run_rect(&glyph_run), transform, painter.shown()) {
+                continue;
+            }
+
             let Some(styles) = doc.get_node(node_id).and_then(|node| node.primary_styles()) else {
                 continue;
             };
@@ -59,12 +65,11 @@ pub(crate) fn draw_inline_backgrounds<'a>(
             // commonly set `background: linear-gradient(c, c)`, which paints
             // over a light `background-color` a later rule gives the same
             // element.
-            let has_gradient = !painter.budget.spent()
-                && background
-                    .background_image
-                    .0
-                    .iter()
-                    .any(|image| matches!(image, GenericImage::Gradient(_)));
+            let has_gradient = background
+                .background_image
+                .0
+                .iter()
+                .any(|image| matches!(image, GenericImage::Gradient(_)));
             if bg_color == Color::TRANSPARENT && !has_gradient {
                 continue;
             }
@@ -80,12 +85,14 @@ pub(crate) fn draw_inline_backgrounds<'a>(
             // The first layer is on top: make them from there until one hides
             // what is below, then paint from the last.
             let mut gradients = Vec::new();
+            let mut refused = false;
             let area = area_units(rect, painter.width, painter.height);
             for image in background.background_image.0.iter() {
                 let GenericImage::Gradient(gradient) = image else {
                     continue;
                 };
                 if !painter.budget.take(gradient_units(gradient) + area) {
+                    refused = true;
                     break;
                 }
                 gradients.push(crate::gradient::to_peniko_gradient(
@@ -108,6 +115,12 @@ pub(crate) fn draw_inline_backgrounds<'a>(
                     .iter()
                     .all(|stop| stop.color.to_alpha_color::<color::Srgb>().components[3] >= 1.0)
             });
+            // Past the budget the text still gets its ground.
+            let bg_color = match refused {
+                true => inline_ground(&background.background_image.0, &current_color)
+                    .unwrap_or(bg_color),
+                false => bg_color,
+            };
             if bg_color != Color::TRANSPARENT && !covered {
                 scene.fill(
                     Fill::NonZero,
