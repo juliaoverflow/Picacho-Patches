@@ -12,12 +12,12 @@ use nom::{
     branch::alt,
     bytes::streaming::{tag, tag_no_case},
     combinator::{map, opt},
-    multi::{many_m_n, many1, separated_list1},
+    multi::{many_m_n, separated_list1},
     sequence::{delimited, preceded, tuple},
 };
 
 use crate::{
-    core::{atom, nz_number},
+    core::{MAX_THREADS, atom, nz_number},
     decode::{IMAPErrorKind, IMAPParseError, IMAPResult},
     encode::{EncodeContext, EncodeIntoContext},
     search::search_criteria,
@@ -85,7 +85,7 @@ pub(crate) fn thread_alg(input: &[u8]) -> IMAPResult<&[u8], ThreadingAlgorithm> 
 pub(crate) fn thread_data(input: &[u8]) -> IMAPResult<&[u8], Data> {
     let mut parser = preceded(
         tag_no_case("THREAD"),
-        opt(preceded(sp, many1(thread_list(8)))),
+        opt(preceded(sp, many_m_n(1, MAX_THREADS, thread_list(8)))),
     );
 
     let (remaining, thread_list) = parser(input)?;

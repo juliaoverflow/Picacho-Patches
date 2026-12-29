@@ -75,7 +75,10 @@ and the names in its lists had no limit but the response's size, and each
 takes far more memory than on the wire: `UID 1` repeated in 32 MB (a few
 tens of kilobytes compressed) took 4.5 GB. One answer now has at most 128
 items (a real one under 20), and FLAGS, X-GM-LABELS, PERMANENTFLAGS and
-CAPABILITY at most 10,000 names; ANNOTATION 1,000 entries of 100 values.
+CAPABILITY and a BODY[HEADER.FIELDS] echo at most 10,000 names; ANNOTATION
+1,000 entries of 100 values; NAMESPACE, QUOTAROOT and ID 1,000 entries; THREAD
+1,000,000 threads. BODYSTRUCTURE is left as it was: its parts and parameters
+are the sender's to choose, and no mail may make a mailbox unreadable.
 A response past a limit doesn't decode, as any other the grammar doesn't take.
 
 Remove when upstream bounds these lists.

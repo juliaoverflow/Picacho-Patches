@@ -1,7 +1,7 @@
 Lists in a server's answer are held to numbers no real one passes
 
 diff --git a/src/core.rs b/src/core.rs
-index 872186c..f528ad2 100644
+index 872186c..2ca764c 100644
 --- a/src/core.rs
 +++ b/src/core.rs
 @@ -5,6 +5,7 @@ use core::{num::NonZeroU32, str::from_utf8};
@@ -21,7 +21,7 @@ index 872186c..f528ad2 100644
  };
  
  use crate::decode::{IMAPErrorKind, IMAPParseError, IMAPResult};
-@@ -320,6 +321,35 @@ pub fn fuzz_tag_imap(input: &[u8]) -> IResult<&[u8], Tag> {
+@@ -320,6 +321,40 @@ pub fn fuzz_tag_imap(input: &[u8]) -> IResult<&[u8], Tag> {
      }
  }
  
@@ -29,6 +29,11 @@ index 872186c..f528ad2 100644
 +pub(crate) const MAX_FETCH_ITEMS: usize = 128;
 +/// The most flags, labels or capabilities in one list.
 +pub(crate) const MAX_NAMES: usize = 10_000;
++
++/// The most namespaces, quota roots or ID fields in one answer.
++pub(crate) const MAX_ENTRIES_OF_ANSWER: usize = 1_000;
++/// The most threads in a THREAD answer: a mailbox has no more messages.
++pub(crate) const MAX_THREADS: usize = 1_000_000;
 +
 +/// `item *(SP item)`, of no more than `most` items: with more the list isn't
 +/// read. Each item takes far more memory than the few octets it is on the
@@ -144,8 +149,152 @@ index e269fca..559c8f5 100644
              ),
              |labels| MessageDataItem::GmailLabels(labels.unwrap_or_default()),
          ),
+diff --git a/src/extensions/id.rs b/src/extensions/id.rs
+index 7388deb..ce8c833 100644
+--- a/src/extensions/id.rs
++++ b/src/extensions/id.rs
+@@ -12,18 +12,28 @@ use imap_types::core::{IString, NString};
+ use nom::{
+     branch::alt,
+     bytes::streaming::{tag, tag_no_case},
+-    combinator::{map, value},
+-    multi::separated_list0,
++    combinator::{map, opt, value},
+     sequence::{delimited, preceded, separated_pair},
+ };
+ #[cfg(feature = "quirk_trailing_space_id")]
+-use nom::{combinator::opt, sequence::terminated};
++use nom::sequence::terminated;
+ 
+ use crate::{
+-    core::{nil, nstring, string},
++    core::{MAX_ENTRIES_OF_ANSWER, bounded_list1, nil, nstring, string},
+     decode::IMAPResult,
+ };
+ 
++/// `*(string SP nstring)`, of a bounded count.
++fn id_fields(input: &[u8]) -> IMAPResult<&[u8], Vec<(IString, NString)>> {
++    map(
++        opt(bounded_list1(
++            MAX_ENTRIES_OF_ANSWER,
++            separated_pair(string, sp, nstring),
++        )),
++        Option::unwrap_or_default,
++    )(input)
++}
++
+ /// ```abnf
+ /// id = "ID" SPACE id_params_list
+ /// ```
+@@ -57,16 +67,13 @@ pub(crate) fn id_params_list(input: &[u8]) -> IMAPResult<&[u8], Option<Vec<(IStr
+             #[cfg(not(feature = "quirk_trailing_space_id"))]
+             delimited(
+                 tag("("),
+-                separated_list0(sp, separated_pair(string, sp, nstring)),
++                id_fields,
+                 tag(")"),
+             ),
+             #[cfg(feature = "quirk_trailing_space_id")]
+             delimited(
+                 tag("("),
+-                terminated(
+-                    separated_list0(sp, separated_pair(string, sp, nstring)),
+-                    opt(sp),
+-                ),
++                terminated(id_fields, opt(sp)),
+                 tag(")"),
+             ),
+             Some,
+diff --git a/src/extensions/namespace.rs b/src/extensions/namespace.rs
+index 3e28f72..ed9317b 100644
+--- a/src/extensions/namespace.rs
++++ b/src/extensions/namespace.rs
+@@ -15,12 +15,12 @@ use nom::{
+     bytes::streaming::tag_no_case,
+     character::streaming::char,
+     combinator::{map, value},
+-    multi::{many0, many1, separated_list1},
++    multi::{many_m_n, many0, separated_list1},
+     sequence::{delimited, preceded, tuple},
+ };
+ 
+ use crate::{
+-    core::{nil, quoted_char, string},
++    core::{MAX_ENTRIES_OF_ANSWER, nil, quoted_char, string},
+     decode::IMAPResult,
+     encode::{EncodeContext, EncodeIntoContext},
+ };
+@@ -64,7 +64,11 @@ pub(crate) fn namespace_response(input: &[u8]) -> IMAPResult<&[u8], Data> {
+ fn namespace(input: &[u8]) -> IMAPResult<&[u8], Namespaces> {
+     alt((
+         map(nil, |_| Vec::new()),
+-        delimited(char('('), many1(namespace_descr), char(')')),
++        delimited(
++            char('('),
++            many_m_n(1, MAX_ENTRIES_OF_ANSWER, namespace_descr),
++            char(')'),
++        ),
+     ))(input)
+ }
+ 
+diff --git a/src/extensions/quota.rs b/src/extensions/quota.rs
+index 796ea45..2bf4c7c 100644
+--- a/src/extensions/quota.rs
++++ b/src/extensions/quota.rs
+@@ -15,12 +15,12 @@ use nom::multi::many1;
+ use nom::{
+     bytes::streaming::{tag, tag_no_case},
+     combinator::map,
+-    multi::{many0, separated_list0, separated_list1},
++    multi::{many_m_n, separated_list0, separated_list1},
+     sequence::{delimited, preceded, tuple},
+ };
+ 
+ use crate::{
+-    core::{astring, atom, number64},
++    core::{MAX_ENTRIES_OF_ANSWER, astring, atom, number64},
+     decode::IMAPResult,
+     encode::{EncodeContext, EncodeIntoContext},
+     mailbox::mailbox,
+@@ -129,7 +129,7 @@ pub(crate) fn quotaroot_response(input: &[u8]) -> IMAPResult<&[u8], Data> {
+     let mut parser = tuple((
+         tag_no_case("QUOTAROOT "),
+         mailbox,
+-        many0(preceded(sp, quota_root_name)),
++        many_m_n(0, MAX_ENTRIES_OF_ANSWER, preceded(sp, quota_root_name)),
+     ));
+ 
+     let (remaining, (_, mailbox, roots)) = parser(input)?;
+diff --git a/src/extensions/thread.rs b/src/extensions/thread.rs
+index 54a7644..7f9c26c 100644
+--- a/src/extensions/thread.rs
++++ b/src/extensions/thread.rs
+@@ -12,12 +12,12 @@ use nom::{
+     branch::alt,
+     bytes::streaming::{tag, tag_no_case},
+     combinator::{map, opt},
+-    multi::{many_m_n, many1, separated_list1},
++    multi::{many_m_n, separated_list1},
+     sequence::{delimited, preceded, tuple},
+ };
+ 
+ use crate::{
+-    core::{atom, nz_number},
++    core::{MAX_THREADS, atom, nz_number},
+     decode::{IMAPErrorKind, IMAPParseError, IMAPResult},
+     encode::{EncodeContext, EncodeIntoContext},
+     search::search_criteria,
+@@ -85,7 +85,7 @@ pub(crate) fn thread_alg(input: &[u8]) -> IMAPResult<&[u8], ThreadingAlgorithm>
+ pub(crate) fn thread_data(input: &[u8]) -> IMAPResult<&[u8], Data> {
+     let mut parser = preceded(
+         tag_no_case("THREAD"),
+-        opt(preceded(sp, many1(thread_list(8)))),
++        opt(preceded(sp, many_m_n(1, MAX_THREADS, thread_list(8)))),
+     );
+ 
+     let (remaining, thread_list) = parser(input)?;
 diff --git a/src/fetch.rs b/src/fetch.rs
-index a0e829b..3671ec8 100644
+index a0e829b..9305686 100644
 --- a/src/fetch.rs
 +++ b/src/fetch.rs
 @@ -18,7 +18,7 @@ use nom::{
@@ -182,7 +331,20 @@ index a0e829b..3671ec8 100644
          ),
          |flags| MessageDataItem::Flags(flags.unwrap_or_default()),
      );
-@@ -654,4 +661,44 @@ mod tests {
+@@ -386,7 +393,11 @@ pub(crate) fn section_text(input: &[u8]) -> IMAPResult<&[u8], PartSpecifier> {
+ /// `header-list = "(" header-fld-name *(SP header-fld-name) ")"`
+ pub(crate) fn header_list(input: &[u8]) -> IMAPResult<&[u8], Vec1<AString>> {
+     map(
+-        delimited(tag(b"("), separated_list1(sp, header_fld_name), tag(b")")),
++        delimited(
++            tag(b"("),
++            bounded_list1(MAX_NAMES, header_fld_name),
++            tag(b")"),
++        ),
+         Vec1::unvalidated,
+     )(input)
+ }
+@@ -654,4 +665,64 @@ mod tests {
              MessageDataItem::Binary { origin: None, .. }
          ));
      }
@@ -206,7 +368,7 @@ index a0e829b..3671ec8 100644
 +
 +    #[test]
 +    fn test_lists_of_names_are_bounded() {
-+        use crate::{ResponseCodec, decode::Decoder};
++        use crate::{ResponseCodec, core::MAX_ENTRIES_OF_ANSWER, decode::Decoder};
 +
 +        // Whether the list is read as one. A response code that doesn't read
 +        // is taken for the text after `OK`, and keeps no list.
@@ -224,6 +386,26 @@ index a0e829b..3671ec8 100644
 +            };
 +            assert!(decodes(MAX_NAMES), "{open}");
 +            assert!(!decodes(MAX_NAMES + 1), "{open}");
++        }
++
++        // What a server alone says, and is short when it's honest.
++        for (open, item, close, read) in [
++            ("* NAMESPACE (", "(\"a\" NIL)", ") NIL NIL", "Namespace"),
++            ("* QUOTAROOT INBOX ", "a ", "", "QuotaRoot"),
++            ("* ID (", "\"a\" \"b\" ", "\"z\" NIL)", "Id"),
++        ] {
++            let decodes = |count: usize| {
++                let mut items = item.repeat(count);
++                if close.is_empty() {
++                    items.pop();
++                }
++                let line = format!("{open}{items}{close}\r\n");
++                ResponseCodec::default()
++                    .decode(line.as_bytes())
++                    .is_ok_and(|(_, response)| format!("{response:?}").contains(read))
++            };
++            assert!(decodes(10), "{open}");
++            assert!(!decodes(MAX_ENTRIES_OF_ANSWER + 1), "{open}");
 +        }
 +    }
  }

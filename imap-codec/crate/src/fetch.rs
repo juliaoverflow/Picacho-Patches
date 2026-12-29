@@ -393,7 +393,11 @@ pub(crate) fn section_text(input: &[u8]) -> IMAPResult<&[u8], PartSpecifier> {
 /// `header-list = "(" header-fld-name *(SP header-fld-name) ")"`
 pub(crate) fn header_list(input: &[u8]) -> IMAPResult<&[u8], Vec1<AString>> {
     map(
-        delimited(tag(b"("), separated_list1(sp, header_fld_name), tag(b")")),
+        delimited(
+            tag(b"("),
+            bounded_list1(MAX_NAMES, header_fld_name),
+            tag(b")"),
+        ),
         Vec1::unvalidated,
     )(input)
 }
@@ -681,7 +685,7 @@ mod tests {
 
     #[test]
     fn test_lists_of_names_are_bounded() {
-        use crate::{ResponseCodec, decode::Decoder};
+        use crate::{ResponseCodec, core::MAX_ENTRIES_OF_ANSWER, decode::Decoder};
 
         // Whether the list is read as one. A response code that doesn't read
         // is taken for the text after `OK`, and keeps no list.
@@ -699,6 +703,26 @@ mod tests {
             };
             assert!(decodes(MAX_NAMES), "{open}");
             assert!(!decodes(MAX_NAMES + 1), "{open}");
+        }
+
+        // What a server alone says, and is short when it's honest.
+        for (open, item, close, read) in [
+            ("* NAMESPACE (", "(\"a\" NIL)", ") NIL NIL", "Namespace"),
+            ("* QUOTAROOT INBOX ", "a ", "", "QuotaRoot"),
+            ("* ID (", "\"a\" \"b\" ", "\"z\" NIL)", "Id"),
+        ] {
+            let decodes = |count: usize| {
+                let mut items = item.repeat(count);
+                if close.is_empty() {
+                    items.pop();
+                }
+                let line = format!("{open}{items}{close}\r\n");
+                ResponseCodec::default()
+                    .decode(line.as_bytes())
+                    .is_ok_and(|(_, response)| format!("{response:?}").contains(read))
+            };
+            assert!(decodes(10), "{open}");
+            assert!(!decodes(MAX_ENTRIES_OF_ANSWER + 1), "{open}");
         }
     }
 }

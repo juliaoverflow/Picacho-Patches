@@ -15,12 +15,12 @@ use nom::{
     bytes::streaming::tag_no_case,
     character::streaming::char,
     combinator::{map, value},
-    multi::{many0, many1, separated_list1},
+    multi::{many_m_n, many0, separated_list1},
     sequence::{delimited, preceded, tuple},
 };
 
 use crate::{
-    core::{nil, quoted_char, string},
+    core::{MAX_ENTRIES_OF_ANSWER, nil, quoted_char, string},
     decode::IMAPResult,
     encode::{EncodeContext, EncodeIntoContext},
 };
@@ -64,7 +64,11 @@ pub(crate) fn namespace_response(input: &[u8]) -> IMAPResult<&[u8], Data> {
 fn namespace(input: &[u8]) -> IMAPResult<&[u8], Namespaces> {
     alt((
         map(nil, |_| Vec::new()),
-        delimited(char('('), many1(namespace_descr), char(')')),
+        delimited(
+            char('('),
+            many_m_n(1, MAX_ENTRIES_OF_ANSWER, namespace_descr),
+            char(')'),
+        ),
     ))(input)
 }
 

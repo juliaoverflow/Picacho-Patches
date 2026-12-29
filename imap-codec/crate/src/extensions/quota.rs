@@ -15,12 +15,12 @@ use nom::multi::many1;
 use nom::{
     bytes::streaming::{tag, tag_no_case},
     combinator::map,
-    multi::{many0, separated_list0, separated_list1},
+    multi::{many_m_n, separated_list0, separated_list1},
     sequence::{delimited, preceded, tuple},
 };
 
 use crate::{
-    core::{astring, atom, number64},
+    core::{MAX_ENTRIES_OF_ANSWER, astring, atom, number64},
     decode::IMAPResult,
     encode::{EncodeContext, EncodeIntoContext},
     mailbox::mailbox,
@@ -129,7 +129,7 @@ pub(crate) fn quotaroot_response(input: &[u8]) -> IMAPResult<&[u8], Data> {
     let mut parser = tuple((
         tag_no_case("QUOTAROOT "),
         mailbox,
-        many0(preceded(sp, quota_root_name)),
+        many_m_n(0, MAX_ENTRIES_OF_ANSWER, preceded(sp, quota_root_name)),
     ));
 
     let (remaining, (_, mailbox, roots)) = parser(input)?;

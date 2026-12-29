@@ -12,17 +12,27 @@ use imap_types::core::{IString, NString};
 use nom::{
     branch::alt,
     bytes::streaming::{tag, tag_no_case},
-    combinator::{map, value},
-    multi::separated_list0,
+    combinator::{map, opt, value},
     sequence::{delimited, preceded, separated_pair},
 };
 #[cfg(feature = "quirk_trailing_space_id")]
-use nom::{combinator::opt, sequence::terminated};
+use nom::sequence::terminated;
 
 use crate::{
-    core::{nil, nstring, string},
+    core::{MAX_ENTRIES_OF_ANSWER, bounded_list1, nil, nstring, string},
     decode::IMAPResult,
 };
+
+/// `*(string SP nstring)`, of a bounded count.
+fn id_fields(input: &[u8]) -> IMAPResult<&[u8], Vec<(IString, NString)>> {
+    map(
+        opt(bounded_list1(
+            MAX_ENTRIES_OF_ANSWER,
+            separated_pair(string, sp, nstring),
+        )),
+        Option::unwrap_or_default,
+    )(input)
+}
 
 /// ```abnf
 /// id = "ID" SPACE id_params_list
@@ -57,16 +67,13 @@ pub(crate) fn id_params_list(input: &[u8]) -> IMAPResult<&[u8], Option<Vec<(IStr
             #[cfg(not(feature = "quirk_trailing_space_id"))]
             delimited(
                 tag("("),
-                separated_list0(sp, separated_pair(string, sp, nstring)),
+                id_fields,
                 tag(")"),
             ),
             #[cfg(feature = "quirk_trailing_space_id")]
             delimited(
                 tag("("),
-                terminated(
-                    separated_list0(sp, separated_pair(string, sp, nstring)),
-                    opt(sp),
-                ),
+                terminated(id_fields, opt(sp)),
                 tag(")"),
             ),
             Some,

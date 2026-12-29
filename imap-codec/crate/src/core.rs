@@ -326,6 +326,11 @@ pub(crate) const MAX_FETCH_ITEMS: usize = 128;
 /// The most flags, labels or capabilities in one list.
 pub(crate) const MAX_NAMES: usize = 10_000;
 
+/// The most namespaces, quota roots or ID fields in one answer.
+pub(crate) const MAX_ENTRIES_OF_ANSWER: usize = 1_000;
+/// The most threads in a THREAD answer: a mailbox has no more messages.
+pub(crate) const MAX_THREADS: usize = 1_000_000;
+
 /// `item *(SP item)`, of no more than `most` items: with more the list isn't
 /// read. Each item takes far more memory than the few octets it is on the
 /// wire, so the size of a response alone doesn't bound what it costs.
