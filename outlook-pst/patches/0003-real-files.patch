@@ -1,0 +1,92 @@
+A heap page's stale cFree is accepted, and a message without a sub-node tree opens without recipients and attachments: as outlook-pst-ost 1.2.0 does (MIT).
+
+diff --git a/src/ltp/heap.rs b/src/ltp/heap.rs
+index e61d00c..2c1f87c 100644
+--- a/src/ltp/heap.rs
++++ b/src/ltp/heap.rs
+@@ -407,9 +407,9 @@ impl HeapNodePageMap {
+             return Err(LtpError::InvalidHeapPageAllocCount(alloc_count));
+         }
+ 
+-        if free_count != page_map.free_count {
+-            return Err(LtpError::InvalidHeapPageFreeCount(free_count));
+-        }
++        // cFree counts freed allocations, which reading never looks at, and
++        // real files carry a stale one.
++        let _ = free_count;
+ 
+         Ok(page_map)
+     }
+diff --git a/src/messaging/message.rs b/src/messaging/message.rs
+index df8c6ef..f336351 100644
+--- a/src/messaging/message.rs
++++ b/src/messaging/message.rs
+@@ -253,9 +253,9 @@ where
+                 *root.block_btree(),
+             )?;
+ 
+-            let sub_node = node
+-                .sub_node()
+-                .ok_or(MessagingError::MessageSubNodeTreeNotFound)?;
++            // A message with no recipients and no attachments may have no
++            // sub-node tree (bidSub 0).
++            let sub_node = node.sub_node();
+ 
+             let mut page_cache = pst.block_cache();
+             let data = node.data();
+@@ -282,12 +282,17 @@ where
+                 .collect::<io::Result<BTreeMap<_, _>>>()?;
+             let properties = MessageProperties { properties };
+ 
+-            let block = block_btree.find_entry(file, sub_node.search_key(), &mut page_cache)?;
+-            let sub_nodes = SubNodeTree::<Pst>::read(file, &block)?;
+-            let sub_nodes: BTreeMap<_, _> = sub_nodes
+-                .entries(file, &block_btree, &mut page_cache)?
+-                .map(|entry| (entry.node(), entry))
+-                .collect();
++            let sub_nodes: BTreeMap<_, _> = match sub_node {
++                Some(sub_node) => {
++                    let block =
++                        block_btree.find_entry(file, sub_node.search_key(), &mut page_cache)?;
++                    SubNodeTree::<Pst>::read(file, &block)?
++                        .entries(file, &block_btree, &mut page_cache)?
++                        .map(|entry| (entry.node(), entry))
++                        .collect()
++                }
++                None => BTreeMap::new(),
++            };
+ 
+             (properties, sub_nodes)
+         };
+diff --git a/tests/limits.rs b/tests/limits.rs
+index 6519563..e84c1aa 100644
+--- a/tests/limits.rs
++++ b/tests/limits.rs
+@@ -460,6 +460,27 @@ fn a_list_of_guids_has_no_count_in_front() {
+     ));
+ }
+ 
++#[test]
++fn a_stale_free_count_and_a_message_without_sub_nodes() {
++    let mut p = Pst::new();
++    // The store's heap says one allocation was freed; none was.
++    let mut data = properties(store_properties(Vec::new()));
++    let map = usize::from(u16::from_le_bytes([data[0], data[1]]));
++    data[map + 2] = 1;
++    let data = p.data(&data);
++    p.node(0x21, data, 0);
++    let message = p.data(&properties(vec![(
++        0x0037,
++        0x1F,
++        Value::Heap(utf16("Alone")),
++    )]));
++    p.node(0x0020_0024, message, 0);
++    let store = open("stale", p.write(false)).unwrap();
++    let entry = store.properties().make_entry_id(0x0020_0024.into()).unwrap();
++    let message = store.open_message(&entry, None).unwrap();
++    assert!(message.attachment_table().is_none() && message.recipient_table().is_none());
++}
++
+ #[test]
+ fn a_table_of_too_many_rows() {
+     let mut p = Pst::new();

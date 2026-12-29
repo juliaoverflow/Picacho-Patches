@@ -41,6 +41,19 @@ list's first four bytes became the count. The reading is the one of
 [`outlook-pst-ost`](https://crates.io/crates/outlook-pst-ost) 1.3.0 (MIT,
 Copyright Microsoft and its authors).
 
+### 0003 Real files that didn't open
+
+From `outlook-pst-ost` 1.2.0 (MIT):
+
+- A heap page whose `HNPAGEMAP.cFree` disagrees with its allocation table is
+  accepted (reading never uses it; the EDRM Enron PSTs carry stale ones).
+- A message node with no sub-node tree (`bidSub` 0, as Outlook writes a
+  message with no recipients and no attachments) opens without them.
+
+Not taken from it: the 4 KiB layout of Outlook 2013 and later OST files
+(undocumented in MS-PST), which would let those caches of Exchange mailboxes
+be imported.
+
 ## Tests
 
 ```sh
