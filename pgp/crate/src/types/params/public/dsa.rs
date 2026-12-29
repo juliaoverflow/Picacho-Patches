@@ -1,9 +1,10 @@
 use std::io::{self, BufRead};
 
+use crypto_bigint::Resize;
 use dsa::BoxedUint;
 
 use crate::{
-    errors::{Result, ensure},
+    errors::{Result, bail, ensure},
     ser::Serialize,
     types::Mpi,
 };
@@ -59,7 +60,17 @@ impl DsaPublicParams {
     }
 
     pub(crate) fn try_from_mpi(p: Mpi, q: Mpi, g: Mpi, y: Mpi) -> Result<Self> {
-        let components = dsa::Components::from_components_unchecked(p.into(), q.into(), g.into())?;
+        // An MPI is as wide as its own octets, and the arithmetic below asserts that `g` and `y`
+        // are as wide as the modulus `p`.
+        let p = BoxedUint::from(p);
+        let (Some(g), Some(y)) = (
+            BoxedUint::from(g).try_resize(p.bits_precision()),
+            BoxedUint::from(y).try_resize(p.bits_precision()),
+        ) else {
+            bail!("g or y is longer than p");
+        };
+
+        let components = dsa::Components::from_components_unchecked(p, q.into(), g)?;
         let (p, q, g) = (components.p(), components.q(), components.g());
 
         // A short `q`, a `g` of 1, or a `g` whose order does not divide `q` lets anyone forge
@@ -77,8 +88,10 @@ impl DsaPublicParams {
             g > nz_one && *g < (p.clone()).into() && g.pow_mod(q, p) == **nz_one,
             "g does not generate a subgroup of order q"
         );
+        // `q` divides `p - 1`, and verifying brings it to the width of `p`.
+        ensure!(*q.as_ref() < *p.as_ref(), "q is not smaller than p");
 
-        let key = dsa::VerifyingKey::from_components(components, y.into())?;
+        let key = dsa::VerifyingKey::from_components(components, y)?;
 
         Ok(DsaPublicParams { key })
     }

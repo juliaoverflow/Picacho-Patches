@@ -121,6 +121,23 @@ PKESKs. There is no encryption in GnuPG's OCB packet.
 GnuPG 2.5.25 decrypted 1,200 messages made this way, and 2.4.9 those without
 Kyber (`librepgp-interop/run.sh`).
 
+### 0009 DSA keys with a short `g` or `y`
+
+An MPI is read as a number as wide as its own octets. `g` and `y` of a DSA key
+are usually as long as `p`, but nothing says they are, and the arithmetic of
+checking and verifying asserts it: a key with a shorter one panicked
+(crypto-bigint, in release builds too) wherever it was parsed, so a mail could
+carry it in an Autocrypt header. `DsaPublicParams::try_from_mpi`
+(`src/types/params/public/dsa.rs`) now brings both to the width of `p`, and
+refuses a `q` that isn't smaller than `p`, which verifying would cut short.
+
+`tests/odd_lengths.rs` makes key packets of every algorithm by hand, with
+parameters of lengths no program writes, reads each and verifies and encrypts
+with it; its ignored test goes on with random ones
+(`ODD_FUZZ_SECONDS`).
+
+Remove when upstream reads such keys without panicking.
+
 ## Tests
 
 ```sh
