@@ -46,6 +46,10 @@ pub(crate) fn draw_function(
         let current = sample_row(row);
 
         for column in 0..columns {
+            if hayro_syntax::limits::page_over(0) {
+                return;
+            }
+
             let corners = [
                 previous[column],
                 previous[column + 1],

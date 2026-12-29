@@ -16,6 +16,9 @@ pub(crate) fn decode(
 
     let settings = hayro_jbig2::DecodeSettings {
         memory_limit: Some(crate::limits::jbig2_memory_limit()),
+        cancel: Some(hayro_jbig2::CancelHandle::new(|| {
+            crate::limits::page_over(0)
+        })),
         ..Default::default()
     };
     let globals = globals

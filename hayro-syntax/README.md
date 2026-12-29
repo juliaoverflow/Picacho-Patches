@@ -71,6 +71,15 @@ Not covered: what one item allocates between two questions (one stream up to
 `max_decoded_stream`, one picture up to `max_image_pixels`), so the budget
 can be passed by about that much.
 
+### 0003 A page given up on
+
+The same function ends a page whose time is up: interpreting had limits on
+depth and none on work (functions that name the next twice, forms drawn any
+number of times, billions of tiles), so on a phone a late page's thread
+never ended. The JPX, JBIG2 and CCITT decoders' `cancel` asks
+`page_over(0)`, and so do the loops in hayro-interpret and hayro (their
+patches 0003).
+
 ## Upgrading
 
 ```sh

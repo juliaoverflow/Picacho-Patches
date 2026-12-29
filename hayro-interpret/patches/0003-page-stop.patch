@@ -1,0 +1,74 @@
+A page given up on ends: limits::page_over in the loops without a bound on work, and the decoders' cancel.
+
+diff --git a/src/function/mod.rs b/src/function/mod.rs
+index c7557e0..390ed73 100644
+--- a/src/function/mod.rs
++++ b/src/function/mod.rs
+@@ -74,7 +74,9 @@ impl Function {
+     }
+ 
+     fn new_nested(obj: &Object<'_>, depth: u8) -> Option<Self> {
+-        if depth >= MAX_FUNCTION_DEPTH {
++        // Stitching functions that name the next one twice are 2^depth, so
++        // the depth limit alone doesn't end them.
++        if depth >= MAX_FUNCTION_DEPTH || hayro_syntax::limits::page_over(0) {
+             return None;
+         }
+ 
+diff --git a/src/function/type0.rs b/src/function/type0.rs
+index 6956fe0..6641639 100644
+--- a/src/function/type0.rs
++++ b/src/function/type0.rs
+@@ -131,6 +131,11 @@ impl Type0 {
+         output.fill(0.0);
+ 
+         for corner in 0..1_usize << fractions.len() {
++            // Up to 2^31 corners for each value asked.
++            if corner % 4096 == 4095 && hayro_syntax::limits::page_over(0) {
++                break;
++            }
++
+             let mut weight = 1.0;
+             let mut corner_offset = offset;
+ 
+diff --git a/src/function_shading.rs b/src/function_shading.rs
+index 0919439..63dae6e 100644
+--- a/src/function_shading.rs
++++ b/src/function_shading.rs
+@@ -46,6 +46,10 @@ pub(crate) fn draw_function(
+         let current = sample_row(row);
+ 
+         for column in 0..columns {
++            if hayro_syntax::limits::page_over(0) {
++                return;
++            }
++
+             let corners = [
+                 previous[column],
+                 previous[column + 1],
+diff --git a/src/mesh.rs b/src/mesh.rs
+index 4204528..36c9dd6 100644
+--- a/src/mesh.rs
++++ b/src/mesh.rs
+@@ -209,6 +209,10 @@ fn draw_triangles<const N: usize>(
+     const CORNERS: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+ 
+     for triangle in triangles {
++        if hayro_syntax::limits::page_over(0) {
++            break;
++        }
++
+         draw_triangle_piece(canvas, triangle, triangle.points, CORNERS, depth, colors);
+     }
+ }
+@@ -291,6 +295,10 @@ fn draw_patches<const N: usize>(
+     colors: &impl MeshColors<N>,
+ ) {
+     for patch in patches {
++        if hayro_syntax::limits::page_over(0) {
++            break;
++        }
++
+         let ranges = [[0.0, 1.0]; 2];
+         draw_patch_piece(canvas, patch, patch.points, ranges, [depth; 2], colors);
+     }

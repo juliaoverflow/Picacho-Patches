@@ -74,7 +74,9 @@ impl Function {
     }
 
     fn new_nested(obj: &Object<'_>, depth: u8) -> Option<Self> {
-        if depth >= MAX_FUNCTION_DEPTH {
+        // Stitching functions that name the next one twice are 2^depth, so
+        // the depth limit alone doesn't end them.
+        if depth >= MAX_FUNCTION_DEPTH || hayro_syntax::limits::page_over(0) {
             return None;
         }
 

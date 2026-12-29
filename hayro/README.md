@@ -39,6 +39,11 @@ With hayro-syntax's patch 0002 (`limits::page_over`): a picture resized to
 be drawn is asked for before the pixels are made, as a transform can make
 one side far longer than the picture's.
 
+### 0003 A page given up on
+
+With hayro-syntax's patch 0003: drawing the copies of a tiling pattern
+stops once a page is over.
+
 ## Upgrading
 
 ```sh

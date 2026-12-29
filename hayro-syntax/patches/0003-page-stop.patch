@@ -1,0 +1,44 @@
+A page given up on ends: limits::page_over in the loops without a bound on work, and the decoders' cancel.
+
+diff --git a/src/filter/ccitt.rs b/src/filter/ccitt.rs
+index 250d0a7..6c8af6f 100644
+--- a/src/filter/ccitt.rs
++++ b/src/filter/ccitt.rs
+@@ -46,7 +46,8 @@ pub(crate) fn decode(
+             EncodingMode::Group3_2D
+         },
+         strict: false,
+-        cancel: None,
++        // A decode can take seconds; the page may be given up on meanwhile.
++        cancel: Some(hayro_ccitt::CancelHandle::new(|| crate::limits::page_over(0))),
+     };
+     let white: u8 = if params.get::<bool>(BLACK_IS_1).unwrap_or(false) {
+         0x00
+diff --git a/src/filter/jbig2.rs b/src/filter/jbig2.rs
+index a1aa088..6d36dd3 100644
+--- a/src/filter/jbig2.rs
++++ b/src/filter/jbig2.rs
+@@ -16,6 +16,9 @@ pub(crate) fn decode(
+ 
+     let settings = hayro_jbig2::DecodeSettings {
+         memory_limit: Some(crate::limits::jbig2_memory_limit()),
++        cancel: Some(hayro_jbig2::CancelHandle::new(|| {
++            crate::limits::page_over(0)
++        })),
+         ..Default::default()
+     };
+     let globals = globals
+diff --git a/src/filter/jpx.rs b/src/filter/jpx.rs
+index 6e6bfc9..31bdadf 100644
+--- a/src/filter/jpx.rs
++++ b/src/filter/jpx.rs
+@@ -24,7 +24,8 @@ pub(crate) fn decode(data: &[u8], params: &ImageDecodeParams) -> Option<FilterRe
+         resolve_palette_indices: false,
+         strict: false,
+         target_resolution: params.target_dimension,
+-        cancel: None,
++        // A decode can take seconds; the page may be given up on meanwhile.
++        cancel: Some(hayro_jpeg2000::CancelHandle::new(|| crate::limits::page_over(0))),
+     };
+ 
+     let image = params

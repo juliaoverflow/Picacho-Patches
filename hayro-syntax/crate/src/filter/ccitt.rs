@@ -46,7 +46,8 @@ pub(crate) fn decode(
             EncodingMode::Group3_2D
         },
         strict: false,
-        cancel: None,
+        // A decode can take seconds; the page may be given up on meanwhile.
+        cancel: Some(hayro_ccitt::CancelHandle::new(|| crate::limits::page_over(0))),
     };
     let white: u8 = if params.get::<bool>(BLACK_IS_1).unwrap_or(false) {
         0x00

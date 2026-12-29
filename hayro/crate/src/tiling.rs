@@ -51,8 +51,13 @@ impl Renderer<'_> {
         let mut renderer = Renderer::new(&mut ctx, self.global);
         renderer.inside_pattern = true;
 
-        for j in y.copies.clone() {
+        // A step far smaller than the tile makes billions of copies.
+        'copies: for j in y.copies.clone() {
             for i in x.copies.clone() {
+                if hayro_interpret::hayro_syntax::limits::page_over(0) {
+                    break 'copies;
+                }
+
                 let offset = Affine::translate((f64::from(i) * x.step, f64::from(j) * y.step));
                 t.interpret(&mut renderer, to_texture * offset);
             }

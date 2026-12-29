@@ -131,6 +131,11 @@ impl Type0 {
         output.fill(0.0);
 
         for corner in 0..1_usize << fractions.len() {
+            // Up to 2^31 corners for each value asked.
+            if corner % 4096 == 4095 && hayro_syntax::limits::page_over(0) {
+                break;
+            }
+
             let mut weight = 1.0;
             let mut corner_offset = offset;
 

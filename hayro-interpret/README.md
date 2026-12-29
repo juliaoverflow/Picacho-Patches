@@ -39,6 +39,12 @@ at the next operator or string of text once a page is over, mesh shadings
 stop reading triangles and patches, and a sampled function's samples are
 asked for before they are read.
 
+### 0003 A page given up on
+
+With hayro-syntax's patch 0003: building stitching functions, sampled
+functions of many inputs, and drawing mesh and function shadings stop once a
+page is over.
+
 ## Upgrading
 
 ```sh

@@ -209,6 +209,10 @@ fn draw_triangles<const N: usize>(
     const CORNERS: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
     for triangle in triangles {
+        if hayro_syntax::limits::page_over(0) {
+            break;
+        }
+
         draw_triangle_piece(canvas, triangle, triangle.points, CORNERS, depth, colors);
     }
 }
@@ -291,6 +295,10 @@ fn draw_patches<const N: usize>(
     colors: &impl MeshColors<N>,
 ) {
     for patch in patches {
+        if hayro_syntax::limits::page_over(0) {
+            break;
+        }
+
         let ranges = [[0.0, 1.0]; 2];
         draw_patch_piece(canvas, patch, patch.points, ranges, [depth; 2], colors);
     }

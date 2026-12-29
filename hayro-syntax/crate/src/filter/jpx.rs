@@ -24,7 +24,8 @@ pub(crate) fn decode(data: &[u8], params: &ImageDecodeParams) -> Option<FilterRe
         resolve_palette_indices: false,
         strict: false,
         target_resolution: params.target_dimension,
-        cancel: None,
+        // A decode can take seconds; the page may be given up on meanwhile.
+        cancel: Some(hayro_jpeg2000::CancelHandle::new(|| crate::limits::page_over(0))),
     };
 
     let image = params
