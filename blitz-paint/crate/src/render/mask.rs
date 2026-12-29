@@ -43,7 +43,9 @@ impl ElementCx<'_, '_> {
     /// to be drawn into. Returns whether a layer was pushed, which should later be
     /// passed to [`maybe_pop_css_mask_layer`](Self::maybe_pop_css_mask_layer).
     pub(super) fn maybe_push_css_mask_layer(&self, scene: &mut impl PaintScene) -> bool {
-        if !self.has_css_mask() {
+        // Each mask layer records layers of its own.
+        let layers = self.style.get_svg().mask_image.0.len();
+        if !self.has_css_mask() || !self.context.budget.take(layers) {
             return false;
         }
 

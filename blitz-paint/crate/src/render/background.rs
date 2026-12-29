@@ -1,4 +1,5 @@
 use super::{ALMOST_OPAQUE, ElementCx, to_image_quality, to_peniko_image};
+use crate::budget::{area_units, gradient_units};
 use crate::color::{Color, ToColorColor};
 use crate::gradient::to_peniko_gradient;
 use anyrender::{AntiAliasing, NonUniformRoundedRect, PaintScene};
@@ -149,18 +150,38 @@ impl ElementCx<'_, '_> {
             self.draw_solid_bg(scene, &background_clip_path);
         }
 
-        for idx in (0..layer_count).rev() {
+        // Layers wholly under one that hides them aren't made.
+        let lowest_shown = (!self.context.budget.spent())
+            .then(|| {
+                (0..layer_count).find(|&idx| {
+                    self.layer_hides_those_below(&ImageLayerStyles::from_background(
+                        bg_styles, image_data, idx,
+                    ))
+                })
+            })
+            .flatten()
+            .unwrap_or(layer_count - 1);
+
+        // Each text clip group draws the element's text again for its mask.
+        let mut text_groups = usize::from(text_run);
+        for idx in (0..=lowest_shown).rev() {
             let layer = ImageLayerStyles::from_background(bg_styles, image_data, idx);
+            if layer_paints_nothing(&layer)
+                || (matches!(layer.stylo_image, GenericImage::Gradient(_))
+                    && self.context.budget.spent())
+            {
+                continue;
+            }
             if layer.text_clip != text_run {
                 if text_run {
                     self.end_text_clip_group(scene);
+                } else if text_groups == MAX_TEXT_CLIP_GROUPS {
+                    continue;
                 } else {
+                    text_groups += 1;
                     self.begin_text_clip_group(scene);
                 }
                 text_run = layer.text_clip;
-            }
-            if layer_paints_nothing(&layer) {
-                continue;
             }
             let background_clip_path = self.box_path(layer.clip);
 
@@ -181,6 +202,38 @@ impl ElementCx<'_, '_> {
         if text_run {
             self.end_text_clip_group(scene);
         }
+    }
+
+    /// Whether the layer is an opaque gradient over the whole border box,
+    /// which is as far as any layer paints.
+    fn layer_hides_those_below(&self, layer: &ImageLayerStyles) -> bool {
+        use BackgroundRepeatKeyword::{Repeat, Round};
+        let GenericImage::Gradient(gradient) = layer.stylo_image else {
+            return false;
+        };
+        let BackgroundRepeat(repeat_x, repeat_y) = layer.repeat;
+        if layer.text_clip
+            || layer.clip != BoxModelBox::BorderBox
+            || layer.attachment == StyloBackgroundAttachment::Fixed
+            || !matches!(repeat_x, Repeat | Round)
+            || !matches!(repeat_y, Repeat | Round)
+            || !is_opaque_linear(gradient, &self.style.clone_color())
+        {
+            return false;
+        }
+        let origin = self.box_rect(layer.origin);
+        let (_, size) = compute_layer_position_and_size(
+            layer,
+            origin.width() / self.scale,
+            origin.height() / self.scale,
+            BackgroundSizeComputeMode::Auto,
+        );
+        // Tiles at least as large as the origin box are never too many to
+        // be drawn (see `draw_gradient_layer`).
+        origin.width() > 0.0
+            && origin.height() > 0.0
+            && size.width * self.scale >= origin.width()
+            && size.height * self.scale >= origin.height()
     }
 
     /// Starts an isolated group for `background-clip: text` layers; layers drawn
@@ -669,6 +722,11 @@ impl ElementCx<'_, '_> {
         }
 
         let tile_rect = Rect::new(0.0, 0.0, x.rect_len, y.rect_len);
+        let area = area_units(tile_rect, self.context.width, self.context.height);
+        let units = (gradient_units(gradient) + area) * (x.count * y.count) as usize;
+        if !self.context.budget.take(units) {
+            return;
+        }
         let bounding_box = self.frame.border_box.bounding_box();
         let current_color = self.style.clone_color();
 
@@ -1019,6 +1077,32 @@ fn compute_space_count_and_stride(bg_size: f64, size: f64) -> (u32, f64) {
     } + size;
 
     (count, stride)
+}
+
+const MAX_TEXT_CLIP_GROUPS: usize = 4;
+
+/// Whether `gradient` is a linear gradient with no see-through stop.
+pub(crate) fn is_opaque_linear(
+    gradient: &StyloGradient,
+    current_color: &style::color::AbsoluteColor,
+) -> bool {
+    use style::values::generics::image::{GenericGradient, GenericGradientItem};
+    let GenericGradient::Linear { items, .. } = gradient else {
+        return false;
+    };
+    let mut colors = items.iter().filter_map(|item| match item {
+        GenericGradientItem::SimpleColorStop(color)
+        | GenericGradientItem::ComplexColorStop { color, .. } => Some(color),
+        GenericGradientItem::InterpolationHint(_) => None,
+    });
+    let opaque = |color: &style::values::computed::Color| {
+        color
+            .resolve_to_absolute(current_color)
+            .as_srgb_color()
+            .components[3]
+            >= 1.0
+    };
+    colors.next().is_some_and(opaque) && colors.all(opaque)
 }
 
 /// Whether drawing the layer is guaranteed to paint nothing, making its clip

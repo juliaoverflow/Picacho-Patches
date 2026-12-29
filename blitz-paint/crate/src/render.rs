@@ -5,13 +5,17 @@ mod clip_path;
 mod form_controls;
 mod mask;
 
+pub(crate) use background::is_opaque_linear;
+
 use blitz_dom::CopyStyleGetters;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use super::kurbo_css::CssBox;
 use crate::blend::convert_blend_mode;
+use crate::budget::Budget;
 use crate::color::{Color, ToColorColor};
 use crate::debug_overlay::render_debug_overlay;
 use crate::filters::convert_filters;
@@ -139,6 +143,9 @@ pub struct BlitzDomPainter<'dom, 'a> {
     /// Cached selection ranges for O(1) lookup: node_id -> (start_offset, end_offset)
     pub(crate) selection_ranges: HashMap<NodeId, (usize, usize)>,
 
+    /// Shared with the painters of sub-documents.
+    pub(crate) budget: Rc<Budget>,
+
     // Pre-computed `Scene`s for each CustomWidget
     pub(crate) custom_widget_scenes: &'a CustomWidgetSceneMap,
 }
@@ -198,6 +205,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             layer_manager,
             draw_text_context: RefCell::new(DrawTextContext::default()),
             selection_ranges,
+            budget: Rc::default(),
             custom_widget_scenes,
         }
     }
@@ -432,6 +440,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     self.dom,
                     text_transform,
                     TextPaintOptions {
+                        budget: &self.budget,
+                        viewport: (self.width, self.height),
                         scale: self.scale,
                         brush_override: Some(Color::BLACK),
                         hint: self.visual_zoom == 1.0,
@@ -1084,6 +1094,7 @@ impl ElementCx<'_, '_> {
                 self.context.dom,
                 transform,
                 self.node.id,
+                self.context,
             );
 
             // Render text selection highlight (if any) using cached selection ranges
@@ -1105,6 +1116,8 @@ impl ElementCx<'_, '_> {
                 self.context.dom,
                 transform,
                 TextPaintOptions {
+                    budget: &self.context.budget,
+                    viewport: (self.context.width, self.context.height),
                     scale: self.scale,
                     brush_override: None,
                     hint: self.visual_zoom == 1.0,
@@ -1180,6 +1193,8 @@ impl ElementCx<'_, '_> {
                 self.context.dom,
                 transform,
                 TextPaintOptions {
+                    budget: &self.context.budget,
+                    viewport: (self.context.width, self.context.height),
                     scale: self.scale,
                     brush_override: None,
                     hint: self.visual_zoom == 1.0,
@@ -1240,6 +1255,8 @@ impl ElementCx<'_, '_> {
                 self.context.dom,
                 transform,
                 TextPaintOptions {
+                    budget: &self.context.budget,
+                    viewport: (self.context.width, self.context.height),
                     scale: self.scale,
                     brush_override: None,
                     hint: self.visual_zoom == 1.0,
@@ -1517,7 +1534,7 @@ impl ElementCx<'_, '_> {
             let initial_x = origin.x;
             let initial_y = origin.y;
 
-            let painter = BlitzDomPainter::new(
+            let mut painter = BlitzDomPainter::new(
                 &sub_doc,
                 self.visual_zoom,
                 width,
@@ -1526,6 +1543,7 @@ impl ElementCx<'_, '_> {
                 initial_y,
                 self.custom_widget_scenes,
             );
+            painter.budget = self.budget.clone();
             painter.paint_scene(scene);
         }
     }

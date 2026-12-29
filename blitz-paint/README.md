@@ -49,6 +49,27 @@ viewport is what browsers do for SVG used as an image.
 
 Remove when upstream marks image content in the scene it records.
 
+### 0004 Paint budget
+
+`src/budget.rs`. Gradient layers, box shadows and text shadows are recorded
+for every box or run of text they apply to, so a few kilobytes of CSS took
+gigabytes: 1,000 layers on 3,000 elements, 6 GB and 13 s. One `paint_scene`
+(sub-documents included) now has 100,000 units for them together: one for each
+gradient fill, color stop and 10,000 pixels filled; 3 for a box shadow and a
+text shadow, 30 for a blurred text shadow, plus their pixels and a unit for
+each 16 glyphs a text shadow draws again. A mask costs one for each layer.
+Past that no more of them are painted; backgrounds' colors, pictures, borders
+and text are.
+
+Layers under an opaque linear gradient that covers the whole box aren't made
+at all, and an element has at most four `background-clip: text` groups, each of
+which draws its text again.
+
+blitz-paint has no tests of its own: Picacho's
+`display/html/paint_budget_tests.rs` checks this.
+
+Remove when upstream bounds what one scene may record.
+
 ## Upgrading
 
 ```sh

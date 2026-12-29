@@ -1,0 +1,57 @@
+//! What one [`paint_scene`](crate::paint_scene) may spend on gradients, box
+//! shadows and text shadows.
+//!
+//! Each of them is recorded for every box or run of text it applies to, so a
+//! few hundred bytes of CSS (a thousand layers, on a thousand elements) would
+//! take gigabytes and end the process. Past the budget they aren't painted;
+//! everything else is.
+
+use std::cell::Cell;
+
+use kurbo::Rect;
+use style::values::computed::Gradient as StyloGradient;
+use style::values::generics::image::GenericGradient;
+
+/// Units for one paint: one for each gradient layer, color stop and
+/// [`AREA_PER_UNIT`] pixels it fills.
+const LIMIT: usize = 100_000;
+/// The work of painting grows with the pixels, not only with what's recorded.
+const AREA_PER_UNIT: f64 = 10_000.0;
+
+pub(crate) struct Budget(Cell<usize>);
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self(Cell::new(LIMIT))
+    }
+}
+
+impl Budget {
+    /// Takes `units`, or says they aren't there. Nothing is left after that:
+    /// what comes later isn't painted either, however cheap.
+    pub(crate) fn take(&self, units: usize) -> bool {
+        let left = self.0.get().checked_sub(units);
+        self.0.set(left.unwrap_or(0));
+        left.is_some()
+    }
+
+    pub(crate) fn spent(&self) -> bool {
+        self.0.get() == 0
+    }
+}
+
+/// The units for filling `rect`, clipped to a `width` × `height` viewport.
+pub(crate) fn area_units(rect: Rect, width: u32, height: u32) -> usize {
+    let area = rect.width().abs().min(width as f64) * rect.height().abs().min(height as f64);
+    (area / AREA_PER_UNIT) as usize
+}
+
+/// The units for one fill with `gradient`, its area aside.
+pub(crate) fn gradient_units(gradient: &StyloGradient) -> usize {
+    let stops = match gradient {
+        GenericGradient::Linear { items, .. } => items.len(),
+        GenericGradient::Radial { items, .. } => items.len(),
+        GenericGradient::Conic { items, .. } => items.len(),
+    };
+    stops + 1
+}

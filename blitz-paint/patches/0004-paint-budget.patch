@@ -1,0 +1,534 @@
+One paint has a budget for gradient layers and shadows
+
+diff --git b/src/budget.rs b/src/budget.rs
+new file mode 100644
+index 0000000..6d22f8f
+--- /dev/null
++++ b/src/budget.rs
+@@ -0,0 +1,57 @@
++//! What one [`paint_scene`](crate::paint_scene) may spend on gradients, box
++//! shadows and text shadows.
++//!
++//! Each of them is recorded for every box or run of text it applies to, so a
++//! few hundred bytes of CSS (a thousand layers, on a thousand elements) would
++//! take gigabytes and end the process. Past the budget they aren't painted;
++//! everything else is.
++
++use std::cell::Cell;
++
++use kurbo::Rect;
++use style::values::computed::Gradient as StyloGradient;
++use style::values::generics::image::GenericGradient;
++
++/// Units for one paint: one for each gradient layer, color stop and
++/// [`AREA_PER_UNIT`] pixels it fills.
++const LIMIT: usize = 100_000;
++/// The work of painting grows with the pixels, not only with what's recorded.
++const AREA_PER_UNIT: f64 = 10_000.0;
++
++pub(crate) struct Budget(Cell<usize>);
++
++impl Default for Budget {
++    fn default() -> Self {
++        Self(Cell::new(LIMIT))
++    }
++}
++
++impl Budget {
++    /// Takes `units`, or says they aren't there. Nothing is left after that:
++    /// what comes later isn't painted either, however cheap.
++    pub(crate) fn take(&self, units: usize) -> bool {
++        let left = self.0.get().checked_sub(units);
++        self.0.set(left.unwrap_or(0));
++        left.is_some()
++    }
++
++    pub(crate) fn spent(&self) -> bool {
++        self.0.get() == 0
++    }
++}
++
++/// The units for filling `rect`, clipped to a `width` × `height` viewport.
++pub(crate) fn area_units(rect: Rect, width: u32, height: u32) -> usize {
++    let area = rect.width().abs().min(width as f64) * rect.height().abs().min(height as f64);
++    (area / AREA_PER_UNIT) as usize
++}
++
++/// The units for one fill with `gradient`, its area aside.
++pub(crate) fn gradient_units(gradient: &StyloGradient) -> usize {
++    let stops = match gradient {
++        GenericGradient::Linear { items, .. } => items.len(),
++        GenericGradient::Radial { items, .. } => items.len(),
++        GenericGradient::Conic { items, .. } => items.len(),
++    };
++    stops + 1
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 1cfd17c..408749b 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -4,6 +4,7 @@
+ #![allow(clippy::collapsible_if)]
+ 
+ mod blend;
++mod budget;
+ mod color;
+ mod debug_overlay;
+ mod filters;
+diff --git a/src/render/background.rs b/src/render/background.rs
+index ed4c650..002a555 100644
+--- a/src/render/background.rs
++++ b/src/render/background.rs
+@@ -1,4 +1,5 @@
+ use super::{ALMOST_OPAQUE, ElementCx, to_image_quality, to_peniko_image};
++use crate::budget::{area_units, gradient_units};
+ use crate::color::{Color, ToColorColor};
+ use crate::gradient::to_peniko_gradient;
+ use anyrender::{AntiAliasing, NonUniformRoundedRect, PaintScene};
+@@ -149,19 +150,39 @@ impl ElementCx<'_, '_> {
+             self.draw_solid_bg(scene, &background_clip_path);
+         }
+ 
+-        for idx in (0..layer_count).rev() {
++        // Layers wholly under one that hides them aren't made.
++        let lowest_shown = (!self.context.budget.spent())
++            .then(|| {
++                (0..layer_count).find(|&idx| {
++                    self.layer_hides_those_below(&ImageLayerStyles::from_background(
++                        bg_styles, image_data, idx,
++                    ))
++                })
++            })
++            .flatten()
++            .unwrap_or(layer_count - 1);
++
++        // Each text clip group draws the element's text again for its mask.
++        let mut text_groups = usize::from(text_run);
++        for idx in (0..=lowest_shown).rev() {
+             let layer = ImageLayerStyles::from_background(bg_styles, image_data, idx);
++            if layer_paints_nothing(&layer)
++                || (matches!(layer.stylo_image, GenericImage::Gradient(_))
++                    && self.context.budget.spent())
++            {
++                continue;
++            }
+             if layer.text_clip != text_run {
+                 if text_run {
+                     self.end_text_clip_group(scene);
++                } else if text_groups == MAX_TEXT_CLIP_GROUPS {
++                    continue;
+                 } else {
++                    text_groups += 1;
+                     self.begin_text_clip_group(scene);
+                 }
+                 text_run = layer.text_clip;
+             }
+-            if layer_paints_nothing(&layer) {
+-                continue;
+-            }
+             let background_clip_path = self.box_path(layer.clip);
+ 
+             self.context.layer_manager.maybe_with_layer(
+@@ -183,6 +204,38 @@ impl ElementCx<'_, '_> {
+         }
+     }
+ 
++    /// Whether the layer is an opaque gradient over the whole border box,
++    /// which is as far as any layer paints.
++    fn layer_hides_those_below(&self, layer: &ImageLayerStyles) -> bool {
++        use BackgroundRepeatKeyword::{Repeat, Round};
++        let GenericImage::Gradient(gradient) = layer.stylo_image else {
++            return false;
++        };
++        let BackgroundRepeat(repeat_x, repeat_y) = layer.repeat;
++        if layer.text_clip
++            || layer.clip != BoxModelBox::BorderBox
++            || layer.attachment == StyloBackgroundAttachment::Fixed
++            || !matches!(repeat_x, Repeat | Round)
++            || !matches!(repeat_y, Repeat | Round)
++            || !is_opaque_linear(gradient, &self.style.clone_color())
++        {
++            return false;
++        }
++        let origin = self.box_rect(layer.origin);
++        let (_, size) = compute_layer_position_and_size(
++            layer,
++            origin.width() / self.scale,
++            origin.height() / self.scale,
++            BackgroundSizeComputeMode::Auto,
++        );
++        // Tiles at least as large as the origin box are never too many to
++        // be drawn (see `draw_gradient_layer`).
++        origin.width() > 0.0
++            && origin.height() > 0.0
++            && size.width * self.scale >= origin.width()
++            && size.height * self.scale >= origin.height()
++    }
++
+     /// Starts an isolated group for `background-clip: text` layers; layers drawn
+     /// until [`end_text_clip_group`](Self::end_text_clip_group) are clipped to text.
+     fn begin_text_clip_group(&self, scene: &mut impl PaintScene) {
+@@ -669,6 +722,11 @@ impl ElementCx<'_, '_> {
+         }
+ 
+         let tile_rect = Rect::new(0.0, 0.0, x.rect_len, y.rect_len);
++        let area = area_units(tile_rect, self.context.width, self.context.height);
++        let units = (gradient_units(gradient) + area) * (x.count * y.count) as usize;
++        if !self.context.budget.take(units) {
++            return;
++        }
+         let bounding_box = self.frame.border_box.bounding_box();
+         let current_color = self.style.clone_color();
+ 
+@@ -1021,6 +1079,32 @@ fn compute_space_count_and_stride(bg_size: f64, size: f64) -> (u32, f64) {
+     (count, stride)
+ }
+ 
++const MAX_TEXT_CLIP_GROUPS: usize = 4;
++
++/// Whether `gradient` is a linear gradient with no see-through stop.
++pub(crate) fn is_opaque_linear(
++    gradient: &StyloGradient,
++    current_color: &style::color::AbsoluteColor,
++) -> bool {
++    use style::values::generics::image::{GenericGradient, GenericGradientItem};
++    let GenericGradient::Linear { items, .. } = gradient else {
++        return false;
++    };
++    let mut colors = items.iter().filter_map(|item| match item {
++        GenericGradientItem::SimpleColorStop(color)
++        | GenericGradientItem::ComplexColorStop { color, .. } => Some(color),
++        GenericGradientItem::InterpolationHint(_) => None,
++    });
++    let opaque = |color: &style::values::computed::Color| {
++        color
++            .resolve_to_absolute(current_color)
++            .as_srgb_color()
++            .components[3]
++            >= 1.0
++    };
++    colors.next().is_some_and(opaque) && colors.all(opaque)
++}
++
+ /// Whether drawing the layer is guaranteed to paint nothing, making its clip
+ /// layer unnecessary
+ fn layer_paints_nothing(layer: &ImageLayerStyles) -> bool {
+diff --git a/src/render/box_shadow.rs b/src/render/box_shadow.rs
+index 7a65dd0..365d0b0 100644
+--- a/src/render/box_shadow.rs
++++ b/src/render/box_shadow.rs
+@@ -1,5 +1,6 @@
+ use super::ElementCx;
+ use super::background::get_cyclic;
++use crate::budget::area_units;
+ use crate::color::{Color, ToColorColor as _};
+ use anyrender::{BoxShadowKind, NonUniformRoundedRect, PaintScene};
+ use blitz_dom::CopyStyleGetters;
+@@ -7,6 +8,8 @@ use kurbo::Vec2;
+ use style::properties::generated::longhands::background_clip::single_value::computed_value::T as StyloBackgroundClip;
+ use style::values::computed::BoxShadow;
+ 
++const SHADOW_UNITS: usize = 3;
++
+ impl ElementCx<'_, '_> {
+     pub(super) fn draw_outset_box_shadow(&self, scene: &mut impl PaintScene) {
+         let box_shadow = &self.style.get_effects().box_shadow.0;
+@@ -85,6 +88,14 @@ impl ElementCx<'_, '_> {
+         // The standard deviation of a CSS shadow's blur is half of its blur radius
+         let std_dev = shadow.base.blur.px() as f64 * self.scale / 2.0;
+ 
++        let painted = box_shape
++            .rect
++            .inflate(spread + 3.0 * std_dev, spread + 3.0 * std_dev);
++        let area = area_units(painted, self.context.width, self.context.height);
++        if !self.context.budget.take(SHADOW_UNITS + area) {
++            return;
++        }
++
+         scene.draw_box_shadow(
+             self.transform,
+             box_shape,
+diff --git a/src/render/mask.rs b/src/render/mask.rs
+index 9281f41..5f0b92e 100644
+--- a/src/render/mask.rs
++++ b/src/render/mask.rs
+@@ -43,7 +43,9 @@ impl ElementCx<'_, '_> {
+     /// to be drawn into. Returns whether a layer was pushed, which should later be
+     /// passed to [`maybe_pop_css_mask_layer`](Self::maybe_pop_css_mask_layer).
+     pub(super) fn maybe_push_css_mask_layer(&self, scene: &mut impl PaintScene) -> bool {
+-        if !self.has_css_mask() {
++        // Each mask layer records layers of its own.
++        let layers = self.style.get_svg().mask_image.0.len();
++        if !self.has_css_mask() || !self.context.budget.take(layers) {
+             return false;
+         }
+ 
+diff --git a/src/render.rs b/src/render.rs
+index 3998036..7c4ef44 100644
+--- a/src/render.rs
++++ b/src/render.rs
+@@ -5,13 +5,17 @@ mod clip_path;
+ mod form_controls;
+ mod mask;
+ 
++pub(crate) use background::is_opaque_linear;
++
+ use blitz_dom::CopyStyleGetters;
+ use std::cell::RefCell;
+ use std::collections::HashMap;
++use std::rc::Rc;
+ use std::sync::Arc;
+ 
+ use super::kurbo_css::CssBox;
+ use crate::blend::convert_blend_mode;
++use crate::budget::Budget;
+ use crate::color::{Color, ToColorColor};
+ use crate::debug_overlay::render_debug_overlay;
+ use crate::filters::convert_filters;
+@@ -139,6 +143,9 @@ pub struct BlitzDomPainter<'dom, 'a> {
+     /// Cached selection ranges for O(1) lookup: node_id -> (start_offset, end_offset)
+     pub(crate) selection_ranges: HashMap<NodeId, (usize, usize)>,
+ 
++    /// Shared with the painters of sub-documents.
++    pub(crate) budget: Rc<Budget>,
++
+     // Pre-computed `Scene`s for each CustomWidget
+     pub(crate) custom_widget_scenes: &'a CustomWidgetSceneMap,
+ }
+@@ -198,6 +205,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+             layer_manager,
+             draw_text_context: RefCell::new(DrawTextContext::default()),
+             selection_ranges,
++            budget: Rc::default(),
+             custom_widget_scenes,
+         }
+     }
+@@ -432,6 +440,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+                     self.dom,
+                     text_transform,
+                     TextPaintOptions {
++                        budget: &self.budget,
++                        viewport: (self.width, self.height),
+                         scale: self.scale,
+                         brush_override: Some(Color::BLACK),
+                         hint: self.visual_zoom == 1.0,
+@@ -1084,6 +1094,7 @@ impl ElementCx<'_, '_> {
+                 self.context.dom,
+                 transform,
+                 self.node.id,
++                self.context,
+             );
+ 
+             // Render text selection highlight (if any) using cached selection ranges
+@@ -1105,6 +1116,8 @@ impl ElementCx<'_, '_> {
+                 self.context.dom,
+                 transform,
+                 TextPaintOptions {
++                    budget: &self.context.budget,
++                    viewport: (self.context.width, self.context.height),
+                     scale: self.scale,
+                     brush_override: None,
+                     hint: self.visual_zoom == 1.0,
+@@ -1180,6 +1193,8 @@ impl ElementCx<'_, '_> {
+                 self.context.dom,
+                 transform,
+                 TextPaintOptions {
++                    budget: &self.context.budget,
++                    viewport: (self.context.width, self.context.height),
+                     scale: self.scale,
+                     brush_override: None,
+                     hint: self.visual_zoom == 1.0,
+@@ -1240,6 +1255,8 @@ impl ElementCx<'_, '_> {
+                 self.context.dom,
+                 transform,
+                 TextPaintOptions {
++                    budget: &self.context.budget,
++                    viewport: (self.context.width, self.context.height),
+                     scale: self.scale,
+                     brush_override: None,
+                     hint: self.visual_zoom == 1.0,
+@@ -1517,7 +1534,7 @@ impl ElementCx<'_, '_> {
+             let initial_x = origin.x;
+             let initial_y = origin.y;
+ 
+-            let painter = BlitzDomPainter::new(
++            let mut painter = BlitzDomPainter::new(
+                 &sub_doc,
+                 self.visual_zoom,
+                 width,
+@@ -1526,6 +1543,7 @@ impl ElementCx<'_, '_> {
+                 initial_y,
+                 self.custom_widget_scenes,
+             );
++            painter.budget = self.budget.clone();
+             painter.paint_scene(scene);
+         }
+     }
+diff --git a/src/text/parley.rs b/src/text/parley.rs
+index 7701a52..2841927 100644
+--- a/src/text/parley.rs
++++ b/src/text/parley.rs
+@@ -7,7 +7,9 @@ use peniko::Fill;
+ use std::sync::Arc;
+ use style::values::generics::image::GenericImage;
+ 
++use crate::budget::{Budget, area_units, gradient_units};
+ use crate::color::{Color, ToColorColor as _};
++use crate::render::{BlitzDomPainter, is_opaque_linear};
+ use crate::text_decorations::{
+     DecorationRunGeometry, DecorationStackEntry, LineDecoration, ResolvedDecoration,
+     ResolvedTextShadow, WinAscentCache, draw_line_text_shadows, flush_line_decorations,
+@@ -30,6 +32,7 @@ pub(crate) fn draw_inline_backgrounds<'a>(
+     doc: &BaseDocument,
+     transform: Affine,
+     inline_root_id: NodeId,
++    painter: &BlitzDomPainter,
+ ) {
+     for line in lines {
+         for item in line.items() {
+@@ -56,16 +59,13 @@ pub(crate) fn draw_inline_backgrounds<'a>(
+             // commonly set `background: linear-gradient(c, c)`, which paints
+             // over a light `background-color` a later rule gives the same
+             // element.
+-            let gradients: Vec<_> = background
+-                .background_image
+-                .0
+-                .iter()
+-                .filter_map(|image| match image {
+-                    GenericImage::Gradient(gradient) => Some(gradient),
+-                    _ => None,
+-                })
+-                .collect();
+-            if bg_color == Color::TRANSPARENT && gradients.is_empty() {
++            let has_gradient = !painter.budget.spent()
++                && background
++                    .background_image
++                    .0
++                    .iter()
++                    .any(|image| matches!(image, GenericImage::Gradient(_)));
++            if bg_color == Color::TRANSPARENT && !has_gradient {
+                 continue;
+             }
+ 
+@@ -77,20 +77,29 @@ pub(crate) fn draw_inline_backgrounds<'a>(
+             let y1 = baseline + metrics.descent as f64;
+             let rect = Rect::new(x, y0, x + w, y1);
+ 
+-            // The first layer is on top, so paint from the last.
+-            let gradients: Vec<_> = gradients
+-                .into_iter()
+-                .rev()
+-                .map(|gradient| {
+-                    crate::gradient::to_peniko_gradient(
+-                        gradient,
+-                        rect,
+-                        rect,
+-                        doc.viewport().scale_f64(),
+-                        &current_color,
+-                    )
+-                })
+-                .collect();
++            // The first layer is on top: make them from there until one hides
++            // what is below, then paint from the last.
++            let mut gradients = Vec::new();
++            let area = area_units(rect, painter.width, painter.height);
++            for image in background.background_image.0.iter() {
++                let GenericImage::Gradient(gradient) = image else {
++                    continue;
++                };
++                if !painter.budget.take(gradient_units(gradient) + area) {
++                    break;
++                }
++                gradients.push(crate::gradient::to_peniko_gradient(
++                    gradient,
++                    rect,
++                    rect,
++                    doc.viewport().scale_f64(),
++                    &current_color,
++                ));
++                if is_opaque_linear(gradient, &current_color) {
++                    break;
++                }
++            }
++            gradients.reverse();
+             // An opaque gradient hides the color: painting it anyway would
+             // leave its antialiased edge as a hairline around the box.
+             let covered = gradients.iter().any(|(gradient, _)| {
+@@ -142,7 +151,10 @@ pub(crate) struct DrawTextContext {
+ }
+ 
+ #[derive(Clone, Copy)]
+-pub(crate) struct TextPaintOptions {
++pub(crate) struct TextPaintOptions<'a> {
++    pub budget: &'a Budget,
++    /// The width and height of what is being painted.
++    pub viewport: (u32, u32),
+     pub scale: f64,
+     pub brush_override: Option<Color>,
+     pub hint: bool,
+@@ -161,6 +173,7 @@ pub(crate) fn stroke_text<'a>(
+         scale,
+         brush_override,
+         hint,
++        ..
+     } = options;
+     let DrawTextContext {
+         stack,
+diff --git a/src/text_decorations.rs b/src/text_decorations.rs
+index 8f03e3a..74f21b7 100644
+--- a/src/text_decorations.rs
++++ b/src/text_decorations.rs
+@@ -13,6 +13,7 @@ use style::values::computed::{
+ };
+ use style::values::generics::text::{GenericTextDecorationInset, GenericTextDecorationLength};
+ 
++use crate::budget::area_units;
+ use crate::color::{Color, ToColorColor as _};
+ use crate::text::{RunRecord, TextPaintOptions, draw_glyph_run, glyph_run_rect, glyph_runs};
+ 
+@@ -662,6 +663,11 @@ pub(crate) fn flush_line_decorations(
+     }
+ }
+ 
++const GLYPHS_PER_UNIT: usize = 16;
++const SHADOW_UNITS: usize = 3;
++/// A blurred shadow is drawn into a buffer of its own and filtered.
++const BLURRED_SHADOW_UNITS: usize = 30;
++
+ /// Paint the `text-shadow`s of one line.
+ ///
+ /// Like Blink and Gecko, a shadow is painted by drawing the text again, offset and in the
+@@ -681,6 +687,9 @@ pub(crate) fn draw_line_text_shadows(
+     options: TextPaintOptions,
+     inline_root_id: NodeId,
+ ) {
++    if options.budget.spent() {
++        return;
++    }
+     let line_metrics = line.metrics();
+     let line_baseline = line_metrics.baseline;
+     let line_height = (line_metrics.block_max_coord - line_metrics.block_min_coord) as f64;
+@@ -726,10 +735,23 @@ pub(crate) fn draw_line_text_shadows(
+             glyph_bounds
+         };
+ 
++        // Every shadow draws the batch's glyphs again.
++        let glyphs: usize = batch().map(|run| run.glyphs().count()).sum();
++        let units = glyphs / GLYPHS_PER_UNIT
++            + area_units(batch_bounds, options.viewport.0, options.viewport.1);
++
+         for shadow in shadow_list.iter().rev() {
+             if shadow.color.components[3] <= 0.0 {
+                 continue;
+             }
++            let own = if shadow.is_blurred() {
++                BLURRED_SHADOW_UNITS
++            } else {
++                SHADOW_UNITS
++            };
++            if !options.budget.take(units + own) {
++                return;
++            }
+             if shadow.is_blurred() {
+                 let filter = Arc::new(Filter::single(
+                     FilterEffect::blur(shadow.std_dev as f32),

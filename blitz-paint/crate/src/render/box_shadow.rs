@@ -1,11 +1,14 @@
 use super::ElementCx;
 use super::background::get_cyclic;
+use crate::budget::area_units;
 use crate::color::{Color, ToColorColor as _};
 use anyrender::{BoxShadowKind, NonUniformRoundedRect, PaintScene};
 use blitz_dom::CopyStyleGetters;
 use kurbo::Vec2;
 use style::properties::generated::longhands::background_clip::single_value::computed_value::T as StyloBackgroundClip;
 use style::values::computed::BoxShadow;
+
+const SHADOW_UNITS: usize = 3;
 
 impl ElementCx<'_, '_> {
     pub(super) fn draw_outset_box_shadow(&self, scene: &mut impl PaintScene) {
@@ -84,6 +87,14 @@ impl ElementCx<'_, '_> {
         let spread = shadow.spread.px() as f64 * self.scale;
         // The standard deviation of a CSS shadow's blur is half of its blur radius
         let std_dev = shadow.base.blur.px() as f64 * self.scale / 2.0;
+
+        let painted = box_shape
+            .rect
+            .inflate(spread + 3.0 * std_dev, spread + 3.0 * std_dev);
+        let area = area_units(painted, self.context.width, self.context.height);
+        if !self.context.budget.take(SHADOW_UNITS + area) {
+            return;
+        }
 
         scene.draw_box_shadow(
             self.transform,

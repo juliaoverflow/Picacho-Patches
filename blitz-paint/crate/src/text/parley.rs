@@ -7,7 +7,9 @@ use peniko::Fill;
 use std::sync::Arc;
 use style::values::generics::image::GenericImage;
 
+use crate::budget::{Budget, area_units, gradient_units};
 use crate::color::{Color, ToColorColor as _};
+use crate::render::{BlitzDomPainter, is_opaque_linear};
 use crate::text_decorations::{
     DecorationRunGeometry, DecorationStackEntry, LineDecoration, ResolvedDecoration,
     ResolvedTextShadow, WinAscentCache, draw_line_text_shadows, flush_line_decorations,
@@ -30,6 +32,7 @@ pub(crate) fn draw_inline_backgrounds<'a>(
     doc: &BaseDocument,
     transform: Affine,
     inline_root_id: NodeId,
+    painter: &BlitzDomPainter,
 ) {
     for line in lines {
         for item in line.items() {
@@ -56,16 +59,13 @@ pub(crate) fn draw_inline_backgrounds<'a>(
             // commonly set `background: linear-gradient(c, c)`, which paints
             // over a light `background-color` a later rule gives the same
             // element.
-            let gradients: Vec<_> = background
-                .background_image
-                .0
-                .iter()
-                .filter_map(|image| match image {
-                    GenericImage::Gradient(gradient) => Some(gradient),
-                    _ => None,
-                })
-                .collect();
-            if bg_color == Color::TRANSPARENT && gradients.is_empty() {
+            let has_gradient = !painter.budget.spent()
+                && background
+                    .background_image
+                    .0
+                    .iter()
+                    .any(|image| matches!(image, GenericImage::Gradient(_)));
+            if bg_color == Color::TRANSPARENT && !has_gradient {
                 continue;
             }
 
@@ -77,20 +77,29 @@ pub(crate) fn draw_inline_backgrounds<'a>(
             let y1 = baseline + metrics.descent as f64;
             let rect = Rect::new(x, y0, x + w, y1);
 
-            // The first layer is on top, so paint from the last.
-            let gradients: Vec<_> = gradients
-                .into_iter()
-                .rev()
-                .map(|gradient| {
-                    crate::gradient::to_peniko_gradient(
-                        gradient,
-                        rect,
-                        rect,
-                        doc.viewport().scale_f64(),
-                        &current_color,
-                    )
-                })
-                .collect();
+            // The first layer is on top: make them from there until one hides
+            // what is below, then paint from the last.
+            let mut gradients = Vec::new();
+            let area = area_units(rect, painter.width, painter.height);
+            for image in background.background_image.0.iter() {
+                let GenericImage::Gradient(gradient) = image else {
+                    continue;
+                };
+                if !painter.budget.take(gradient_units(gradient) + area) {
+                    break;
+                }
+                gradients.push(crate::gradient::to_peniko_gradient(
+                    gradient,
+                    rect,
+                    rect,
+                    doc.viewport().scale_f64(),
+                    &current_color,
+                ));
+                if is_opaque_linear(gradient, &current_color) {
+                    break;
+                }
+            }
+            gradients.reverse();
             // An opaque gradient hides the color: painting it anyway would
             // leave its antialiased edge as a hairline around the box.
             let covered = gradients.iter().any(|(gradient, _)| {
@@ -142,7 +151,10 @@ pub(crate) struct DrawTextContext {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct TextPaintOptions {
+pub(crate) struct TextPaintOptions<'a> {
+    pub budget: &'a Budget,
+    /// The width and height of what is being painted.
+    pub viewport: (u32, u32),
     pub scale: f64,
     pub brush_override: Option<Color>,
     pub hint: bool,
@@ -161,6 +173,7 @@ pub(crate) fn stroke_text<'a>(
         scale,
         brush_override,
         hint,
+        ..
     } = options;
     let DrawTextContext {
         stack,

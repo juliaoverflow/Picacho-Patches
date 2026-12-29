@@ -13,6 +13,7 @@ use style::values::computed::{
 };
 use style::values::generics::text::{GenericTextDecorationInset, GenericTextDecorationLength};
 
+use crate::budget::area_units;
 use crate::color::{Color, ToColorColor as _};
 use crate::text::{RunRecord, TextPaintOptions, draw_glyph_run, glyph_run_rect, glyph_runs};
 
@@ -662,6 +663,11 @@ pub(crate) fn flush_line_decorations(
     }
 }
 
+const GLYPHS_PER_UNIT: usize = 16;
+const SHADOW_UNITS: usize = 3;
+/// A blurred shadow is drawn into a buffer of its own and filtered.
+const BLURRED_SHADOW_UNITS: usize = 30;
+
 /// Paint the `text-shadow`s of one line.
 ///
 /// Like Blink and Gecko, a shadow is painted by drawing the text again, offset and in the
@@ -681,6 +687,9 @@ pub(crate) fn draw_line_text_shadows(
     options: TextPaintOptions,
     inline_root_id: NodeId,
 ) {
+    if options.budget.spent() {
+        return;
+    }
     let line_metrics = line.metrics();
     let line_baseline = line_metrics.baseline;
     let line_height = (line_metrics.block_max_coord - line_metrics.block_min_coord) as f64;
@@ -726,9 +735,22 @@ pub(crate) fn draw_line_text_shadows(
             glyph_bounds
         };
 
+        // Every shadow draws the batch's glyphs again.
+        let glyphs: usize = batch().map(|run| run.glyphs().count()).sum();
+        let units = glyphs / GLYPHS_PER_UNIT
+            + area_units(batch_bounds, options.viewport.0, options.viewport.1);
+
         for shadow in shadow_list.iter().rev() {
             if shadow.color.components[3] <= 0.0 {
                 continue;
+            }
+            let own = if shadow.is_blurred() {
+                BLURRED_SHADOW_UNITS
+            } else {
+                SHADOW_UNITS
+            };
+            if !options.budget.take(units + own) {
+                return;
             }
             if shadow.is_blurred() {
                 let filter = Arc::new(Filter::single(
