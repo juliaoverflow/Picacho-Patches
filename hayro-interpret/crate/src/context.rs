@@ -15,16 +15,12 @@ use crate::{
 use hayro_syntax::content::ops::Transform;
 use hayro_syntax::object::Dict;
 use hayro_syntax::object::Name;
-use hayro_syntax::object::ObjectIdentifier;
 use hayro_syntax::page::Resources;
 use hayro_syntax::xref::XRef;
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape};
-use smallvec::{SmallVec, smallvec};
+use smallvec::smallvec;
 
-const MAX_NESTED_INTERPRETATION_DEPTH: usize = 50;
-
-/// The content streams being interpreted, outermost first.
-pub(crate) type ActiveStreams = SmallVec<[ObjectIdentifier; 4]>;
+pub(crate) const MAX_NESTED_INTERPRETATION_DEPTH: u32 = 50;
 
 /// A cache shared by interpreter invocations on the same document.
 // TODO: Cache keys are only unique within a document (streams, for example, are keyed by
@@ -64,7 +60,7 @@ pub struct Context<'a> {
     pub(crate) interpreter_cache: InterpreterCache<'a>,
     pub(crate) xref: &'a XRef,
     pub(crate) ocg_state: OcgState,
-    active_streams: ActiveStreams,
+    nesting_depth: u32,
     pub(crate) shape_paints: Option<(Paint<'a>, Paint<'a>)>,
     pub(crate) glyph_scratch: Vec<PositionedGlyph<'a>>,
 }
@@ -80,8 +76,7 @@ impl<'a> Context<'a> {
     ) -> Self {
         let state = State::new(initial_transform);
 
-        let active = ActiveStreams::new();
-        Self::new_with(initial_transform, bbox, cache, xref, settings, state, active)
+        Self::new_with(initial_transform, bbox, cache, xref, settings, state, 0)
     }
 
     pub(crate) fn new_with(
@@ -91,7 +86,7 @@ impl<'a> Context<'a> {
         xref: &'a XRef,
         settings: InterpreterSettings,
         state: State<'a>,
-        active_streams: ActiveStreams,
+        nesting_depth: u32,
     ) -> Self {
         let ocg_state = {
             let root_ref = xref.root_id();
@@ -112,7 +107,7 @@ impl<'a> Context<'a> {
             path: BezPath::new(),
             interpreter_cache: cache.clone(),
             ocg_state,
-            active_streams,
+            nesting_depth,
             shape_paints: None,
             glyph_scratch: Vec::new(),
         }
@@ -366,27 +361,22 @@ impl<'a> Context<'a> {
         self.stack.len()
     }
 
-    pub(crate) fn active_streams(&self) -> &ActiveStreams {
-        &self.active_streams
+    pub(crate) fn nesting_depth(&self) -> u32 {
+        self.nesting_depth
     }
 
-    /// Whether `stream` may be interpreted here: not one of those being
-    /// interpreted already (it would draw itself over and over), nor deeper
-    /// than the limit.
-    pub(crate) fn begin_nested_interpretation(&mut self, stream: ObjectIdentifier) -> bool {
-        if self.active_streams.len() >= MAX_NESTED_INTERPRETATION_DEPTH
-            || self.active_streams.contains(&stream)
-        {
+    pub(crate) fn begin_nested_interpretation(&mut self) -> bool {
+        if self.nesting_depth >= MAX_NESTED_INTERPRETATION_DEPTH {
             return false;
         }
 
-        self.active_streams.push(stream);
+        self.nesting_depth += 1;
 
         true
     }
 
     pub(crate) fn end_nested_interpretation(&mut self) {
-        self.active_streams.pop();
+        self.nesting_depth = self.nesting_depth.saturating_sub(1);
     }
 
     pub(crate) fn fallback_font(&self) -> Option<TextStateFont<'a>> {

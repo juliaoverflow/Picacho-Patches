@@ -2,7 +2,7 @@
 
 use crate::cache::Cache;
 use crate::color::{Color, ColorSpace};
-use crate::context::{ActiveStreams, Context, InterpreterCache};
+use crate::context::{Context, InterpreterCache};
 use crate::device::Device;
 use crate::font::GlyphRun;
 use crate::interpret::state::{ActiveTransferFunction, PaintState, State};
@@ -149,7 +149,7 @@ pub struct TilingPattern<'a> {
     pub(crate) cache: InterpreterCache<'a>,
     pub(crate) settings: InterpreterSettings,
     pub(crate) xref: &'a XRef,
-    active_streams: ActiveStreams,
+    nesting_depth: u32,
 }
 
 impl Debug for TilingPattern<'_> {
@@ -188,6 +188,7 @@ impl<'a> TilingPattern<'a> {
                 .unwrap_or_else(ColorSpace::device_gray);
             Color::new(cs, paint.color.clone(), 1.0)
         });
+        let nesting_depth = ctx.nesting_depth().saturating_add(1);
         let resources = Resources::new(dict.get(RESOURCES).unwrap_or_default());
 
         Some(Self {
@@ -203,12 +204,16 @@ impl<'a> TilingPattern<'a> {
             resources,
             cache: ctx.interpreter_cache.clone(),
             xref: ctx.xref,
-            active_streams: ctx.active_streams().clone(),
+            nesting_depth,
         })
     }
 
     /// Interpret the contents of the pattern into the given device.
     pub fn interpret(&self, device: &mut impl Device<'a>, initial_transform: Affine) -> Option<()> {
+        if self.nesting_depth > crate::context::MAX_NESTED_INTERPRETATION_DEPTH {
+            return None;
+        }
+
         let state = State::new(initial_transform);
 
         let mut context = Context::new_with(
@@ -218,12 +223,8 @@ impl<'a> TilingPattern<'a> {
             self.xref,
             self.settings.clone(),
             state,
-            self.active_streams.clone(),
+            self.nesting_depth,
         );
-
-        if !context.begin_nested_interpretation(self.stream.obj_id()) {
-            return None;
-        }
 
         let decoded = self.stream.decoded_data().ok()?;
         let iter = TypedIter::new(decoded.as_ref());

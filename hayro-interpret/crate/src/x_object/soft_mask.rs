@@ -1,6 +1,6 @@
 use super::form::FormXObject;
 use crate::color::{Color, ColorComponents, ColorSpace};
-use crate::context::{ActiveStreams, Context, InterpreterCache};
+use crate::context::{Context, InterpreterCache};
 use crate::device::Device;
 use crate::function::{Function, TransferFunction};
 use crate::interpret::state::State;
@@ -41,7 +41,7 @@ struct Repr<'a> {
     settings: InterpreterSettings,
     background: Color,
     xref: &'a XRef,
-    active_streams: ActiveStreams,
+    nesting_depth: u32,
 }
 
 impl Hash for Repr<'_> {
@@ -109,6 +109,7 @@ impl<'a> SoftMask<'a> {
             ),
             _ => return None,
         };
+        let nesting_depth = context.nesting_depth().saturating_add(1);
         let parent_resources_key = group
             .resources
             .is_none()
@@ -127,7 +128,7 @@ impl<'a> SoftMask<'a> {
             xref: context.xref,
             background,
             parent_resources,
-            active_streams: context.active_streams().clone(),
+            nesting_depth,
         })))
     }
 
@@ -141,7 +142,7 @@ impl<'a> SoftMask<'a> {
             self.0.xref,
             self.0.settings.clone(),
             state,
-            self.0.active_streams.clone(),
+            self.0.nesting_depth,
         );
         self.0
             .group

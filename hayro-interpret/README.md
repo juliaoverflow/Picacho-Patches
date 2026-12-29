@@ -45,16 +45,6 @@ With hayro-syntax's patch 0003: building stitching functions, sampled
 functions of many inputs, and drawing mesh and function shadings stop once a
 page is over.
 
-### 0004 Streams that draw themselves
-
-A form, tiling pattern or Type3 glyph that draws itself, directly or through
-others, is skipped, as upstream does since
-[#2171](https://github.com/LaurenzV/hayro/pull/2171) (commit `77ebc12`, not
-in a release yet; the same license). The depth limit alone let a stream with
-two such calls run 2^50 times.
-
-Remove this patch at the release after 0.10.0.
-
 ### 0005 Lists that double
 
 Before a mesh's list of triangles or patches grows, what the growth takes is asked for.
