@@ -1,5 +1,20 @@
 DSA keys whose g or y is shorter than p are read, not panicked on
 
+diff --git a/Cargo.toml b/Cargo.toml
+index 761c19c..1578bdc 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -133,6 +133,10 @@ path = "tests/message_test.rs"
+ name = "nested_embedded_sig"
+ path = "tests/nested_embedded_sig.rs"
+ 
++[[test]]
++name = "odd_lengths"
++path = "tests/odd_lengths.rs"
++
+ [[test]]
+ name = "parsing_time"
+ path = "tests/parsing_time.rs"
 diff --git a/src/types/params/public/dsa.rs b/src/types/params/public/dsa.rs
 index 25c659a..ddf1c89 100644
 --- a/src/types/params/public/dsa.rs

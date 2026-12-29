@@ -134,6 +134,10 @@ name = "nested_embedded_sig"
 path = "tests/nested_embedded_sig.rs"
 
 [[test]]
+name = "odd_lengths"
+path = "tests/odd_lengths.rs"
+
+[[test]]
 name = "parsing_time"
 path = "tests/parsing_time.rs"
 
