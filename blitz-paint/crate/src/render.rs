@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use super::kurbo_css::CssBox;
 use crate::blend::convert_blend_mode;
-use crate::budget::Budget;
+use crate::budget::{Budget, off_screen};
 use crate::color::{Color, ToColorColor};
 use crate::debug_overlay::render_debug_overlay;
 use crate::filters::convert_filters;
@@ -23,6 +23,7 @@ use crate::kurbo_css::NonUniformRoundedRectRadii;
 use crate::layers::LayerManager;
 use crate::sizing::compute_object_fit;
 use crate::text::{DrawTextContext, TextPaintOptions};
+use crate::text_decorations::GLYPHS_PER_UNIT;
 use crate::{CustomWidgetSceneMap, SELECTION_COLOR};
 use anyrender::{AntiAliasing, PaintScene, Scene};
 use blitz_dom::node::{
@@ -210,6 +211,14 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         }
     }
 
+    /// The part of the scene that is looked at.
+    pub(crate) fn shown(&self) -> Rect {
+        Rect::from_origin_size(
+            (self.initial_x, self.initial_y),
+            (self.width as f64, self.height as f64),
+        )
+    }
+
     /// Draw the current tree to current render surface
     /// Eventually we'll want the surface itself to be passed into the render function, along with things like the viewport
     ///
@@ -395,6 +404,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         transform: Affine,
         root: bool,
     ) {
+        if root && self.budget.spent() {
+            return;
+        }
         let node = &self.dom.as_ref().tree()[node_id];
         let Some(styles) = node.primary_styles() else {
             return;
@@ -434,21 +446,39 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     + layout.block_offset as f64;
                 let text_transform =
                     transform * Affine::translate((x * self.scale, y * self.scale));
-                crate::text::stroke_text(
-                    scene,
-                    layout.layout.lines(),
-                    self.dom,
-                    text_transform,
-                    TextPaintOptions {
-                        budget: &self.budget,
-                        viewport: (self.width, self.height),
-                        scale: self.scale,
-                        brush_override: Some(Color::BLACK),
-                        hint: self.visual_zoom == 1.0,
-                    },
-                    node.id,
-                    &mut self.draw_text_context.borrow_mut(),
-                );
+                // Every `background-clip: text` group around this text draws
+                // it again, so only the lines that show, paid for each time.
+                let shown = self.shown();
+                let lines = || {
+                    layout.layout.lines().filter(|line| {
+                        crate::text::glyph_runs(line).any(|run| {
+                            !off_screen(crate::text::glyph_run_rect(&run), text_transform, shown)
+                        })
+                    })
+                };
+                let mut glyphs = 0;
+                for line in lines() {
+                    for run in crate::text::glyph_runs(&line) {
+                        glyphs += run.glyphs().count();
+                    }
+                }
+                if glyphs > 0 && self.budget.take(glyphs / GLYPHS_PER_UNIT + 1) {
+                    crate::text::stroke_text(
+                        scene,
+                        lines(),
+                        self.dom,
+                        text_transform,
+                        TextPaintOptions {
+                            budget: &self.budget,
+                            shown,
+                            scale: self.scale,
+                            brush_override: Some(Color::BLACK),
+                            hint: self.visual_zoom == 1.0,
+                        },
+                        node.id,
+                        &mut self.draw_text_context.borrow_mut(),
+                    );
+                }
             }
         }
         if let Some(children) = &*node.layout_children.borrow() {
@@ -1117,7 +1147,7 @@ impl ElementCx<'_, '_> {
                 transform,
                 TextPaintOptions {
                     budget: &self.context.budget,
-                    viewport: (self.context.width, self.context.height),
+                    shown: self.context.shown(),
                     scale: self.scale,
                     brush_override: None,
                     hint: self.visual_zoom == 1.0,
@@ -1194,7 +1224,7 @@ impl ElementCx<'_, '_> {
                 transform,
                 TextPaintOptions {
                     budget: &self.context.budget,
-                    viewport: (self.context.width, self.context.height),
+                    shown: self.context.shown(),
                     scale: self.scale,
                     brush_override: None,
                     hint: self.visual_zoom == 1.0,
@@ -1256,7 +1286,7 @@ impl ElementCx<'_, '_> {
                 transform,
                 TextPaintOptions {
                     budget: &self.context.budget,
-                    viewport: (self.context.width, self.context.height),
+                    shown: self.context.shown(),
                     scale: self.scale,
                     brush_override: None,
                     hint: self.visual_zoom == 1.0,

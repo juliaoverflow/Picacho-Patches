@@ -8,7 +8,7 @@
 
 use std::cell::Cell;
 
-use kurbo::Rect;
+use kurbo::{Affine, Rect};
 use style::values::computed::Gradient as StyloGradient;
 use style::values::generics::image::GenericGradient;
 
@@ -38,6 +38,15 @@ impl Budget {
     pub(crate) fn spent(&self) -> bool {
         self.0.get() == 0
     }
+}
+
+/// Whether nothing drawn in `rect` can show in `shown`, the part of the
+/// scene that is looked at. With the rect's own height to spare on each side,
+/// for what reaches past a line's box.
+pub(crate) fn off_screen(rect: Rect, transform: Affine, shown: Rect) -> bool {
+    let spare = rect.height().abs();
+    let at = transform.transform_rect_bbox(rect.inflate(spare, spare));
+    at.x1 < shown.x0 || at.x0 > shown.x1 || at.y1 < shown.y0 || at.y0 > shown.y1
 }
 
 /// The units for filling `rect`, clipped to a `width` × `height` viewport.

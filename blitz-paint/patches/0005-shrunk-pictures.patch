@@ -1,10 +1,10 @@
 A picture with fewer pixels than its size is drawn at its size
 
 diff --git a/src/render/background.rs b/src/render/background.rs
-index 042a3e7..458163e 100644
+index bb76972..c0311c8 100644
 --- a/src/render/background.rs
 +++ b/src/render/background.rs
-@@ -656,6 +656,13 @@ impl ElementCx<'_, '_> {
+@@ -662,6 +662,13 @@ impl ElementCx<'_, '_> {
              y: y.translate,
          });
          let tile_rect = Rect::new(0.0, 0.0, x.rect_len, y.rect_len);
@@ -18,7 +18,7 @@ index 042a3e7..458163e 100644
  
          for hc in 0..y.count {
              for wc in 0..x.count {
-@@ -670,7 +677,7 @@ impl ElementCx<'_, '_> {
+@@ -676,7 +683,7 @@ impl ElementCx<'_, '_> {
                      peniko::Fill::NonZero,
                      transform,
                      to_peniko_image(image_data, quality).as_ref(),
@@ -28,10 +28,10 @@ index 042a3e7..458163e 100644
                      AntiAliasing::Enabled,
                  );
 diff --git a/src/render.rs b/src/render.rs
-index 7c4ef44..18f1779 100644
+index 8b62e40..33a1280 100644
 --- a/src/render.rs
 +++ b/src/render.rs
-@@ -903,8 +903,8 @@ fn to_peniko_image(image: &RasterImageData, quality: peniko::ImageQuality) -> pe
+@@ -933,8 +933,8 @@ fn to_peniko_image(image: &RasterImageData, quality: peniko::ImageQuality) -> pe
          image: ImageData {
              data: image.data.clone(),
              format: peniko::ImageFormat::Rgba8,
@@ -42,7 +42,7 @@ index 7c4ef44..18f1779 100644
              alpha_type: peniko::ImageAlphaType::Alpha,
          },
          sampler: ImageSampler {
-@@ -1497,7 +1497,11 @@ impl ElementCx<'_, '_> {
+@@ -1527,7 +1527,11 @@ impl ElementCx<'_, '_> {
              let transform = self
                  .transform
                  .pre_translate(Vec2 { x, y })

@@ -663,7 +663,7 @@ pub(crate) fn flush_line_decorations(
     }
 }
 
-const GLYPHS_PER_UNIT: usize = 16;
+pub(crate) const GLYPHS_PER_UNIT: usize = 16;
 const SHADOW_UNITS: usize = 3;
 /// A blurred shadow is drawn into a buffer of its own and filtered.
 const BLURRED_SHADOW_UNITS: usize = 30;
@@ -738,7 +738,11 @@ pub(crate) fn draw_line_text_shadows(
         // Every shadow draws the batch's glyphs again.
         let glyphs: usize = batch().map(|run| run.glyphs().count()).sum();
         let units = glyphs / GLYPHS_PER_UNIT
-            + area_units(batch_bounds, options.viewport.0, options.viewport.1);
+            + area_units(
+                batch_bounds,
+                options.shown.width() as u32,
+                options.shown.height() as u32,
+            );
 
         for shadow in shadow_list.iter().rev() {
             if shadow.color.components[3] <= 0.0 {

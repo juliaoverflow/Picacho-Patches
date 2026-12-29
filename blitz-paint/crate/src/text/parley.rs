@@ -153,8 +153,8 @@ pub(crate) struct DrawTextContext {
 #[derive(Clone, Copy)]
 pub(crate) struct TextPaintOptions<'a> {
     pub budget: &'a Budget,
-    /// The width and height of what is being painted.
-    pub viewport: (u32, u32),
+    /// The part of the scene that is looked at.
+    pub shown: Rect,
     pub scale: f64,
     pub brush_override: Option<Color>,
     pub hint: bool,

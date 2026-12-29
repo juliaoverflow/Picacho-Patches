@@ -141,12 +141,17 @@ impl ElementCx<'_, '_> {
         let background_clip_path = self.box_path(background_clip);
 
         // Draw background color (if any)
-        let mut text_run = last_clip == StyloBackgroundClip::Text;
+        // No new text clip group once the budget is spent: each draws the
+        // element's text again. A color meant for the glyphs alone is then
+        // left out, as it would fill the box.
+        let mut text_run = last_clip == StyloBackgroundClip::Text && !self.context.budget.spent();
         if text_run {
             self.begin_text_clip_group(scene);
         }
         // The canvas already paints this element's background color.
-        if self.context.canvas_background_node_id != Some(self.node.id) {
+        if self.context.canvas_background_node_id != Some(self.node.id)
+            && (text_run || last_clip != StyloBackgroundClip::Text)
+        {
             self.draw_solid_bg(scene, &background_clip_path);
         }
 
@@ -167,6 +172,7 @@ impl ElementCx<'_, '_> {
         for idx in (0..=lowest_shown).rev() {
             let layer = ImageLayerStyles::from_background(bg_styles, image_data, idx);
             if layer_paints_nothing(&layer)
+                || (layer.text_clip && !text_run && self.context.budget.spent())
                 || (matches!(layer.stylo_image, GenericImage::Gradient(_))
                     && self.context.budget.spent())
             {

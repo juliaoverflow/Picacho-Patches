@@ -2,10 +2,10 @@ One paint has a budget for gradient layers and shadows
 
 diff --git b/src/budget.rs b/src/budget.rs
 new file mode 100644
-index 0000000..6d22f8f
+index 0000000..40c4505
 --- /dev/null
 +++ b/src/budget.rs
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,66 @@
 +//! What one [`paint_scene`](crate::paint_scene) may spend on gradients, box
 +//! shadows and text shadows.
 +//!
@@ -16,7 +16,7 @@ index 0000000..6d22f8f
 +
 +use std::cell::Cell;
 +
-+use kurbo::Rect;
++use kurbo::{Affine, Rect};
 +use style::values::computed::Gradient as StyloGradient;
 +use style::values::generics::image::GenericGradient;
 +
@@ -48,6 +48,15 @@ index 0000000..6d22f8f
 +    }
 +}
 +
++/// Whether nothing drawn in `rect` can show in `shown`, the part of the
++/// scene that is looked at. With the rect's own height to spare on each side,
++/// for what reaches past a line's box.
++pub(crate) fn off_screen(rect: Rect, transform: Affine, shown: Rect) -> bool {
++    let spare = rect.height().abs();
++    let at = transform.transform_rect_bbox(rect.inflate(spare, spare));
++    at.x1 < shown.x0 || at.x0 > shown.x1 || at.y1 < shown.y0 || at.y0 > shown.y1
++}
++
 +/// The units for filling `rect`, clipped to a `width` × `height` viewport.
 +pub(crate) fn area_units(rect: Rect, width: u32, height: u32) -> usize {
 +    let area = rect.width().abs().min(width as f64) * rect.height().abs().min(height as f64);
@@ -76,7 +85,7 @@ index 1cfd17c..408749b 100644
  mod debug_overlay;
  mod filters;
 diff --git a/src/render/background.rs b/src/render/background.rs
-index ed4c650..042a3e7 100644
+index ed4c650..bb76972 100644
 --- a/src/render/background.rs
 +++ b/src/render/background.rs
 @@ -1,4 +1,5 @@
@@ -85,7 +94,23 @@ index ed4c650..042a3e7 100644
  use crate::color::{Color, ToColorColor};
  use crate::gradient::to_peniko_gradient;
  use anyrender::{AntiAliasing, NonUniformRoundedRect, PaintScene};
-@@ -149,19 +150,39 @@ impl ElementCx<'_, '_> {
+@@ -140,28 +141,54 @@ impl ElementCx<'_, '_> {
+         let background_clip_path = self.box_path(background_clip);
+ 
+         // Draw background color (if any)
+-        let mut text_run = last_clip == StyloBackgroundClip::Text;
++        // No new text clip group once the budget is spent: each draws the
++        // element's text again. A color meant for the glyphs alone is then
++        // left out, as it would fill the box.
++        let mut text_run = last_clip == StyloBackgroundClip::Text && !self.context.budget.spent();
+         if text_run {
+             self.begin_text_clip_group(scene);
+         }
+         // The canvas already paints this element's background color.
+-        if self.context.canvas_background_node_id != Some(self.node.id) {
++        if self.context.canvas_background_node_id != Some(self.node.id)
++            && (text_run || last_clip != StyloBackgroundClip::Text)
++        {
              self.draw_solid_bg(scene, &background_clip_path);
          }
  
@@ -107,6 +132,7 @@ index ed4c650..042a3e7 100644
 +        for idx in (0..=lowest_shown).rev() {
              let layer = ImageLayerStyles::from_background(bg_styles, image_data, idx);
 +            if layer_paints_nothing(&layer)
++                || (layer.text_clip && !text_run && self.context.budget.spent())
 +                || (matches!(layer.stylo_image, GenericImage::Gradient(_))
 +                    && self.context.budget.spent())
 +            {
@@ -129,7 +155,7 @@ index ed4c650..042a3e7 100644
              let background_clip_path = self.box_path(layer.clip);
  
              self.context.layer_manager.maybe_with_layer(
-@@ -183,6 +204,38 @@ impl ElementCx<'_, '_> {
+@@ -183,6 +210,38 @@ impl ElementCx<'_, '_> {
          }
      }
  
@@ -168,7 +194,7 @@ index ed4c650..042a3e7 100644
      /// Starts an isolated group for `background-clip: text` layers; layers drawn
      /// until [`end_text_clip_group`](Self::end_text_clip_group) are clipped to text.
      fn begin_text_clip_group(&self, scene: &mut impl PaintScene) {
-@@ -566,24 +619,37 @@ impl ElementCx<'_, '_> {
+@@ -566,24 +625,37 @@ impl ElementCx<'_, '_> {
  
          let BackgroundRepeat(repeat_x, repeat_y) = layer.repeat;
  
@@ -224,7 +250,7 @@ index ed4c650..042a3e7 100644
  
          let base_transform = base_transform.pre_translate(Vec2 {
              x: x.translate,
-@@ -664,11 +730,16 @@ impl ElementCx<'_, '_> {
+@@ -664,11 +736,16 @@ impl ElementCx<'_, '_> {
          );
  
          // FIXME: https://wpt.live/css/css-backgrounds/background-size/background-size-near-zero-gradient.html
@@ -242,7 +268,7 @@ index ed4c650..042a3e7 100644
          let bounding_box = self.frame.border_box.bounding_box();
          let current_color = self.style.clone_color();
  
-@@ -1021,6 +1092,34 @@ fn compute_space_count_and_stride(bg_size: f64, size: f64) -> (u32, f64) {
+@@ -1021,6 +1098,34 @@ fn compute_space_count_and_stride(bg_size: f64, size: f64) -> (u32, f64) {
      (count, stride)
  }
  
@@ -328,7 +354,7 @@ index 9281f41..5f0b92e 100644
          }
  
 diff --git a/src/render.rs b/src/render.rs
-index 3998036..7c4ef44 100644
+index 3998036..8b62e40 100644
 --- a/src/render.rs
 +++ b/src/render.rs
 @@ -5,13 +5,17 @@ mod clip_path;
@@ -345,11 +371,19 @@ index 3998036..7c4ef44 100644
  
  use super::kurbo_css::CssBox;
  use crate::blend::convert_blend_mode;
-+use crate::budget::Budget;
++use crate::budget::{Budget, off_screen};
  use crate::color::{Color, ToColorColor};
  use crate::debug_overlay::render_debug_overlay;
  use crate::filters::convert_filters;
-@@ -139,6 +143,9 @@ pub struct BlitzDomPainter<'dom, 'a> {
+@@ -19,6 +23,7 @@ use crate::kurbo_css::NonUniformRoundedRectRadii;
+ use crate::layers::LayerManager;
+ use crate::sizing::compute_object_fit;
+ use crate::text::{DrawTextContext, TextPaintOptions};
++use crate::text_decorations::GLYPHS_PER_UNIT;
+ use crate::{CustomWidgetSceneMap, SELECTION_COLOR};
+ use anyrender::{AntiAliasing, PaintScene, Scene};
+ use blitz_dom::node::{
+@@ -139,6 +144,9 @@ pub struct BlitzDomPainter<'dom, 'a> {
      /// Cached selection ranges for O(1) lookup: node_id -> (start_offset, end_offset)
      pub(crate) selection_ranges: HashMap<NodeId, (usize, usize)>,
  
@@ -359,7 +393,7 @@ index 3998036..7c4ef44 100644
      // Pre-computed `Scene`s for each CustomWidget
      pub(crate) custom_widget_scenes: &'a CustomWidgetSceneMap,
  }
-@@ -198,6 +205,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+@@ -198,10 +206,19 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
              layer_manager,
              draw_text_context: RefCell::new(DrawTextContext::default()),
              selection_ranges,
@@ -367,16 +401,82 @@ index 3998036..7c4ef44 100644
              custom_widget_scenes,
          }
      }
-@@ -432,6 +440,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
-                     self.dom,
-                     text_transform,
-                     TextPaintOptions {
-+                        budget: &self.budget,
-+                        viewport: (self.width, self.height),
-                         scale: self.scale,
-                         brush_override: Some(Color::BLACK),
-                         hint: self.visual_zoom == 1.0,
-@@ -1084,6 +1094,7 @@ impl ElementCx<'_, '_> {
+ 
++    /// The part of the scene that is looked at.
++    pub(crate) fn shown(&self) -> Rect {
++        Rect::from_origin_size(
++            (self.initial_x, self.initial_y),
++            (self.width as f64, self.height as f64),
++        )
++    }
++
+     /// Draw the current tree to current render surface
+     /// Eventually we'll want the surface itself to be passed into the render function, along with things like the viewport
+     ///
+@@ -387,6 +404,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+         transform: Affine,
+         root: bool,
+     ) {
++        if root && self.budget.spent() {
++            return;
++        }
+         let node = &self.dom.as_ref().tree()[node_id];
+         let Some(styles) = node.primary_styles() else {
+             return;
+@@ -426,19 +446,39 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+                     + layout.block_offset as f64;
+                 let text_transform =
+                     transform * Affine::translate((x * self.scale, y * self.scale));
+-                crate::text::stroke_text(
+-                    scene,
+-                    layout.layout.lines(),
+-                    self.dom,
+-                    text_transform,
+-                    TextPaintOptions {
+-                        scale: self.scale,
+-                        brush_override: Some(Color::BLACK),
+-                        hint: self.visual_zoom == 1.0,
+-                    },
+-                    node.id,
+-                    &mut self.draw_text_context.borrow_mut(),
+-                );
++                // Every `background-clip: text` group around this text draws
++                // it again, so only the lines that show, paid for each time.
++                let shown = self.shown();
++                let lines = || {
++                    layout.layout.lines().filter(|line| {
++                        crate::text::glyph_runs(line).any(|run| {
++                            !off_screen(crate::text::glyph_run_rect(&run), text_transform, shown)
++                        })
++                    })
++                };
++                let mut glyphs = 0;
++                for line in lines() {
++                    for run in crate::text::glyph_runs(&line) {
++                        glyphs += run.glyphs().count();
++                    }
++                }
++                if glyphs > 0 && self.budget.take(glyphs / GLYPHS_PER_UNIT + 1) {
++                    crate::text::stroke_text(
++                        scene,
++                        lines(),
++                        self.dom,
++                        text_transform,
++                        TextPaintOptions {
++                            budget: &self.budget,
++                            shown,
++                            scale: self.scale,
++                            brush_override: Some(Color::BLACK),
++                            hint: self.visual_zoom == 1.0,
++                        },
++                        node.id,
++                        &mut self.draw_text_context.borrow_mut(),
++                    );
++                }
+             }
+         }
+         if let Some(children) = &*node.layout_children.borrow() {
+@@ -1084,6 +1124,7 @@ impl ElementCx<'_, '_> {
                  self.context.dom,
                  transform,
                  self.node.id,
@@ -384,34 +484,34 @@ index 3998036..7c4ef44 100644
              );
  
              // Render text selection highlight (if any) using cached selection ranges
-@@ -1105,6 +1116,8 @@ impl ElementCx<'_, '_> {
+@@ -1105,6 +1146,8 @@ impl ElementCx<'_, '_> {
                  self.context.dom,
                  transform,
                  TextPaintOptions {
 +                    budget: &self.context.budget,
-+                    viewport: (self.context.width, self.context.height),
++                    shown: self.context.shown(),
                      scale: self.scale,
                      brush_override: None,
                      hint: self.visual_zoom == 1.0,
-@@ -1180,6 +1193,8 @@ impl ElementCx<'_, '_> {
+@@ -1180,6 +1223,8 @@ impl ElementCx<'_, '_> {
                  self.context.dom,
                  transform,
                  TextPaintOptions {
 +                    budget: &self.context.budget,
-+                    viewport: (self.context.width, self.context.height),
++                    shown: self.context.shown(),
                      scale: self.scale,
                      brush_override: None,
                      hint: self.visual_zoom == 1.0,
-@@ -1240,6 +1255,8 @@ impl ElementCx<'_, '_> {
+@@ -1240,6 +1285,8 @@ impl ElementCx<'_, '_> {
                  self.context.dom,
                  transform,
                  TextPaintOptions {
 +                    budget: &self.context.budget,
-+                    viewport: (self.context.width, self.context.height),
++                    shown: self.context.shown(),
                      scale: self.scale,
                      brush_override: None,
                      hint: self.visual_zoom == 1.0,
-@@ -1517,7 +1534,7 @@ impl ElementCx<'_, '_> {
+@@ -1517,7 +1564,7 @@ impl ElementCx<'_, '_> {
              let initial_x = origin.x;
              let initial_y = origin.y;
  
@@ -420,7 +520,7 @@ index 3998036..7c4ef44 100644
                  &sub_doc,
                  self.visual_zoom,
                  width,
-@@ -1526,6 +1543,7 @@ impl ElementCx<'_, '_> {
+@@ -1526,6 +1573,7 @@ impl ElementCx<'_, '_> {
                  initial_y,
                  self.custom_widget_scenes,
              );
@@ -429,7 +529,7 @@ index 3998036..7c4ef44 100644
          }
      }
 diff --git a/src/text/parley.rs b/src/text/parley.rs
-index 7701a52..2841927 100644
+index 7701a52..be030aa 100644
 --- a/src/text/parley.rs
 +++ b/src/text/parley.rs
 @@ -7,7 +7,9 @@ use peniko::Fill;
@@ -525,8 +625,8 @@ index 7701a52..2841927 100644
 -pub(crate) struct TextPaintOptions {
 +pub(crate) struct TextPaintOptions<'a> {
 +    pub budget: &'a Budget,
-+    /// The width and height of what is being painted.
-+    pub viewport: (u32, u32),
++    /// The part of the scene that is looked at.
++    pub shown: Rect,
      pub scale: f64,
      pub brush_override: Option<Color>,
      pub hint: bool,
@@ -539,7 +639,7 @@ index 7701a52..2841927 100644
      let DrawTextContext {
          stack,
 diff --git a/src/text_decorations.rs b/src/text_decorations.rs
-index 8f03e3a..74f21b7 100644
+index 8f03e3a..daea74a 100644
 --- a/src/text_decorations.rs
 +++ b/src/text_decorations.rs
 @@ -13,6 +13,7 @@ use style::values::computed::{
@@ -554,7 +654,7 @@ index 8f03e3a..74f21b7 100644
      }
  }
  
-+const GLYPHS_PER_UNIT: usize = 16;
++pub(crate) const GLYPHS_PER_UNIT: usize = 16;
 +const SHADOW_UNITS: usize = 3;
 +/// A blurred shadow is drawn into a buffer of its own and filtered.
 +const BLURRED_SHADOW_UNITS: usize = 30;
@@ -572,14 +672,18 @@ index 8f03e3a..74f21b7 100644
      let line_metrics = line.metrics();
      let line_baseline = line_metrics.baseline;
      let line_height = (line_metrics.block_max_coord - line_metrics.block_min_coord) as f64;
-@@ -726,10 +735,23 @@ pub(crate) fn draw_line_text_shadows(
+@@ -726,10 +735,27 @@ pub(crate) fn draw_line_text_shadows(
              glyph_bounds
          };
  
 +        // Every shadow draws the batch's glyphs again.
 +        let glyphs: usize = batch().map(|run| run.glyphs().count()).sum();
 +        let units = glyphs / GLYPHS_PER_UNIT
-+            + area_units(batch_bounds, options.viewport.0, options.viewport.1);
++            + area_units(
++                batch_bounds,
++                options.shown.width() as u32,
++                options.shown.height() as u32,
++            );
 +
          for shadow in shadow_list.iter().rev() {
              if shadow.color.components[3] <= 0.0 {
