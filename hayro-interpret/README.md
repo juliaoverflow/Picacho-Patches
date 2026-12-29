@@ -55,6 +55,11 @@ two such calls run 2^50 times.
 
 Remove this patch at the release after 0.10.0.
 
+### 0005 Lists that double
+
+Before a mesh's list of triangles or patches grows, what the growth takes is asked for.
+Without it a page could reach two or three times its budget between two questions.
+
 ## Upgrading
 
 ```sh

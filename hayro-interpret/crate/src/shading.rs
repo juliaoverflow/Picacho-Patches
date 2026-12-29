@@ -411,6 +411,9 @@ fn read_free_form_triangles(
             continue;
         }
 
+        if no_room(&triangles, triangles.capacity()) {
+            return None;
+        }
         triangles.push(Triangle {
             vertices: [p0, p1, p2],
         });
@@ -568,6 +571,9 @@ fn read_lattice_triangles(
         }
 
         for j in 0..(vertices_per_row as usize).saturating_sub(1) {
+            if no_room(&triangles, triangles.capacity()) {
+                return None;
+            }
             triangles.push(Triangle {
                 vertices: [
                     lattices[i][j].clone(),
@@ -576,6 +582,9 @@ fn read_lattice_triangles(
                 ],
             });
 
+            if no_room(&triangles, triangles.capacity()) {
+                return None;
+            }
             triangles.push(Triangle {
                 vertices: [
                     lattices[i + 1][j + 1].clone(),
@@ -587,6 +596,13 @@ fn read_lattice_triangles(
     }
 
     Some((triangles, bounds))
+}
+
+/// Whether the page can't take `list` growing to twice its size, the old and
+/// the new held at once.
+fn no_room<T>(list: &[T], capacity: usize) -> bool {
+    list.len() == capacity
+        && hayro_syntax::limits::page_over(2 * capacity.max(4) * size_of::<T>())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -683,6 +699,9 @@ fn read_patch_mesh(
             &mut bounds,
             points_bbox(patch.control_points.as_flattened()),
         );
+        if no_room(&patches, patches.capacity()) {
+            return None;
+        }
         patches.push(patch);
     }
 

@@ -1,0 +1,22 @@
+Lists that double are asked for before they grow.
+
+diff --git a/src/page.rs b/src/page.rs
+index c73e262..0dec123 100644
+--- a/src/page.rs
++++ b/src/page.rs
+@@ -262,7 +262,14 @@ impl<'a> Page<'a> {
+ 
+                     for stream in streams {
+                         // The same stream may be listed any number of times.
+-                        if crate::limits::page_over(stream.len()) {
++                        // A list that doubles holds the old and the new.
++                        let len = collected.len() + stream.len() + 1;
++                        let grown = if len > collected.capacity() {
++                            len.max(2 * collected.capacity())
++                        } else {
++                            0
++                        };
++                        if crate::limits::page_over(grown) {
+                             break;
+                         }
+                         collected.extend(stream);

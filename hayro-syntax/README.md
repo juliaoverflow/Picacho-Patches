@@ -80,6 +80,11 @@ never ended. The JPX, JBIG2 and CCITT decoders' `cancel` asks
 `page_over(0)`, and so do the loops in hayro-interpret and hayro (their
 patches 0003).
 
+### 0004 Lists that double
+
+Before a page's contents grow, what the growth takes is asked for: a list that doubles holds the old and the new at once.
+Without it a page could reach two or three times its budget between two questions.
+
 ## Upgrading
 
 ```sh
