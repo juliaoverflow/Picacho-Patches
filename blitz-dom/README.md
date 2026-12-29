@@ -148,6 +148,19 @@ and the counts saturate: what comes past the last row goes in it.
 
 Remove when upstream counts them without overflow.
 
+### 0012 Pictures kept no larger than shown
+
+`src/net.rs`, `set_picture_limit` in `src/document.rs`, and `pixels` and
+`source` of `RasterImageData`. Every picture was decoded and kept at its full
+size: a photo from a phone, shown 600 pixels wide, took 15 to 46 MB. With
+`BaseDocument::set_picture_limit`, the most pixels across the document is shown
+at, a wider `<img>` is shrunk as it's decoded (to no less than half that many
+down), and its file is kept to decode it again when a wider view asks for more.
+Its own size stays its size for layout. blitz-paint's 0005 draws such a
+picture; without a limit nothing changes.
+
+Remove when upstream decodes pictures at the size they're shown.
+
 ## Upgrading
 
 ```sh

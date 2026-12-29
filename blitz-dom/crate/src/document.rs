@@ -434,6 +434,8 @@ pub struct BaseDocument {
     /// Tracks in-flight image requests. When an image is being fetched, additional
     /// requests for the same URL are queued here instead of starting new fetches.
     pub(crate) pending_images: HashMap<String, PendingImage>,
+    /// See [`set_picture_limit`](Self::set_picture_limit).
+    pub(crate) picture_limit: Arc<std::sync::atomic::AtomicU32>,
 
     /// Nodes whose `background-image`/`mask-image` layers need flushing to
     /// dedicated storage on the node because their style changed (populated by
@@ -621,6 +623,7 @@ impl BaseDocument {
             deferred_construction_nodes: Vec::new(),
             image_cache: HashMap::new(),
             pending_images: HashMap::new(),
+            picture_limit: Default::default(),
             pending_style_image_nodes: Vec::new(),
             pending_critical_resources: HashSet::new(),
             controls_to_form: HashMap::new(),
@@ -800,7 +803,8 @@ impl BaseDocument {
             None, // Don't pass node_id, we'll handle it via pending_images
             url.clone(),
             self.shell_provider.clone(),
-            ImageHandler::new(image_type, self.font_ctx.clone()),
+            ImageHandler::new(image_type, self.font_ctx.clone())
+                .with_limit(self.picture_limit.clone()),
         );
         self.pending_images.insert(
             url.as_str().to_string(),
@@ -1796,9 +1800,9 @@ impl BaseDocument {
                 self.stylist
                     .force_stylesheet_origins_dirty(style::stylesheets::OriginSet::all());
             }
-            Resource::Image(_kind, width, height, image_data) => {
+            Resource::Image(_kind, data) => {
                 // Create the ImageData and cache it
-                let image = ImageData::Raster(RasterImageData::new(width, height, image_data));
+                let image = ImageData::Raster(data);
                 self.apply_loaded_image(&res.request_url, res.request_id, image);
             }
             #[cfg(feature = "svg")]
@@ -1865,6 +1869,63 @@ impl BaseDocument {
                 // Do nothing
             }
         }
+    }
+
+    /// Says how many pixels across are the most a picture in the page is
+    /// shown at, so that no more are kept of one (0, as at first: all of
+    /// them). Layout goes by the picture's own size all the same.
+    ///
+    /// One shrunk under a smaller limit is decoded again from its file, and
+    /// one a much smaller limit has left far too large is shrunk further.
+    /// Returns whether any picture's pixels changed.
+    pub fn set_picture_limit(&mut self, limit: u32) -> bool {
+        self.picture_limit
+            .store(limit, std::sync::atomic::Ordering::Relaxed);
+        let mut changed = HashMap::new();
+        for image in self.image_cache.values_mut() {
+            let ImageData::Raster(held) = image else {
+                continue;
+            };
+            let Some(source) = &held.source else {
+                continue;
+            };
+            let wanted = crate::net::kept_size(held.width, held.height, limit)
+                .map_or(held.width, |(width, _)| width);
+            let have = held.pixels.0;
+            if wanted <= have && u64::from(have) * 2 <= u64::from(wanted) * 3 {
+                continue;
+            }
+            let Ok(mut new) = crate::net::decode_picture(source, limit) else {
+                continue;
+            };
+            new.source.get_or_insert_with(|| source.clone());
+            changed.insert(held.data.id(), new.clone());
+            *held = new;
+        }
+        if changed.is_empty() {
+            return false;
+        }
+        let renew = |image: &mut ImageData| {
+            if let ImageData::Raster(held) = image
+                && let Some(new) = changed.get(&held.data.id())
+            {
+                *held = new.clone();
+            }
+        };
+        for (_, node) in self.nodes.iter_mut() {
+            let Some(element) = node.element_data_mut() else {
+                continue;
+            };
+            if let Some(image) = element.image_data_mut() {
+                renew(image);
+            }
+            for layers in [&mut element.background_images, &mut element.mask_images] {
+                for layer in layers.iter_mut().flatten() {
+                    renew(&mut layer.image);
+                }
+            }
+        }
+        true
     }
 
     /// Cache a loaded image and apply it to all nodes waiting on it

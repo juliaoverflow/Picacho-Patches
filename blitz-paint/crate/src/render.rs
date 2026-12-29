@@ -903,8 +903,8 @@ fn to_peniko_image(image: &RasterImageData, quality: peniko::ImageQuality) -> pe
         image: ImageData {
             data: image.data.clone(),
             format: peniko::ImageFormat::Rgba8,
-            width: image.width,
-            height: image.height,
+            width: image.pixels.0,
+            height: image.pixels.1,
             alpha_type: peniko::ImageAlphaType::Alpha,
         },
         sampler: ImageSampler {
@@ -1497,7 +1497,11 @@ impl ElementCx<'_, '_> {
             let transform = self
                 .transform
                 .pre_translate(Vec2 { x, y })
-                .pre_scale_non_uniform(x_scale, y_scale);
+                .pre_scale_non_uniform(x_scale, y_scale)
+                .pre_scale_non_uniform(
+                    f64::from(image.width) / f64::from(image.pixels.0),
+                    f64::from(image.height) / f64::from(image.pixels.1),
+                );
 
             self.with_replaced_content_clip(
                 scene,

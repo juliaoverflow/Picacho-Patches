@@ -935,6 +935,11 @@ pub struct RasterImageData {
     pub height: u32,
     /// The raw image data in RGBA8 format
     pub data: Blob<u8>,
+    /// How many pixels `data` holds, across and down: fewer than the
+    /// picture's own size where it was shrunk as it was decoded.
+    pub pixels: (u32, u32),
+    /// The file of a shrunk picture, to decode it again for a wider view.
+    pub source: Option<blitz_traits::net::Bytes>,
 }
 impl RasterImageData {
     pub fn new(width: u32, height: u32, data: Arc<Vec<u8>>) -> Self {
@@ -942,6 +947,8 @@ impl RasterImageData {
             width,
             height,
             data: Blob::new(data),
+            pixels: (width, height),
+            source: None,
         }
     }
 }

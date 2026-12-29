@@ -70,6 +70,14 @@ blitz-paint has no tests of its own: Picacho's
 
 Remove when upstream bounds what one scene may record.
 
+### 0005 Shrunk pictures
+
+`to_peniko_image` and the two places that draw a picture (`src/render.rs`,
+`src/render/background.rs`) go by the pixels `RasterImageData` holds, which
+blitz-dom's 0012 may make fewer than the picture's own size. Needs that patch.
+
+Remove with blitz-dom's 0012.
+
 ## Upgrading
 
 ```sh

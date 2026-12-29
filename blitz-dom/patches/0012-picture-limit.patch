@@ -1,0 +1,295 @@
+Pictures are kept no larger than they can be shown
+
+diff --git a/src/document.rs b/src/document.rs
+index 8b36639..0ba2158 100644
+--- a/src/document.rs
++++ b/src/document.rs
+@@ -434,6 +434,8 @@ pub struct BaseDocument {
+     /// Tracks in-flight image requests. When an image is being fetched, additional
+     /// requests for the same URL are queued here instead of starting new fetches.
+     pub(crate) pending_images: HashMap<String, PendingImage>,
++    /// See [`set_picture_limit`](Self::set_picture_limit).
++    pub(crate) picture_limit: Arc<std::sync::atomic::AtomicU32>,
+ 
+     /// Nodes whose `background-image`/`mask-image` layers need flushing to
+     /// dedicated storage on the node because their style changed (populated by
+@@ -621,6 +623,7 @@ impl BaseDocument {
+             deferred_construction_nodes: Vec::new(),
+             image_cache: HashMap::new(),
+             pending_images: HashMap::new(),
++            picture_limit: Default::default(),
+             pending_style_image_nodes: Vec::new(),
+             pending_critical_resources: HashSet::new(),
+             controls_to_form: HashMap::new(),
+@@ -800,7 +803,8 @@ impl BaseDocument {
+             None, // Don't pass node_id, we'll handle it via pending_images
+             url.clone(),
+             self.shell_provider.clone(),
+-            ImageHandler::new(image_type, self.font_ctx.clone()),
++            ImageHandler::new(image_type, self.font_ctx.clone())
++                .with_limit(self.picture_limit.clone()),
+         );
+         self.pending_images.insert(
+             url.as_str().to_string(),
+@@ -1796,9 +1800,9 @@ impl BaseDocument {
+                 self.stylist
+                     .force_stylesheet_origins_dirty(style::stylesheets::OriginSet::all());
+             }
+-            Resource::Image(_kind, width, height, image_data) => {
++            Resource::Image(_kind, data) => {
+                 // Create the ImageData and cache it
+-                let image = ImageData::Raster(RasterImageData::new(width, height, image_data));
++                let image = ImageData::Raster(data);
+                 self.apply_loaded_image(&res.request_url, res.request_id, image);
+             }
+             #[cfg(feature = "svg")]
+@@ -1867,6 +1871,63 @@ impl BaseDocument {
+         }
+     }
+ 
++    /// Says how many pixels across are the most a picture in the page is
++    /// shown at, so that no more are kept of one (0, as at first: all of
++    /// them). Layout goes by the picture's own size all the same.
++    ///
++    /// One shrunk under a smaller limit is decoded again from its file, and
++    /// one a much smaller limit has left far too large is shrunk further.
++    /// Returns whether any picture's pixels changed.
++    pub fn set_picture_limit(&mut self, limit: u32) -> bool {
++        self.picture_limit
++            .store(limit, std::sync::atomic::Ordering::Relaxed);
++        let mut changed = HashMap::new();
++        for image in self.image_cache.values_mut() {
++            let ImageData::Raster(held) = image else {
++                continue;
++            };
++            let Some(source) = &held.source else {
++                continue;
++            };
++            let wanted = crate::net::kept_size(held.width, held.height, limit)
++                .map_or(held.width, |(width, _)| width);
++            let have = held.pixels.0;
++            if wanted <= have && u64::from(have) * 2 <= u64::from(wanted) * 3 {
++                continue;
++            }
++            let Ok(mut new) = crate::net::decode_picture(source, limit) else {
++                continue;
++            };
++            new.source.get_or_insert_with(|| source.clone());
++            changed.insert(held.data.id(), new.clone());
++            *held = new;
++        }
++        if changed.is_empty() {
++            return false;
++        }
++        let renew = |image: &mut ImageData| {
++            if let ImageData::Raster(held) = image
++                && let Some(new) = changed.get(&held.data.id())
++            {
++                *held = new.clone();
++            }
++        };
++        for (_, node) in self.nodes.iter_mut() {
++            let Some(element) = node.element_data_mut() else {
++                continue;
++            };
++            if let Some(image) = element.image_data_mut() {
++                renew(image);
++            }
++            for layers in [&mut element.background_images, &mut element.mask_images] {
++                for layer in layers.iter_mut().flatten() {
++                    renew(&mut layer.image);
++                }
++            }
++        }
++        true
++    }
++
+     /// Cache a loaded image and apply it to all nodes waiting on it
+     /// (`<img>` elements, `background-image` layers and `mask-image` layers).
+     fn apply_loaded_image(&mut self, request_url: &str, request_id: usize, image: ImageData) {
+diff --git a/src/net.rs b/src/net.rs
+index 2c36681..25c1962 100644
+--- a/src/net.rs
++++ b/src/net.rs
+@@ -3,7 +3,11 @@ use selectors::context::QuirksMode;
+ use std::sync::atomic::Ordering as Ao;
+ use std::{
+     io::Cursor,
+-    sync::{Arc, Mutex, atomic::AtomicUsize, mpsc::Sender},
++    sync::{
++        Arc, Mutex,
++        atomic::{AtomicU32, AtomicUsize},
++        mpsc::Sender,
++    },
+ };
+ use style::{
+     font_face::{FontFaceSourceFormat, FontFaceSourceFormatKeyword, Source, SourceList},
+@@ -47,7 +51,7 @@ pub(crate) fn stylesheet_request(mut request: Request) -> Request {
+ 
+ #[derive(Clone, Debug)]
+ pub enum Resource {
+-    Image(ImageType, u32, u32, Arc<Vec<u8>>),
++    Image(ImageType, crate::node::RasterImageData),
+     #[cfg(feature = "svg")]
+     Svg(ImageType, crate::node::SvgImageData),
+     Css(DocumentStyleSheet),
+@@ -571,10 +575,22 @@ pub struct ImageHandler {
+     /// The document's font context, which SVG text uses
+     #[cfg_attr(not(feature = "svg"), allow(dead_code))]
+     font_ctx: Arc<Mutex<FontContext>>,
++    /// See [`BaseDocument::set_picture_limit`](crate::BaseDocument::set_picture_limit),
++    /// read as the picture is decoded.
++    limit: Arc<AtomicU32>,
+ }
+ impl ImageHandler {
+     pub fn new(kind: ImageType, font_ctx: Arc<Mutex<FontContext>>) -> Self {
+-        Self { kind, font_ctx }
++        Self {
++            kind,
++            font_ctx,
++            limit: Arc::default(),
++        }
++    }
++
++    pub(crate) fn with_limit(mut self, limit: Arc<AtomicU32>) -> Self {
++        self.limit = limit;
++        self
+     }
+ }
+ 
+@@ -591,22 +607,14 @@ impl NetHandler for ResourceHandler<ImageHandler> {
+ 
+ impl ImageHandler {
+     fn parse(&self, bytes: Bytes) -> Result<Resource, String> {
+-        let image_err = match image::ImageReader::new(Cursor::new(&bytes))
+-            .with_guessed_format()
+-            .expect("IO errors impossible with Cursor")
+-            .decode()
+-        {
+-            Ok(image) => {
+-                let width = image.width();
+-                let height = image.height();
+-                let raw_rgba8_data = image.into_rgba8().into_raw();
+-                return Ok(Resource::Image(
+-                    self.kind,
+-                    width,
+-                    height,
+-                    Arc::new(raw_rgba8_data),
+-                ));
+-            }
++        // Only a picture in the page is shrunk: a background's size is its
++        // tiles'.
++        let limit = match self.kind {
++            ImageType::Image => self.limit.load(Ao::Relaxed),
++            _ => 0,
++        };
++        let image_err = match decode_picture(&bytes, limit) {
++            Ok(image) => return Ok(Resource::Image(self.kind, image)),
+             Err(e) => e.to_string(),
+         };
+ 
+@@ -628,6 +636,66 @@ impl ImageHandler {
+     }
+ }
+ 
++/// The size to keep the pixels of a `width` × `height` picture at, when no
++/// more than `limit` of them across are ever shown (0: all are). `None` to
++/// keep them all.
++///
++/// A picture wider than it is shown is made as narrow as that, but not so low
++/// that one cropped into a tall box (`object-fit: cover`) is stretched far.
++pub(crate) fn kept_size(width: u32, height: u32, limit: u32) -> Option<(u32, u32)> {
++    if limit == 0 || width == 0 || height == 0 {
++        return None;
++    }
++    let factor =
++        (f64::from(limit) / f64::from(width)).max(f64::from(limit) / 2.0 / f64::from(height));
++    // A little over isn't worth resampling.
++    (factor < 0.75).then(|| {
++        let side = |n: u32| (f64::from(n) * factor).round().max(1.0) as u32;
++        (side(width), side(height))
++    })
++}
++
++/// Decodes a raster picture, keeping no more of its pixels than `limit` asks
++/// (see [`kept_size`]).
++pub(crate) fn decode_picture(
++    bytes: &Bytes,
++    limit: u32,
++) -> image::ImageResult<crate::node::RasterImageData> {
++    let image = image::ImageReader::new(Cursor::new(bytes))
++        .with_guessed_format()
++        .expect("IO errors impossible with Cursor")
++        .decode()?;
++    let (width, height) = (image.width(), image.height());
++    // Nor is it where the file kept beside the pixels would take what they
++    // save.
++    let kept = kept_size(width, height, limit).filter(|(w, h)| {
++        (bytes.len() as u64)
++            < (u64::from(width) * u64::from(height) - u64::from(*w) * u64::from(*h)) * 4
++    });
++    let mut data = match kept {
++        Some((w, h)) => {
++            // Shrunk before it's made RGBA, so that isn't done at full size.
++            let small = image.thumbnail_exact(w, h);
++            drop(image);
++            crate::node::RasterImageData::new(
++                width,
++                height,
++                Arc::new(small.into_rgba8().into_raw()),
++            )
++        }
++        None => crate::node::RasterImageData::new(
++            width,
++            height,
++            Arc::new(image.into_rgba8().into_raw()),
++        ),
++    };
++    if let Some(kept) = kept {
++        data.pixels = kept;
++        data.source = Some(bytes.clone());
++    }
++    Ok(data)
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/src/node/element.rs b/src/node/element.rs
+index 697ecc7..d742366 100644
+--- a/src/node/element.rs
++++ b/src/node/element.rs
+@@ -935,6 +935,11 @@ pub struct RasterImageData {
+     pub height: u32,
+     /// The raw image data in RGBA8 format
+     pub data: Blob<u8>,
++    /// How many pixels `data` holds, across and down: fewer than the
++    /// picture's own size where it was shrunk as it was decoded.
++    pub pixels: (u32, u32),
++    /// The file of a shrunk picture, to decode it again for a wider view.
++    pub source: Option<blitz_traits::net::Bytes>,
+ }
+ impl RasterImageData {
+     pub fn new(width: u32, height: u32, data: Arc<Vec<u8>>) -> Self {
+@@ -942,6 +947,8 @@ impl RasterImageData {
+             width,
+             height,
+             data: Blob::new(data),
++            pixels: (width, height),
++            source: None,
+         }
+     }
+ }
+diff --git a/src/util.rs b/src/util.rs
+index e0d5f39..5bf8304 100644
+--- a/src/util.rs
++++ b/src/util.rs
+@@ -271,7 +271,7 @@ fn svg_image_kind(image: &crate::node::ImageData) -> Option<usvg::ImageKind> {
+ #[cfg(feature = "svg")]
+ fn encode_png(image: &crate::node::RasterImageData) -> Option<Vec<u8>> {
+     let mut png = Vec::new();
+-    let mut encoder = png::Encoder::new(&mut png, image.width, image.height);
++    let mut encoder = png::Encoder::new(&mut png, image.pixels.0, image.pixels.1);
+     encoder.set_color(png::ColorType::Rgba);
+     encoder.set_depth(png::BitDepth::Eight);
+     encoder.set_compression(png::Compression::Fastest);

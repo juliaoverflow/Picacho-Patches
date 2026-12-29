@@ -643,6 +643,13 @@ impl ElementCx<'_, '_> {
             y: y.translate,
         });
         let tile_rect = Rect::new(0.0, 0.0, x.rect_len, y.rect_len);
+        // A picture the page also shows as an image may hold fewer pixels.
+        let held = (image_data.pixels != (image_data.width, image_data.height)).then(|| {
+            Affine::scale_non_uniform(
+                image_width / f64::from(image_data.pixels.0),
+                image_height / f64::from(image_data.pixels.1),
+            )
+        });
 
         for hc in 0..y.count {
             for wc in 0..x.count {
@@ -657,7 +664,7 @@ impl ElementCx<'_, '_> {
                     peniko::Fill::NonZero,
                     transform,
                     to_peniko_image(image_data, quality).as_ref(),
-                    None,
+                    held,
                     &tile_rect,
                     AntiAliasing::Enabled,
                 );

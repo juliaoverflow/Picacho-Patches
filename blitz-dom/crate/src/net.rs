@@ -3,7 +3,11 @@ use selectors::context::QuirksMode;
 use std::sync::atomic::Ordering as Ao;
 use std::{
     io::Cursor,
-    sync::{Arc, Mutex, atomic::AtomicUsize, mpsc::Sender},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, AtomicUsize},
+        mpsc::Sender,
+    },
 };
 use style::{
     font_face::{FontFaceSourceFormat, FontFaceSourceFormatKeyword, Source, SourceList},
@@ -47,7 +51,7 @@ pub(crate) fn stylesheet_request(mut request: Request) -> Request {
 
 #[derive(Clone, Debug)]
 pub enum Resource {
-    Image(ImageType, u32, u32, Arc<Vec<u8>>),
+    Image(ImageType, crate::node::RasterImageData),
     #[cfg(feature = "svg")]
     Svg(ImageType, crate::node::SvgImageData),
     Css(DocumentStyleSheet),
@@ -571,10 +575,22 @@ pub struct ImageHandler {
     /// The document's font context, which SVG text uses
     #[cfg_attr(not(feature = "svg"), allow(dead_code))]
     font_ctx: Arc<Mutex<FontContext>>,
+    /// See [`BaseDocument::set_picture_limit`](crate::BaseDocument::set_picture_limit),
+    /// read as the picture is decoded.
+    limit: Arc<AtomicU32>,
 }
 impl ImageHandler {
     pub fn new(kind: ImageType, font_ctx: Arc<Mutex<FontContext>>) -> Self {
-        Self { kind, font_ctx }
+        Self {
+            kind,
+            font_ctx,
+            limit: Arc::default(),
+        }
+    }
+
+    pub(crate) fn with_limit(mut self, limit: Arc<AtomicU32>) -> Self {
+        self.limit = limit;
+        self
     }
 }
 
@@ -591,22 +607,14 @@ impl NetHandler for ResourceHandler<ImageHandler> {
 
 impl ImageHandler {
     fn parse(&self, bytes: Bytes) -> Result<Resource, String> {
-        let image_err = match image::ImageReader::new(Cursor::new(&bytes))
-            .with_guessed_format()
-            .expect("IO errors impossible with Cursor")
-            .decode()
-        {
-            Ok(image) => {
-                let width = image.width();
-                let height = image.height();
-                let raw_rgba8_data = image.into_rgba8().into_raw();
-                return Ok(Resource::Image(
-                    self.kind,
-                    width,
-                    height,
-                    Arc::new(raw_rgba8_data),
-                ));
-            }
+        // Only a picture in the page is shrunk: a background's size is its
+        // tiles'.
+        let limit = match self.kind {
+            ImageType::Image => self.limit.load(Ao::Relaxed),
+            _ => 0,
+        };
+        let image_err = match decode_picture(&bytes, limit) {
+            Ok(image) => return Ok(Resource::Image(self.kind, image)),
             Err(e) => e.to_string(),
         };
 
@@ -626,6 +634,66 @@ impl ImageHandler {
             bytes.len()
         ))
     }
+}
+
+/// The size to keep the pixels of a `width` × `height` picture at, when no
+/// more than `limit` of them across are ever shown (0: all are). `None` to
+/// keep them all.
+///
+/// A picture wider than it is shown is made as narrow as that, but not so low
+/// that one cropped into a tall box (`object-fit: cover`) is stretched far.
+pub(crate) fn kept_size(width: u32, height: u32, limit: u32) -> Option<(u32, u32)> {
+    if limit == 0 || width == 0 || height == 0 {
+        return None;
+    }
+    let factor =
+        (f64::from(limit) / f64::from(width)).max(f64::from(limit) / 2.0 / f64::from(height));
+    // A little over isn't worth resampling.
+    (factor < 0.75).then(|| {
+        let side = |n: u32| (f64::from(n) * factor).round().max(1.0) as u32;
+        (side(width), side(height))
+    })
+}
+
+/// Decodes a raster picture, keeping no more of its pixels than `limit` asks
+/// (see [`kept_size`]).
+pub(crate) fn decode_picture(
+    bytes: &Bytes,
+    limit: u32,
+) -> image::ImageResult<crate::node::RasterImageData> {
+    let image = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .expect("IO errors impossible with Cursor")
+        .decode()?;
+    let (width, height) = (image.width(), image.height());
+    // Nor is it where the file kept beside the pixels would take what they
+    // save.
+    let kept = kept_size(width, height, limit).filter(|(w, h)| {
+        (bytes.len() as u64)
+            < (u64::from(width) * u64::from(height) - u64::from(*w) * u64::from(*h)) * 4
+    });
+    let mut data = match kept {
+        Some((w, h)) => {
+            // Shrunk before it's made RGBA, so that isn't done at full size.
+            let small = image.thumbnail_exact(w, h);
+            drop(image);
+            crate::node::RasterImageData::new(
+                width,
+                height,
+                Arc::new(small.into_rgba8().into_raw()),
+            )
+        }
+        None => crate::node::RasterImageData::new(
+            width,
+            height,
+            Arc::new(image.into_rgba8().into_raw()),
+        ),
+    };
+    if let Some(kept) = kept {
+        data.pixels = kept;
+        data.source = Some(bytes.clone());
+    }
+    Ok(data)
 }
 
 #[cfg(test)]
