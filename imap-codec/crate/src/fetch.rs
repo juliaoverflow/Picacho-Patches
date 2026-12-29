@@ -18,7 +18,7 @@ use nom::{
 use crate::extensions::condstore_qresync::mod_sequence_value;
 use crate::{
     body::body,
-    core::{astring, nil, nstring, number, nz_number},
+    core::{MAX_FETCH_ITEMS, MAX_NAMES, astring, bounded_list1, nil, nstring, number, nz_number},
     datetime::date_time,
     decode::IMAPResult,
     envelope::envelope,
@@ -132,7 +132,10 @@ pub(crate) fn msg_att(input: &[u8]) -> IMAPResult<&[u8], Vec1<MessageDataItem>> 
     delimited(
         tag(b"("),
         map(
-            separated_list1(sp, alt((msg_att_dynamic, msg_att_static, msg_att_extension))),
+            bounded_list1(
+                MAX_FETCH_ITEMS,
+                alt((msg_att_dynamic, msg_att_static, msg_att_extension)),
+            ),
             Vec1::unvalidated,
         ),
         tag(b")"),
@@ -156,7 +159,11 @@ pub(crate) fn msg_att_dynamic(input: &[u8]) -> IMAPResult<&[u8], MessageDataItem
     let flags = map(
         preceded(
             tag_no_case(b"FLAGS "),
-            delimited(char('('), opt(separated_list1(sp, flag_fetch)), char(')')),
+            delimited(
+                char('('),
+                opt(bounded_list1(MAX_NAMES, flag_fetch)),
+                char(')'),
+            ),
         ),
         |flags| MessageDataItem::Flags(flags.unwrap_or_default()),
     );
@@ -653,5 +660,41 @@ mod tests {
             items.as_ref()[0],
             MessageDataItem::Binary { origin: None, .. }
         ));
+    }
+    #[test]
+    fn test_lists_in_fetch_are_bounded() {
+        let att = |count: usize, item: &str, open: &str, close: &str| {
+            let text = format!("{open}{}{close}x", vec![item; count].join(" "));
+            msg_att(text.as_bytes()).is_ok()
+        };
+        for (most, item, open, close) in [
+            (MAX_FETCH_ITEMS, "UID 1", "(", ")"),
+            (MAX_NAMES, "a", "(FLAGS (", "))"),
+            (MAX_NAMES, "a", "(X-GM-LABELS (", "))"),
+            (1_000, "/a", "(ANNOTATION (", "))"),
+            (100, "a b", "(ANNOTATION (/a (", ")))"),
+        ] {
+            assert!(att(most, item, open, close), "{open}");
+            assert!(!att(most + 1, item, open, close), "{open}");
+        }
+    }
+
+    #[test]
+    fn test_lists_of_names_are_bounded() {
+        use crate::{decode::Decoder, ResponseCodec};
+
+        let names = |count: usize| vec!["a"; count].join(" ");
+        for (open, close) in [
+            ("* FLAGS (", ")"),
+            ("* CAPABILITY ", ""),
+            ("* OK [PERMANENTFLAGS (", ")] ok"),
+        ] {
+            let decodes = |count| {
+                let line = format!("{open}{}{close}\r\n", names(count));
+                ResponseCodec::default().decode(line.as_bytes()).is_ok()
+            };
+            assert!(decodes(MAX_NAMES), "{open}");
+            assert!(!decodes(MAX_NAMES + 1), "{open}");
+        }
     }
 }

@@ -1,0 +1,280 @@
+Lists in a server's answer are held to numbers no real one passes
+
+diff --git a/src/core.rs b/src/core.rs
+index 872186c..f528ad2 100644
+--- a/src/core.rs
++++ b/src/core.rs
+@@ -5,6 +5,7 @@ use core::{num::NonZeroU32, str::from_utf8};
+ use abnf_core::streaming::crlf;
+ #[cfg(feature = "quirk_crlf_relaxed")]
+ use abnf_core::streaming::crlf_relaxed as crlf;
++use abnf_core::streaming::sp;
+ use abnf_core::{is_alpha, is_digit, streaming::dquote};
+ use base64::{Engine, engine::general_purpose::STANDARD as _base64};
+ use imap_types::{
+@@ -24,7 +25,7 @@ use nom::{
+     bytes::streaming::{escaped, tag, tag_no_case, take, take_while, take_while_m_n, take_while1},
+     character::streaming::{char, digit1, one_of},
+     combinator::{map, map_res, opt, recognize},
+-    sequence::{delimited, terminated, tuple},
++    sequence::{delimited, preceded, terminated, tuple},
+ };
+ 
+ use crate::decode::{IMAPErrorKind, IMAPParseError, IMAPResult};
+@@ -320,6 +321,35 @@ pub fn fuzz_tag_imap(input: &[u8]) -> IResult<&[u8], Tag> {
+     }
+ }
+ 
++/// The most items one FETCH answer has: a real one has fewer than twenty.
++pub(crate) const MAX_FETCH_ITEMS: usize = 128;
++/// The most flags, labels or capabilities in one list.
++pub(crate) const MAX_NAMES: usize = 10_000;
++
++/// `item *(SP item)`, of no more than `most` items: with more the list isn't
++/// read. Each item takes far more memory than the few octets it is on the
++/// wire, so the size of a response alone doesn't bound what it costs.
++pub(crate) fn bounded_list1<'a, O>(
++    most: usize,
++    mut item: impl FnMut(&'a [u8]) -> IMAPResult<&'a [u8], O>,
++) -> impl FnMut(&'a [u8]) -> IMAPResult<&'a [u8], Vec<O>> {
++    move |input| {
++        let (mut input, first) = item(input)?;
++        let mut items = alloc::vec![first];
++        while items.len() < most {
++            match preceded(sp, &mut item)(input) {
++                Ok((rest, next)) => {
++                    items.push(next);
++                    input = rest;
++                }
++                Err(nom::Err::Error(_)) => break,
++                Err(error) => return Err(error),
++            }
++        }
++        Ok((input, items))
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use std::println;
+diff --git a/src/extensions/annotate.rs b/src/extensions/annotate.rs
+index 0fdf44d..b5c963c 100644
+--- a/src/extensions/annotate.rs
++++ b/src/extensions/annotate.rs
+@@ -13,17 +13,20 @@ use nom::{
+     bytes::streaming::tag_no_case,
+     character::streaming::char,
+     combinator::{map, opt},
+-    multi::separated_list1,
+     sequence::{delimited, preceded, separated_pair, tuple},
+ };
+ 
+ use crate::{
+-    core::{astring, nstring},
++    core::{astring, bounded_list1, nstring},
+     decode::IMAPResult,
+     encode::{EncodeContext, EncodeIntoContext, utils::join_serializable},
+     extensions::binary::literal8,
+ };
+ 
++/// The most entries of one message, and values of one entry.
++const MAX_ENTRIES: usize = 1_000;
++const MAX_ATTRIBUTES: usize = 100;
++
+ /// ```abnf
+ /// fetch-annotation-resp = "ANNOTATION" SP "(" entry-att *(SP entry-att) ")"
+ /// entry-att             = entry [SP "(" att-value *(SP att-value) ")"]
+@@ -44,7 +47,11 @@ pub(crate) fn annotation_msg_att(input: &[u8]) -> IMAPResult<&[u8], MessageDataI
+             astring,
+             opt(preceded(
+                 sp,
+-                delimited(char('('), separated_list1(sp, att_value), char(')')),
++                delimited(
++                    char('('),
++                    bounded_list1(MAX_ATTRIBUTES, att_value),
++                    char(')'),
++                ),
+             )),
+         )),
+         |(entry, values)| AnnotationEntry {
+@@ -56,7 +63,7 @@ pub(crate) fn annotation_msg_att(input: &[u8]) -> IMAPResult<&[u8], MessageDataI
+     map(
+         preceded(
+             tag_no_case(b"ANNOTATION "),
+-            delimited(char('('), separated_list1(sp, entry_att), char(')')),
++            delimited(char('('), bounded_list1(MAX_ENTRIES, entry_att), char(')')),
+         ),
+         |entries| MessageDataItem::Annotation(Vec1::unvalidated(entries)),
+     )(input)
+diff --git a/src/extensions/gmail.rs b/src/extensions/gmail.rs
+index e269fca..cf6262c 100644
+--- a/src/extensions/gmail.rs
++++ b/src/extensions/gmail.rs
+@@ -37,7 +37,11 @@ pub(crate) fn gmail_msg_att(input: &[u8]) -> IMAPResult<&[u8], MessageDataItem>
+         map(
+             preceded(
+                 tag_no_case(b"X-GM-LABELS "),
+-                delimited(char('('), opt(separated_list1(sp, gmail_label)), char(')')),
++                delimited(
++                    char('('),
++                    opt(bounded_list1(MAX_NAMES, gmail_label)),
++                    char(')'),
++                ),
+             ),
+             |labels| MessageDataItem::GmailLabels(labels.unwrap_or_default()),
+         ),
+diff --git a/src/fetch.rs b/src/fetch.rs
+index a0e829b..faa2d9e 100644
+--- a/src/fetch.rs
++++ b/src/fetch.rs
+@@ -18,7 +18,7 @@ use nom::{
+ use crate::extensions::condstore_qresync::mod_sequence_value;
+ use crate::{
+     body::body,
+-    core::{astring, nil, nstring, number, nz_number},
++    core::{MAX_FETCH_ITEMS, MAX_NAMES, astring, bounded_list1, nil, nstring, number, nz_number},
+     datetime::date_time,
+     decode::IMAPResult,
+     envelope::envelope,
+@@ -132,7 +132,10 @@ pub(crate) fn msg_att(input: &[u8]) -> IMAPResult<&[u8], Vec1<MessageDataItem>>
+     delimited(
+         tag(b"("),
+         map(
+-            separated_list1(sp, alt((msg_att_dynamic, msg_att_static, msg_att_extension))),
++            bounded_list1(
++                MAX_FETCH_ITEMS,
++                alt((msg_att_dynamic, msg_att_static, msg_att_extension)),
++            ),
+             Vec1::unvalidated,
+         ),
+         tag(b")"),
+@@ -156,7 +159,11 @@ pub(crate) fn msg_att_dynamic(input: &[u8]) -> IMAPResult<&[u8], MessageDataItem
+     let flags = map(
+         preceded(
+             tag_no_case(b"FLAGS "),
+-            delimited(char('('), opt(separated_list1(sp, flag_fetch)), char(')')),
++            delimited(
++                char('('),
++                opt(bounded_list1(MAX_NAMES, flag_fetch)),
++                char(')'),
++            ),
+         ),
+         |flags| MessageDataItem::Flags(flags.unwrap_or_default()),
+     );
+@@ -654,4 +661,40 @@ mod tests {
+             MessageDataItem::Binary { origin: None, .. }
+         ));
+     }
++    #[test]
++    fn test_lists_in_fetch_are_bounded() {
++        let att = |count: usize, item: &str, open: &str, close: &str| {
++            let text = format!("{open}{}{close}x", vec![item; count].join(" "));
++            msg_att(text.as_bytes()).is_ok()
++        };
++        for (most, item, open, close) in [
++            (MAX_FETCH_ITEMS, "UID 1", "(", ")"),
++            (MAX_NAMES, "a", "(FLAGS (", "))"),
++            (MAX_NAMES, "a", "(X-GM-LABELS (", "))"),
++            (1_000, "/a", "(ANNOTATION (", "))"),
++            (100, "a b", "(ANNOTATION (/a (", ")))"),
++        ] {
++            assert!(att(most, item, open, close), "{open}");
++            assert!(!att(most + 1, item, open, close), "{open}");
++        }
++    }
++
++    #[test]
++    fn test_lists_of_names_are_bounded() {
++        use crate::{decode::Decoder, ResponseCodec};
++
++        let names = |count: usize| vec!["a"; count].join(" ");
++        for (open, close) in [
++            ("* FLAGS (", ")"),
++            ("* CAPABILITY ", ""),
++            ("* OK [PERMANENTFLAGS (", ")] ok"),
++        ] {
++            let decodes = |count| {
++                let line = format!("{open}{}{close}\r\n", names(count));
++                ResponseCodec::default().decode(line.as_bytes()).is_ok()
++            };
++            assert!(decodes(MAX_NAMES), "{open}");
++            assert!(!decodes(MAX_NAMES + 1), "{open}");
++        }
++    }
+ }
+diff --git a/src/flag.rs b/src/flag.rs
+index bb9814c..4c2b25a 100644
+--- a/src/flag.rs
++++ b/src/flag.rs
+@@ -6,12 +6,15 @@ use nom::{
+     branch::alt,
+     bytes::streaming::tag,
+     character::streaming::char,
+-    combinator::{map, recognize, value},
+-    multi::{separated_list0, separated_list1},
++    combinator::{map, opt, recognize, value},
++    multi::separated_list1,
+     sequence::{delimited, preceded, tuple},
+ };
+ 
+-use crate::{core::atom, decode::IMAPResult};
++use crate::{
++    core::{MAX_NAMES, atom, bounded_list1},
++    decode::IMAPResult,
++};
+ 
+ /// ```abnf
+ /// flag = "\Answered" /
+@@ -54,7 +57,10 @@ pub(crate) fn flag(input: &[u8]) -> IMAPResult<&[u8], Flag> {
+ 
+ /// `flag-list = "(" [flag *(SP flag)] ")"`
+ pub(crate) fn flag_list(input: &[u8]) -> IMAPResult<&[u8], Vec<Flag>> {
+-    delimited(tag(b"("), separated_list0(sp, flag), tag(b")"))(input)
++    map(
++        delimited(tag(b"("), opt(bounded_list1(MAX_NAMES, flag)), tag(b")")),
++        Option::unwrap_or_default,
++    )(input)
+ }
+ 
+ /// `flag-fetch = flag / "\Recent"`
+diff --git a/src/response.rs b/src/response.rs
+index 366b4df..4213261 100644
+--- a/src/response.rs
++++ b/src/response.rs
+@@ -27,7 +27,7 @@ use crate::extensions::id::id_response;
+ #[cfg(feature = "ext_metadata")]
+ use crate::extensions::metadata::metadata_code;
+ use crate::{
+-    core::{atom, charset, nz_number, tag_imap, text},
++    core::{MAX_NAMES, atom, bounded_list1, charset, nz_number, tag_imap, text},
+     decode::IMAPResult,
+     extensions::{
+         enable::enable_data,
+@@ -172,7 +172,7 @@ pub(crate) fn resp_text_code(input: &[u8]) -> IMAPResult<&[u8], Code> {
+                 tag_no_case(b"PERMANENTFLAGS "),
+                 delimited(
+                     tag(b"("),
+-                    map(opt(separated_list1(sp, flag_perm)), |maybe_flags| {
++                    map(opt(bounded_list1(MAX_NAMES, flag_perm)), |maybe_flags| {
+                         maybe_flags.unwrap_or_default()
+                     }),
+                     tag(b")"),
+@@ -224,10 +224,16 @@ pub(crate) fn resp_text_code(input: &[u8]) -> IMAPResult<&[u8], Code> {
+ pub(crate) fn capability_data(input: &[u8]) -> IMAPResult<&[u8], Vec1<Capability>> {
+     map(
+         #[cfg(not(feature = "quirk_trailing_space_capability"))]
+-        preceded(tag_no_case("CAPABILITY "), separated_list1(sp, capability)),
++        preceded(
++            tag_no_case("CAPABILITY "),
++            bounded_list1(MAX_NAMES, capability),
++        ),
+         #[cfg(feature = "quirk_trailing_space_capability")]
+         terminated(
+-            preceded(tag_no_case("CAPABILITY "), separated_list1(sp, capability)),
++            preceded(
++                tag_no_case("CAPABILITY "),
++                bounded_list1(MAX_NAMES, capability),
++            ),
+             opt(sp),
+         ),
+         Vec1::unvalidated,

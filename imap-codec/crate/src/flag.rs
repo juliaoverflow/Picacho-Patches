@@ -6,12 +6,15 @@ use nom::{
     branch::alt,
     bytes::streaming::tag,
     character::streaming::char,
-    combinator::{map, recognize, value},
-    multi::{separated_list0, separated_list1},
+    combinator::{map, opt, recognize, value},
+    multi::separated_list1,
     sequence::{delimited, preceded, tuple},
 };
 
-use crate::{core::atom, decode::IMAPResult};
+use crate::{
+    core::{MAX_NAMES, atom, bounded_list1},
+    decode::IMAPResult,
+};
 
 /// ```abnf
 /// flag = "\Answered" /
@@ -54,7 +57,10 @@ pub(crate) fn flag(input: &[u8]) -> IMAPResult<&[u8], Flag> {
 
 /// `flag-list = "(" [flag *(SP flag)] ")"`
 pub(crate) fn flag_list(input: &[u8]) -> IMAPResult<&[u8], Vec<Flag>> {
-    delimited(tag(b"("), separated_list0(sp, flag), tag(b")"))(input)
+    map(
+        delimited(tag(b"("), opt(bounded_list1(MAX_NAMES, flag)), tag(b")")),
+        Option::unwrap_or_default,
+    )(input)
 }
 
 /// `flag-fetch = flag / "\Recent"`

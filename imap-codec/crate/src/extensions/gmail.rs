@@ -37,7 +37,11 @@ pub(crate) fn gmail_msg_att(input: &[u8]) -> IMAPResult<&[u8], MessageDataItem> 
         map(
             preceded(
                 tag_no_case(b"X-GM-LABELS "),
-                delimited(char('('), opt(separated_list1(sp, gmail_label)), char(')')),
+                delimited(
+                    char('('),
+                    opt(bounded_list1(MAX_NAMES, gmail_label)),
+                    char(')'),
+                ),
             ),
             |labels| MessageDataItem::GmailLabels(labels.unwrap_or_default()),
         ),

@@ -27,7 +27,7 @@ use crate::extensions::id::id_response;
 #[cfg(feature = "ext_metadata")]
 use crate::extensions::metadata::metadata_code;
 use crate::{
-    core::{atom, charset, nz_number, tag_imap, text},
+    core::{MAX_NAMES, atom, bounded_list1, charset, nz_number, tag_imap, text},
     decode::IMAPResult,
     extensions::{
         enable::enable_data,
@@ -172,7 +172,7 @@ pub(crate) fn resp_text_code(input: &[u8]) -> IMAPResult<&[u8], Code> {
                 tag_no_case(b"PERMANENTFLAGS "),
                 delimited(
                     tag(b"("),
-                    map(opt(separated_list1(sp, flag_perm)), |maybe_flags| {
+                    map(opt(bounded_list1(MAX_NAMES, flag_perm)), |maybe_flags| {
                         maybe_flags.unwrap_or_default()
                     }),
                     tag(b")"),
@@ -224,10 +224,16 @@ pub(crate) fn resp_text_code(input: &[u8]) -> IMAPResult<&[u8], Code> {
 pub(crate) fn capability_data(input: &[u8]) -> IMAPResult<&[u8], Vec1<Capability>> {
     map(
         #[cfg(not(feature = "quirk_trailing_space_capability"))]
-        preceded(tag_no_case("CAPABILITY "), separated_list1(sp, capability)),
+        preceded(
+            tag_no_case("CAPABILITY "),
+            bounded_list1(MAX_NAMES, capability),
+        ),
         #[cfg(feature = "quirk_trailing_space_capability")]
         terminated(
-            preceded(tag_no_case("CAPABILITY "), separated_list1(sp, capability)),
+            preceded(
+                tag_no_case("CAPABILITY "),
+                bounded_list1(MAX_NAMES, capability),
+            ),
             opt(sp),
         ),
         Vec1::unvalidated,

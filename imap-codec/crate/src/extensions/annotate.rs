@@ -13,16 +13,19 @@ use nom::{
     bytes::streaming::tag_no_case,
     character::streaming::char,
     combinator::{map, opt},
-    multi::separated_list1,
     sequence::{delimited, preceded, separated_pair, tuple},
 };
 
 use crate::{
-    core::{astring, nstring},
+    core::{astring, bounded_list1, nstring},
     decode::IMAPResult,
     encode::{EncodeContext, EncodeIntoContext, utils::join_serializable},
     extensions::binary::literal8,
 };
+
+/// The most entries of one message, and values of one entry.
+const MAX_ENTRIES: usize = 1_000;
+const MAX_ATTRIBUTES: usize = 100;
 
 /// ```abnf
 /// fetch-annotation-resp = "ANNOTATION" SP "(" entry-att *(SP entry-att) ")"
@@ -44,7 +47,11 @@ pub(crate) fn annotation_msg_att(input: &[u8]) -> IMAPResult<&[u8], MessageDataI
             astring,
             opt(preceded(
                 sp,
-                delimited(char('('), separated_list1(sp, att_value), char(')')),
+                delimited(
+                    char('('),
+                    bounded_list1(MAX_ATTRIBUTES, att_value),
+                    char(')'),
+                ),
             )),
         )),
         |(entry, values)| AnnotationEntry {
@@ -56,7 +63,7 @@ pub(crate) fn annotation_msg_att(input: &[u8]) -> IMAPResult<&[u8], MessageDataI
     map(
         preceded(
             tag_no_case(b"ANNOTATION "),
-            delimited(char('('), separated_list1(sp, entry_att), char(')')),
+            delimited(char('('), bounded_list1(MAX_ENTRIES, entry_att), char(')')),
         ),
         |entries| MessageDataItem::Annotation(Vec1::unvalidated(entries)),
     )(input)

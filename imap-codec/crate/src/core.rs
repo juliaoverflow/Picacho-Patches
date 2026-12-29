@@ -5,6 +5,7 @@ use core::{num::NonZeroU32, str::from_utf8};
 use abnf_core::streaming::crlf;
 #[cfg(feature = "quirk_crlf_relaxed")]
 use abnf_core::streaming::crlf_relaxed as crlf;
+use abnf_core::streaming::sp;
 use abnf_core::{is_alpha, is_digit, streaming::dquote};
 use base64::{Engine, engine::general_purpose::STANDARD as _base64};
 use imap_types::{
@@ -24,7 +25,7 @@ use nom::{
     bytes::streaming::{escaped, tag, tag_no_case, take, take_while, take_while_m_n, take_while1},
     character::streaming::{char, digit1, one_of},
     combinator::{map, map_res, opt, recognize},
-    sequence::{delimited, terminated, tuple},
+    sequence::{delimited, preceded, terminated, tuple},
 };
 
 use crate::decode::{IMAPErrorKind, IMAPParseError, IMAPResult};
@@ -317,6 +318,35 @@ pub fn fuzz_tag_imap(input: &[u8]) -> IResult<&[u8], Tag> {
                 nom::error::ErrorKind::Verify,
             ))),
         },
+    }
+}
+
+/// The most items one FETCH answer has: a real one has fewer than twenty.
+pub(crate) const MAX_FETCH_ITEMS: usize = 128;
+/// The most flags, labels or capabilities in one list.
+pub(crate) const MAX_NAMES: usize = 10_000;
+
+/// `item *(SP item)`, of no more than `most` items: with more the list isn't
+/// read. Each item takes far more memory than the few octets it is on the
+/// wire, so the size of a response alone doesn't bound what it costs.
+pub(crate) fn bounded_list1<'a, O>(
+    most: usize,
+    mut item: impl FnMut(&'a [u8]) -> IMAPResult<&'a [u8], O>,
+) -> impl FnMut(&'a [u8]) -> IMAPResult<&'a [u8], Vec<O>> {
+    move |input| {
+        let (mut input, first) = item(input)?;
+        let mut items = alloc::vec![first];
+        while items.len() < most {
+            match preceded(sp, &mut item)(input) {
+                Ok((rest, next)) => {
+                    items.push(next);
+                    input = rest;
+                }
+                Err(nom::Err::Error(_)) => break,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok((input, items))
     }
 }
 
