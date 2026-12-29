@@ -1,9 +1,18 @@
 Pictures are kept no larger than they can be shown
 
 diff --git a/src/document.rs b/src/document.rs
-index 8b36639..0ba2158 100644
+index 8b36639..67b28db 100644
 --- a/src/document.rs
 +++ b/src/document.rs
+@@ -8,7 +8,7 @@ use crate::net::{
+     StylesheetLoader,
+ };
+ use crate::node::scrollbar::ScrollbarFade;
+-use crate::node::{ImageData, NodeFlags, RasterImageData, SpecialElementData, Status, TextBrush};
++use crate::node::{ImageData, NodeFlags, SpecialElementData, Status, TextBrush};
+ use crate::scrolling::{ScrollAnimationState, ScrollTarget};
+ use crate::selection::TextSelection;
+ use crate::stylo::{BlitzNode, UserAgentStylesheet, init_stylo_prefs};
 @@ -434,6 +434,8 @@ pub struct BaseDocument {
      /// Tracks in-flight image requests. When an image is being fetched, additional
      /// requests for the same URL are queued here instead of starting new fetches.
