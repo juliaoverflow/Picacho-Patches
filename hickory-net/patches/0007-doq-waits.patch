@@ -1,0 +1,51 @@
+A silent DoQ server is tried again within two minutes
+
+diff --git a/src/quic/servers.rs b/src/quic/servers.rs
+index 080a7ca..1d7ea15 100644
+--- a/src/quic/servers.rs
++++ b/src/quic/servers.rs
+@@ -12,10 +12,11 @@ use std::{
+ 
+ /// How long a server that didn't answer is left alone, doubled each time it doesn't again.
+ ///
+-/// The RFC's hour would have one lost handshake end every lookup for as long where nothing else
+-/// may be asked, so it's what this grows to.
++/// Far short of the RFC's hour: where nothing else may be asked, no name is looked up while a
++/// server is left alone, though the network may work again. A handshake every two minutes is
++/// little to ask of a server that stays silent.
+ const FIRST_WAIT: Duration = Duration::from_secs(30);
+-const LONGEST_WAIT: Duration = Duration::from_secs(3600);
++const LONGEST_WAIT: Duration = Duration::from_secs(120);
+ 
+ /// A server that answered this lately supports DoQ: when it can't be reached, the network is why.
+ const SUPPORTED_FOR: Duration = Duration::from_secs(3600);
+@@ -179,6 +180,29 @@ impl Drop for Attempt {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn a_server_is_soon_tried_again_after_a_long_outage() {
++        let mut now = Instant::now();
++        let mut server = Known {
++            server: Server {
++                at: SocketAddr::from(([192, 0, 2, 1], 853)),
++                name: Arc::from("dns.example"),
++                from: None,
++            },
++            answered: None,
++            unanswered: None,
++            idled_out: IDLE_TIMEOUT,
++        };
++        // Three hours with a lookup every ten seconds, none answered.
++        for _ in 0..1080 {
++            if !server.is_left_alone(now) {
++                server.failed(now);
++            }
++            now += Duration::from_secs(10);
++        }
++        assert!(!server.is_left_alone(now + Duration::from_secs(120)));
++    }
++
+     #[test]
+     fn a_silent_server_is_left_alone_ever_longer() {
+         let mut now = Instant::now();

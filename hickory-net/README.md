@@ -65,8 +65,9 @@ hickory-resolver connects again and sends it there.
 ### 0006 DoQ servers
 
 - A server that timed out, refused or failed the handshake isn't tried again
-  for 30 seconds, doubled each time up to an hour (RFC 9250 §5.2 suggests an
-  hour, which one lost handshake would cost where nothing else may be asked).
+  for 30 seconds, doubled each time up to two minutes (RFC 9250 §5.2 suggests
+  an hour, for which no name would be looked up where nothing else may be
+  asked, long after an outage).
   It's remembered by its address, name and this computer's own address, and
   not at all if it answered within the last hour.
   `quic::forget_servers` has them all tried again.
@@ -74,6 +75,12 @@ hickory-resolver connects again and sends it there.
   again (§4.4). quinn doesn't tell the server's timeout, so it's taken for the
   30 seconds offered until a connection is found closed sooner.
 - A response with `edns-tcp-keepalive` is a protocol error (§5.5.2).
+
+### 0007 DoQ waits
+
+The longest a silent server of 0006 is left alone is two minutes, not an hour:
+after an outage of over an hour, a chosen service's lookups stayed off for up
+to another hour.
 
 Remove a patch when Picacho moves to an upstream release that does the same.
 
