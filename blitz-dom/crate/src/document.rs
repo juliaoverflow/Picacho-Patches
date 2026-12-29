@@ -1889,7 +1889,9 @@ impl BaseDocument {
             let Some(source) = &held.source else {
                 continue;
             };
-            let wanted = crate::net::kept_size(held.width, held.height, limit)
+            // As `decode_picture` would keep it, or one kept whole after all
+            // would be decoded again at every call.
+            let wanted = crate::net::kept_of_file(held.width, held.height, limit, source.len())
                 .map_or(held.width, |(width, _)| width);
             let have = held.pixels.0;
             if wanted <= have && u64::from(have) * 2 <= u64::from(wanted) * 3 {

@@ -1,7 +1,7 @@
 Pictures are kept no larger than they can be shown
 
 diff --git a/src/document.rs b/src/document.rs
-index 8b36639..67b28db 100644
+index 8b36639..d78218a 100644
 --- a/src/document.rs
 +++ b/src/document.rs
 @@ -8,7 +8,7 @@ use crate::net::{
@@ -52,7 +52,7 @@ index 8b36639..67b28db 100644
                  self.apply_loaded_image(&res.request_url, res.request_id, image);
              }
              #[cfg(feature = "svg")]
-@@ -1867,6 +1871,63 @@ impl BaseDocument {
+@@ -1867,6 +1871,65 @@ impl BaseDocument {
          }
      }
  
@@ -74,7 +74,9 @@ index 8b36639..67b28db 100644
 +            let Some(source) = &held.source else {
 +                continue;
 +            };
-+            let wanted = crate::net::kept_size(held.width, held.height, limit)
++            // As `decode_picture` would keep it, or one kept whole after all
++            // would be decoded again at every call.
++            let wanted = crate::net::kept_of_file(held.width, held.height, limit, source.len())
 +                .map_or(held.width, |(width, _)| width);
 +            let have = held.pixels.0;
 +            if wanted <= have && u64::from(have) * 2 <= u64::from(wanted) * 3 {
@@ -117,7 +119,7 @@ index 8b36639..67b28db 100644
      /// (`<img>` elements, `background-image` layers and `mask-image` layers).
      fn apply_loaded_image(&mut self, request_url: &str, request_id: usize, image: ImageData) {
 diff --git a/src/net.rs b/src/net.rs
-index 2c36681..dca9fe3 100644
+index 2c36681..5b8852b 100644
 --- a/src/net.rs
 +++ b/src/net.rs
 @@ -3,7 +3,11 @@ use selectors::context::QuirksMode;
@@ -197,7 +199,7 @@ index 2c36681..dca9fe3 100644
              Err(e) => e.to_string(),
          };
  
-@@ -628,6 +636,89 @@ impl ImageHandler {
+@@ -628,6 +636,92 @@ impl ImageHandler {
      }
  }
  
@@ -220,8 +222,16 @@ index 2c36681..dca9fe3 100644
 +    })
 +}
 +
++/// [`kept_size`], unless the file of `file` octets kept beside the pixels
++/// would take what shrinking saves.
++pub(crate) fn kept_of_file(width: u32, height: u32, limit: u32, file: usize) -> Option<(u32, u32)> {
++    kept_size(width, height, limit).filter(|(w, h)| {
++        (file as u64) < (u64::from(width) * u64::from(height) - u64::from(*w) * u64::from(*h)) * 4
++    })
++}
++
 +/// Decodes a raster picture, keeping no more of its pixels than `limit` asks
-+/// (see [`kept_size`]).
++/// (see [`kept_of_file`]).
 +pub(crate) fn decode_picture(
 +    bytes: &Bytes,
 +    limit: u32,
@@ -231,12 +241,7 @@ index 2c36681..dca9fe3 100644
 +        .expect("IO errors impossible with Cursor")
 +        .decode()?;
 +    let (width, height) = (image.width(), image.height());
-+    // Nor is it where the file kept beside the pixels would take what they
-+    // save.
-+    let kept = kept_size(width, height, limit).filter(|(w, h)| {
-+        (bytes.len() as u64)
-+            < (u64::from(width) * u64::from(height) - u64::from(*w) * u64::from(*h)) * 4
-+    });
++    let kept = kept_of_file(width, height, limit, bytes.len());
 +    let mut data = match kept {
 +        Some((w, h)) => {
 +            crate::node::RasterImageData::new(width, height, Arc::new(shrink(image, w, h)))

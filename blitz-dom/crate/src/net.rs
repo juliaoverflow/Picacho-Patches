@@ -655,8 +655,16 @@ pub(crate) fn kept_size(width: u32, height: u32, limit: u32) -> Option<(u32, u32
     })
 }
 
+/// [`kept_size`], unless the file of `file` octets kept beside the pixels
+/// would take what shrinking saves.
+pub(crate) fn kept_of_file(width: u32, height: u32, limit: u32, file: usize) -> Option<(u32, u32)> {
+    kept_size(width, height, limit).filter(|(w, h)| {
+        (file as u64) < (u64::from(width) * u64::from(height) - u64::from(*w) * u64::from(*h)) * 4
+    })
+}
+
 /// Decodes a raster picture, keeping no more of its pixels than `limit` asks
-/// (see [`kept_size`]).
+/// (see [`kept_of_file`]).
 pub(crate) fn decode_picture(
     bytes: &Bytes,
     limit: u32,
@@ -666,12 +674,7 @@ pub(crate) fn decode_picture(
         .expect("IO errors impossible with Cursor")
         .decode()?;
     let (width, height) = (image.width(), image.height());
-    // Nor is it where the file kept beside the pixels would take what they
-    // save.
-    let kept = kept_size(width, height, limit).filter(|(w, h)| {
-        (bytes.len() as u64)
-            < (u64::from(width) * u64::from(height) - u64::from(*w) * u64::from(*h)) * 4
-    });
+    let kept = kept_of_file(width, height, limit, bytes.len());
     let mut data = match kept {
         Some((w, h)) => {
             crate::node::RasterImageData::new(width, height, Arc::new(shrink(image, w, h)))
