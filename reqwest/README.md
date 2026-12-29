@@ -156,6 +156,17 @@ OpenSSL to build against):
 cd reqwest/http3-tests && cargo test -- --test-threads=1
 ```
 
+### 0008 A reset SOCKS5 control connection
+
+`src/async_impl/h3_client/socks.rs`. A reset of the proxy's control connection
+was handed to quinn as `ConnectionReset`, which its endpoint skips to poll the
+socket again; where a system reports the reset each time, that spins until the
+connection idles out. It's `UnexpectedEof` now, as when the proxy closes it.
+`cargo test -q --lib --features http3 socks` in `crate/` (with
+`RUSTFLAGS="--cfg reqwest_unstable"`) tests it. Needs 0006.
+
+Remove with 0006.
+
 ## Upgrading
 
 ```sh

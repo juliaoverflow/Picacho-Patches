@@ -1,0 +1,51 @@
+A reset SOCKS5 control connection ends the HTTP/3 socket
+
+diff --git a/src/async_impl/h3_client/socks.rs b/src/async_impl/h3_client/socks.rs
+index 5204f8b..fefb601 100644
+--- a/src/async_impl/h3_client/socks.rs
++++ b/src/async_impl/h3_client/socks.rs
+@@ -281,10 +281,8 @@ impl AsyncUdpSocket for Relayed {
+             let mut said = ReadBuf::new(&mut said);
+             match Pin::new(&mut *control).poll_read(cx, &mut said) {
+                 Poll::Ready(Ok(())) if !said.filled().is_empty() => {}
+-                Poll::Ready(Ok(())) => {
+-                    return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()))
+-                }
+-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
++                // Not `ConnectionReset`, which quinn skips to poll again.
++                Poll::Ready(_) => return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into())),
+                 Poll::Pending => break,
+             }
+         }
+@@ -357,4 +355,31 @@ mod tests {
+         assert_eq!(unwrapped(&[0, 0, 1, 1, 192, 0, 2, 7, 1, 187, 0]), None);
+         assert_eq!(unwrapped(&[0, 0, 0, 9, 192, 0, 2, 7, 1, 187, 0]), None);
+     }
++
++    #[tokio::test]
++    async fn a_reset_control_connection_ends_the_socket() {
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let mut control = TcpStream::connect(listener.local_addr().unwrap())
++            .await
++            .unwrap();
++        let (proxy, _) = listener.accept().await.unwrap();
++        // Closing with something unread resets the connection.
++        control.write_all(b"x").await.unwrap();
++        proxy.peek(&mut [0; 1]).await.unwrap();
++        drop(proxy);
++        let relayed = Relayed {
++            socket: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
++            control: Mutex::new(control),
++            received: Mutex::new(vec![0; 64].into()),
++            header: Vec::new(),
++            peer: "127.0.0.1:1".parse().unwrap(),
++        };
++        let mut buffer = [0; 64];
++        let mut bufs = [IoSliceMut::new(&mut buffer)];
++        let mut meta = [RecvMeta::default()];
++        let error = std::future::poll_fn(|cx| relayed.poll_recv(cx, &mut bufs, &mut meta))
++            .await
++            .unwrap_err();
++        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
++    }
+ }
