@@ -91,6 +91,11 @@ impl Type0 {
             return None;
         }
 
+        // Four bytes a sample, of as little as one bit each.
+        if hayro_syntax::limits::page_over(stride.saturating_mul(size_of::<f32>())) {
+            return None;
+        }
+
         let mut reader = BitReader::new(&decoded);
         let samples = (0..stride)
             .map(|_| reader.read(bits_per_sample).map(|sample| sample as f32))

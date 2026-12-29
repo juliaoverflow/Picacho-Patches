@@ -18,6 +18,37 @@ pub const DEFAULT_MAX_DECODED_STREAM: usize = 256 << 20;
 /// 10,000), larger than an A3 page scanned at 600 dpi.
 pub const DEFAULT_MAX_IMAGE_PIXELS: u64 = 100_000_000;
 
+#[cfg(feature = "std")]
+std::thread_local! {
+    static PAGE_WATCH: core::cell::Cell<Option<fn(usize) -> bool>> =
+        const { core::cell::Cell::new(None) };
+}
+
+/// Sets what this thread asks while it reads and draws a page (`None`:
+/// nothing). The function is given how many more bytes are about to be
+/// taken (0: none) and says whether the page is over: it holds too much, or
+/// is no longer wanted. Once it has said so, it should keep saying so until
+/// the next page, as what was drawn is then incomplete.
+#[cfg(feature = "std")]
+pub fn set_page_watch(watch: Option<fn(usize) -> bool>) {
+    PAGE_WATCH.set(watch);
+}
+
+/// Whether the page being read on this thread is over, taking `more` more
+/// bytes: asked in loops, before decoding and before large allocations. Not
+/// without [`set_page_watch`].
+pub fn page_over(more: usize) -> bool {
+    #[cfg(feature = "std")]
+    {
+        PAGE_WATCH.get().is_some_and(|watch| watch(more))
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        let _ = more;
+        false
+    }
+}
+
 static MAX_DECODED_STREAM: AtomicUsize = AtomicUsize::new(DEFAULT_MAX_DECODED_STREAM);
 static MAX_IMAGE_PIXELS: AtomicU64 = AtomicU64::new(DEFAULT_MAX_IMAGE_PIXELS);
 
@@ -90,6 +121,17 @@ mod tests {
         assert!(image_samples_allowed(10_000, 10_000, 4));
         assert!(!image_samples_allowed(10_000, 10_000, 5));
         assert!(image_samples_allowed(5_000, 5_000, 16));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn a_page_is_watched_on_its_own_thread() {
+        assert!(!page_over(usize::MAX));
+        set_page_watch(Some(|more| more > 10));
+        assert!(page_over(11) && !page_over(10));
+        std::thread::spawn(|| assert!(!page_over(11))).join().unwrap();
+        set_page_watch(None);
+        assert!(!page_over(11));
     }
 
     #[cfg(feature = "images")]

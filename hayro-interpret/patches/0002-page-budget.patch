@@ -1,0 +1,96 @@
+A budget of bytes for a page: limits::set_page_watch and page_over, asked in the loops that keep things and before large allocations.
+
+diff --git a/src/function/type0.rs b/src/function/type0.rs
+index f8658e4..6956fe0 100644
+--- a/src/function/type0.rs
++++ b/src/function/type0.rs
+@@ -91,6 +91,11 @@ impl Type0 {
+             return None;
+         }
+ 
++        // Four bytes a sample, of as little as one bit each.
++        if hayro_syntax::limits::page_over(stride.saturating_mul(size_of::<f32>())) {
++            return None;
++        }
++
+         let mut reader = BitReader::new(&decoded);
+         let samples = (0..stride)
+             .map(|_| reader.read(bits_per_sample).map(|sample| sample as f32))
+diff --git a/src/interpret/mod.rs b/src/interpret/mod.rs
+index 6fa25cd..85a9f98 100644
+--- a/src/interpret/mod.rs
++++ b/src/interpret/mod.rs
+@@ -190,6 +190,12 @@ pub fn interpret<'a>(
+     context.save_state();
+ 
+     while let Some(op) = ops.next() {
++        // What a page keeps grows with every operator: saved states, forms,
++        // pictures, fonts and paths.
++        if hayro_syntax::limits::page_over(0) {
++            break;
++        }
++
+         match op {
+             TypedInstruction::SaveState(_) => context.save_state(),
+             TypedInstruction::StrokeColorDeviceRgb(s) => {
+diff --git a/src/interpret/text.rs b/src/interpret/text.rs
+index 893118f..cf4a131 100644
+--- a/src/interpret/text.rs
++++ b/src/interpret/text.rs
+@@ -38,7 +38,7 @@ pub(crate) fn append_text_string<'a>(
+         || (matches!(font, TextStateFont::Fallback(_)) && bytes.is_ascii());
+ 
+     let mut cur_idx = 0;
+-    while cur_idx < bytes.len() {
++    while cur_idx < bytes.len() && !hayro_syntax::limits::page_over(0) {
+         let code = font.read_code(bytes, cur_idx);
+         cur_idx += code.len as usize;
+ 
+diff --git a/src/shading.rs b/src/shading.rs
+index d283c63..f8fff5a 100644
+--- a/src/shading.rs
++++ b/src/shading.rs
+@@ -381,6 +381,10 @@ fn read_free_form_triangles(
+     let mut c = None;
+ 
+     loop {
++        if hayro_syntax::limits::page_over(0) {
++            return None;
++        }
++
+         let Some(first) = read_single(&mut reader) else {
+             break;
+         };
+@@ -539,6 +543,10 @@ fn read_lattice_triangles(
+     };
+ 
+     'outer: loop {
++        if hayro_syntax::limits::page_over(0) {
++            return None;
++        }
++
+         let mut single_row = vec![];
+ 
+         for _ in 0..vertices_per_row {
+@@ -555,6 +563,10 @@ fn read_lattice_triangles(
+     let mut triangles = vec![];
+ 
+     for i in 0..lattices.len().saturating_sub(1) {
++        if hayro_syntax::limits::page_over(0) {
++            return None;
++        }
++
+         for j in 0..(vertices_per_row as usize).saturating_sub(1) {
+             triangles.push(Triangle {
+                 vertices: [
+@@ -611,6 +623,10 @@ fn read_patch_mesh(
+     let mut patches = vec![];
+ 
+     while let Some(flag) = reader.read(bpf) {
++        if hayro_syntax::limits::page_over(0) {
++            return None;
++        }
++
+         let mut control_points = [Point::ZERO; 16];
+         let mut colors = [smallvec![], smallvec![], smallvec![], smallvec![]];
+ 

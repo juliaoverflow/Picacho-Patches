@@ -32,6 +32,13 @@ both).
 
 Remove this patch with hayro-syntax's.
 
+### 0002 A budget for a page
+
+With hayro-syntax's patch 0002 (`limits::page_over`): the interpreter stops
+at the next operator or string of text once a page is over, mesh shadings
+stop reading triangles and patches, and a sampled function's samples are
+asked for before they are read.
+
 ## Upgrading
 
 ```sh

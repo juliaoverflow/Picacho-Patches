@@ -33,6 +33,12 @@ caches) went on asking for new entries.
 
 Remove this patch when upstream bounds its caches.
 
+### 0002 A budget for a page
+
+With hayro-syntax's patch 0002 (`limits::page_over`): a picture resized to
+be drawn is asked for before the pixels are made, as a transform can make
+one side far longer than the picture's.
+
 ## Upgrading
 
 ```sh

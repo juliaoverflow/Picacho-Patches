@@ -381,6 +381,10 @@ fn read_free_form_triangles(
     let mut c = None;
 
     loop {
+        if hayro_syntax::limits::page_over(0) {
+            return None;
+        }
+
         let Some(first) = read_single(&mut reader) else {
             break;
         };
@@ -539,6 +543,10 @@ fn read_lattice_triangles(
     };
 
     'outer: loop {
+        if hayro_syntax::limits::page_over(0) {
+            return None;
+        }
+
         let mut single_row = vec![];
 
         for _ in 0..vertices_per_row {
@@ -555,6 +563,10 @@ fn read_lattice_triangles(
     let mut triangles = vec![];
 
     for i in 0..lattices.len().saturating_sub(1) {
+        if hayro_syntax::limits::page_over(0) {
+            return None;
+        }
+
         for j in 0..(vertices_per_row as usize).saturating_sub(1) {
             triangles.push(Triangle {
                 vertices: [
@@ -611,6 +623,10 @@ fn read_patch_mesh(
     let mut patches = vec![];
 
     while let Some(flag) = reader.read(bpf) {
+        if hayro_syntax::limits::page_over(0) {
+            return None;
+        }
+
         let mut control_points = [Point::ZERO; 16];
         let mut colors = [smallvec![], smallvec![], smallvec![], smallvec![]];
 

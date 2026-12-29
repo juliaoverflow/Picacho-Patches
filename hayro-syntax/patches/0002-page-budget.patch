@@ -1,0 +1,115 @@
+A budget of bytes for a page: limits::set_page_watch and page_over, asked in the loops that keep things and before large allocations.
+
+diff --git a/src/filter/jpx.rs b/src/filter/jpx.rs
+index 53eddd1..6e6bfc9 100644
+--- a/src/filter/jpx.rs
++++ b/src/filter/jpx.rs
+@@ -36,7 +36,17 @@ pub(crate) fn decode(data: &[u8], params: &ImageDecodeParams) -> Option<FilterRe
+     let width = image.width();
+     let height = image.height();
+ 
+-    if !crate::limits::image_allowed(width, height) {
++    // The decoder takes four bytes a sample, of as many as 255 components:
++    // both limits are looked at before it starts.
++    let samples = usize::from(image.color_space().num_channels()) + usize::from(image.has_alpha());
++    if !crate::limits::image_samples_allowed(width, height, samples)
++        || crate::limits::page_over(
++            (width as usize)
++                .saturating_mul(height as usize)
++                .saturating_mul(samples)
++                .saturating_mul(4),
++        )
++    {
+         return None;
+     }
+     let bpc = if params.is_indexed {
+diff --git a/src/limits.rs b/src/limits.rs
+index 579cd4c..7759822 100644
+--- a/src/limits.rs
++++ b/src/limits.rs
+@@ -18,6 +18,37 @@ pub const DEFAULT_MAX_DECODED_STREAM: usize = 256 << 20;
+ /// 10,000), larger than an A3 page scanned at 600 dpi.
+ pub const DEFAULT_MAX_IMAGE_PIXELS: u64 = 100_000_000;
+ 
++#[cfg(feature = "std")]
++std::thread_local! {
++    static PAGE_WATCH: core::cell::Cell<Option<fn(usize) -> bool>> =
++        const { core::cell::Cell::new(None) };
++}
++
++/// Sets what this thread asks while it reads and draws a page (`None`:
++/// nothing). The function is given how many more bytes are about to be
++/// taken (0: none) and says whether the page is over: it holds too much, or
++/// is no longer wanted. Once it has said so, it should keep saying so until
++/// the next page, as what was drawn is then incomplete.
++#[cfg(feature = "std")]
++pub fn set_page_watch(watch: Option<fn(usize) -> bool>) {
++    PAGE_WATCH.set(watch);
++}
++
++/// Whether the page being read on this thread is over, taking `more` more
++/// bytes: asked in loops, before decoding and before large allocations. Not
++/// without [`set_page_watch`].
++pub fn page_over(more: usize) -> bool {
++    #[cfg(feature = "std")]
++    {
++        PAGE_WATCH.get().is_some_and(|watch| watch(more))
++    }
++    #[cfg(not(feature = "std"))]
++    {
++        let _ = more;
++        false
++    }
++}
++
+ static MAX_DECODED_STREAM: AtomicUsize = AtomicUsize::new(DEFAULT_MAX_DECODED_STREAM);
+ static MAX_IMAGE_PIXELS: AtomicU64 = AtomicU64::new(DEFAULT_MAX_IMAGE_PIXELS);
+ 
+@@ -92,6 +123,17 @@ mod tests {
+         assert!(image_samples_allowed(5_000, 5_000, 16));
+     }
+ 
++    #[cfg(feature = "std")]
++    #[test]
++    fn a_page_is_watched_on_its_own_thread() {
++        assert!(!page_over(usize::MAX));
++        set_page_watch(Some(|more| more > 10));
++        assert!(page_over(11) && !page_over(10));
++        std::thread::spawn(|| assert!(!page_over(11))).join().unwrap();
++        set_page_watch(None);
++        assert!(!page_over(11));
++    }
++
+     #[cfg(feature = "images")]
+     #[test]
+     fn jbig2_follows_the_pixel_limit() {
+diff --git a/src/object/stream.rs b/src/object/stream.rs
+index 76d2a0c..4d5060b 100644
+--- a/src/object/stream.rs
++++ b/src/object/stream.rs
+@@ -185,6 +185,10 @@ impl<'a> Stream<'a> {
+             return Err(DecodeFailure::StreamDecode);
+         }
+ 
++        if crate::limits::page_over(0) {
++            return Err(DecodeFailure::StreamDecode);
++        }
++
+         let data = self.raw_data();
+         let filters_and_params = self.filters_and_params();
+ 
+diff --git a/src/page.rs b/src/page.rs
+index 24fb60b..c73e262 100644
+--- a/src/page.rs
++++ b/src/page.rs
+@@ -261,6 +261,10 @@ impl<'a> Page<'a> {
+                     let mut collected = vec![];
+ 
+                     for stream in streams {
++                        // The same stream may be listed any number of times.
++                        if crate::limits::page_over(stream.len()) {
++                            break;
++                        }
+                         collected.extend(stream);
+                         // Streams must have at least one whitespace in-between.
+                         collected.push(b' ');

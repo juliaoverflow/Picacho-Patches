@@ -190,6 +190,12 @@ pub fn interpret<'a>(
     context.save_state();
 
     while let Some(op) = ops.next() {
+        // What a page keeps grows with every operator: saved states, forms,
+        // pictures, fonts and paths.
+        if hayro_syntax::limits::page_over(0) {
+            break;
+        }
+
         match op {
             TypedInstruction::SaveState(_) => context.save_state(),
             TypedInstruction::StrokeColorDeviceRgb(s) => {

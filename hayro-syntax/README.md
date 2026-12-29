@@ -49,6 +49,28 @@ crates.io release doesn't include; they fail with or without this patch.
 
 Remove this patch when upstream bounds decoding itself.
 
+### 0002 A budget for a page
+
+The limits above are for one filter and one picture; what a page keeps side
+by side had none. A few kilobytes naming one stream many times (in
+`/Contents`, in soft masks of saved states, as pictures, meshes or function
+samples) took gigabytes. `limits::set_page_watch` gives the thread that
+reads a page a function to ask, `limits::page_over(more)`, which says
+whether the page is over, taking `more` more bytes. The application counts
+what its renderer's thread holds (Picacho does, in the app's own process).
+It is asked before every decode (which fails once the page is over), before
+each stream joined into a page's contents, and by hayro-interpret and hayro
+(their patches 0002) in the loops that keep things and before large
+allocations. Without a watch nothing changes.
+
+JPX is also held to `image_samples_allowed`, with its components, before it
+is decoded: the decoder takes four bytes a sample of up to 255 components,
+and the check in hayro-interpret came after.
+
+Not covered: what one item allocates between two questions (one stream up to
+`max_decoded_stream`, one picture up to `max_image_pixels`), so the budget
+can be passed by about that much.
+
 ## Upgrading
 
 ```sh

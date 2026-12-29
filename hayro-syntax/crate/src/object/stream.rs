@@ -185,6 +185,10 @@ impl<'a> Stream<'a> {
             return Err(DecodeFailure::StreamDecode);
         }
 
+        if crate::limits::page_over(0) {
+            return Err(DecodeFailure::StreamDecode);
+        }
+
         let data = self.raw_data();
         let filters_and_params = self.filters_and_params();
 

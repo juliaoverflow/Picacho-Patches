@@ -36,7 +36,17 @@ pub(crate) fn decode(data: &[u8], params: &ImageDecodeParams) -> Option<FilterRe
     let width = image.width();
     let height = image.height();
 
-    if !crate::limits::image_allowed(width, height) {
+    // The decoder takes four bytes a sample, of as many as 255 components:
+    // both limits are looked at before it starts.
+    let samples = usize::from(image.color_space().num_channels()) + usize::from(image.has_alpha());
+    if !crate::limits::image_samples_allowed(width, height, samples)
+        || crate::limits::page_over(
+            (width as usize)
+                .saturating_mul(height as usize)
+                .saturating_mul(samples)
+                .saturating_mul(4),
+        )
+    {
         return None;
     }
     let bpc = if params.is_indexed {

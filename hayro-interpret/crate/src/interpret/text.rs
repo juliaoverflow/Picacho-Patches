@@ -38,7 +38,7 @@ pub(crate) fn append_text_string<'a>(
         || (matches!(font, TextStateFont::Fallback(_)) && bytes.is_ascii());
 
     let mut cur_idx = 0;
-    while cur_idx < bytes.len() {
+    while cur_idx < bytes.len() && !hayro_syntax::limits::page_over(0) {
         let code = font.read_code(bytes, cur_idx);
         cur_idx += code.len as usize;
 

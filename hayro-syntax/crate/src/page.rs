@@ -261,6 +261,10 @@ impl<'a> Page<'a> {
                     let mut collected = vec![];
 
                     for stream in streams {
+                        // The same stream may be listed any number of times.
+                        if crate::limits::page_over(stream.len()) {
+                            break;
+                        }
                         collected.extend(stream);
                         // Streams must have at least one whitespace in-between.
                         collected.push(b' ');

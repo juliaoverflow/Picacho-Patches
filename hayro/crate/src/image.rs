@@ -149,6 +149,12 @@ impl Renderer<'_> {
                 .ceil()
                 .max(1.0)
                 .min((u16::MAX / 2) as f32) as u32;
+            // A side made longer than the picture's makes this far more than
+            // the picture took.
+            let resized = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+            if hayro_interpret::hayro_syntax::limits::page_over(resized) {
+                return;
+            }
             if self.in_type3_glyph {
                 quality = ImageQuality::High;
             }
