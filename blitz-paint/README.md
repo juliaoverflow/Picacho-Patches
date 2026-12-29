@@ -65,6 +65,10 @@ Layers under an opaque linear gradient that covers the whole box aren't made
 at all, and an element has at most four `background-clip: text` groups, each of
 which draws its text again.
 
+`background-repeat: space` (backgrounds and masks) fills once for each tile:
+tiles are paid for, one unit each, and past 500 of them, or past the budget,
+the layer is drawn as `repeat` is.
+
 blitz-paint has no tests of its own: Picacho's
 `display/html/paint_budget_tests.rs` checks this.
 

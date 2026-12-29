@@ -1,10 +1,10 @@
 A picture with fewer pixels than its size is drawn at its size
 
 diff --git a/src/render/background.rs b/src/render/background.rs
-index 002a555..9d596d7 100644
+index 042a3e7..458163e 100644
 --- a/src/render/background.rs
 +++ b/src/render/background.rs
-@@ -643,6 +643,13 @@ impl ElementCx<'_, '_> {
+@@ -656,6 +656,13 @@ impl ElementCx<'_, '_> {
              y: y.translate,
          });
          let tile_rect = Rect::new(0.0, 0.0, x.rect_len, y.rect_len);
@@ -18,7 +18,7 @@ index 002a555..9d596d7 100644
  
          for hc in 0..y.count {
              for wc in 0..x.count {
-@@ -657,7 +664,7 @@ impl ElementCx<'_, '_> {
+@@ -670,7 +677,7 @@ impl ElementCx<'_, '_> {
                      peniko::Fill::NonZero,
                      transform,
                      to_peniko_image(image_data, quality).as_ref(),

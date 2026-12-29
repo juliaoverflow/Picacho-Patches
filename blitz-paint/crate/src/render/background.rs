@@ -619,24 +619,37 @@ impl ElementCx<'_, '_> {
 
         let BackgroundRepeat(repeat_x, repeat_y) = layer.repeat;
 
-        let x = raster_axis_tiling(
-            *repeat_x,
-            origin_rect.x0,
-            origin_rect.width(),
-            bg_pos.x,
-            bg_size.width,
-            image_width,
-            x_ratio,
-        );
-        let y = raster_axis_tiling(
-            *repeat_y,
-            origin_rect.y0,
-            origin_rect.height(),
-            bg_pos.y,
-            bg_size.height,
-            image_height,
-            y_ratio,
-        );
+        let tiling = |repeat_x, repeat_y| {
+            (
+                raster_axis_tiling(
+                    repeat_x,
+                    origin_rect.x0,
+                    origin_rect.width(),
+                    bg_pos.x,
+                    bg_size.width,
+                    image_width,
+                    x_ratio,
+                ),
+                raster_axis_tiling(
+                    repeat_y,
+                    origin_rect.y0,
+                    origin_rect.height(),
+                    bg_pos.y,
+                    bg_size.height,
+                    image_height,
+                    y_ratio,
+                ),
+            )
+        };
+        let (mut x, mut y) = tiling(*repeat_x, *repeat_y);
+        // `space` is a fill for each tile. Too many of them, or more than the
+        // budget pays for, are drawn as `repeat` is: with one.
+        let tiles = u64::from(x.count) * u64::from(y.count);
+        if tiles > MAX_TILES || (tiles > 1 && !self.context.budget.take(tiles as usize)) {
+            use BackgroundRepeatKeyword::{Repeat, Space};
+            let unspaced = |repeat| if repeat == Space { Repeat } else { repeat };
+            (x, y) = tiling(unspaced(*repeat_x), unspaced(*repeat_y));
+        }
 
         let base_transform = base_transform.pre_translate(Vec2 {
             x: x.translate,
@@ -724,7 +737,7 @@ impl ElementCx<'_, '_> {
         );
 
         // FIXME: https://wpt.live/css/css-backgrounds/background-size/background-size-near-zero-gradient.html
-        if x.count as u64 * y.count as u64 > 500 {
+        if x.count as u64 * y.count as u64 > MAX_TILES {
             return;
         }
 
@@ -1087,6 +1100,8 @@ fn compute_space_count_and_stride(bg_size: f64, size: f64) -> (u32, f64) {
 }
 
 const MAX_TEXT_CLIP_GROUPS: usize = 4;
+/// The most tiles a layer is drawn with one by one.
+const MAX_TILES: u64 = 500;
 
 /// Whether `gradient` is a linear gradient with no see-through stop.
 pub(crate) fn is_opaque_linear(
