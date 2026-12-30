@@ -12,7 +12,7 @@ patched here.
 | Software | Patches |
 | --- | --- |
 | [blitz-dom](blitz-dom) 0.3.0-beta.8 | Tables restacked for narrow screens; text selection hit where it is painted; blocks in tables; email legacy attributes; media device pixel ratio; reduced motion and contrast preferences; SVG images stay inside; inline SVG text stays text, and an SVG's pictures share a pixel budget; huge table spans no longer panic; pictures kept no larger than shown; 16 picture layers for an element |
-| [blitz-paint](blitz-paint) 0.3.0-beta.8 | Inline gradient backgrounds; anonymous table rows; SVG image layers; a budget for gradients and shadows; shrunk pictures |
+| [blitz-paint](blitz-paint) 0.3.0-beta.8 | Inline gradient backgrounds; anonymous table rows; SVG image layers; a budget for gradients and shadows; shrunk pictures; inline `background-clip: text` |
 | [boa_engine](boa_engine) 0.22.0 | ICU4X 2.4 accepted |
 | [boa_parser](boa_parser) 0.22.0 | ICU4X 2.4 accepted |
 | [fcm_receiver_rs](fcm_receiver_rs) `fc43098` | Android messaging tokens use the Firebase installation ID and auth token; received messages are acknowledged, so they aren't delivered again; no unused audio dependency; current reqwest and crypto crates |

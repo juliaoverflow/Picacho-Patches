@@ -5,7 +5,7 @@ mod clip_path;
 mod form_controls;
 mod mask;
 
-pub(crate) use background::{inline_ground, is_opaque_linear};
+pub(crate) use background::{get_cyclic, inline_ground, is_opaque_linear};
 
 use blitz_dom::CopyStyleGetters;
 use std::cell::RefCell;
@@ -61,7 +61,7 @@ use taffy::Layout;
 /// plain non-isolated clip layers, in which case the mask layer (or `Compose::DestIn`
 /// text-clip layer) would erase the backdrop behind the element rather than just the
 /// element's own content.
-pub(super) const ALMOST_OPAQUE: f32 = 1.0 - f32::EPSILON;
+pub(crate) const ALMOST_OPAQUE: f32 = 1.0 - f32::EPSILON;
 
 /// A view of the track positions reported by taffy in physical (left-to-right /
 /// top-to-bottom) order. Taffy reports tracks in logical order, which for RTL grid

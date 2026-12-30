@@ -3,17 +3,20 @@ use blitz_dom::CopyStyleGetters;
 use blitz_dom::{BaseDocument, NodeId, node::TextBrush};
 use kurbo::{Affine, Rect};
 use parley::{Affinity, Cursor, GlyphRun, Layout, Line, PositionedLayoutItem, Selection};
-use peniko::Fill;
+use peniko::{BlendMode, Compose, Fill, Mix};
 use std::sync::Arc;
+use style::computed_values::visibility::T as StyloVisibility;
+use style::properties::ComputedValues;
+use style::properties::generated::longhands::background_clip::single_value::computed_value::T as StyloBackgroundClip;
 use style::values::generics::image::GenericImage;
 
 use crate::budget::{Budget, area_units, gradient_units, off_screen};
 use crate::color::{Color, ToColorColor as _};
-use crate::render::{BlitzDomPainter, inline_ground, is_opaque_linear};
+use crate::render::{ALMOST_OPAQUE, BlitzDomPainter, get_cyclic, inline_ground, is_opaque_linear};
 use crate::text_decorations::{
-    DecorationRunGeometry, DecorationStackEntry, LineDecoration, ResolvedDecoration,
-    ResolvedTextShadow, WinAscentCache, draw_line_text_shadows, flush_line_decorations,
-    resolve_decoration_entry,
+    DecorationRunGeometry, DecorationStackEntry, GLYPHS_PER_UNIT, LineDecoration,
+    ResolvedDecoration, ResolvedTextShadow, WinAscentCache, draw_line_text_shadows,
+    flush_line_decorations, resolve_decoration_entry,
 };
 use crate::{FONT_EMBOLDEN_ENABLED, SELECTION_COLOR};
 
@@ -51,97 +54,202 @@ pub(crate) fn draw_inline_backgrounds<'a>(
                 continue;
             }
 
-            let Some(styles) = doc.get_node(node_id).and_then(|node| node.primary_styles()) else {
-                continue;
-            };
-
-            let current_color = styles.clone_color();
-            let background = styles.get_background();
-            let bg_color = background
-                .background_color
-                .resolve_to_absolute(&current_color)
-                .as_srgb_color();
-            // Picacho patch: gradients are painted too. Emails' dark styles
-            // commonly set `background: linear-gradient(c, c)`, which paints
-            // over a light `background-color` a later rule gives the same
-            // element.
-            let has_gradient = background
-                .background_image
-                .0
-                .iter()
-                .any(|image| matches!(image, GenericImage::Gradient(_)));
-            if bg_color == Color::TRANSPARENT && !has_gradient {
-                continue;
+            if let Some(styles) = doc.get_node(node_id).and_then(|node| node.primary_styles()) {
+                fill_inline_box(scene, &glyph_run, &styles, false, doc, transform, painter);
             }
 
-            let metrics = glyph_run.run().font_metrics();
-            let x = glyph_run.offset() as f64;
-            let w = glyph_run.advance() as f64;
-            let baseline = glyph_run.baseline() as f64;
-            let y0 = baseline - metrics.ascent as f64;
-            let y1 = baseline + metrics.descent as f64;
-            let rect = Rect::new(x, y0, x + w, y1);
-
-            // The first layer is on top: make them from there until one hides
-            // what is below, then paint from the last.
-            let mut gradients = Vec::new();
-            let mut refused = false;
-            let area = area_units(rect, painter.width, painter.height);
-            for image in background.background_image.0.iter() {
-                let GenericImage::Gradient(gradient) = image else {
-                    continue;
-                };
-                if !painter.budget.take(gradient_units(gradient) + area) {
-                    refused = true;
-                    break;
-                }
-                gradients.push(crate::gradient::to_peniko_gradient(
-                    gradient,
-                    rect,
-                    rect,
-                    doc.viewport().scale_f64(),
-                    &current_color,
-                ));
-                if is_opaque_linear(gradient, &current_color) {
-                    break;
-                }
-            }
-            gradients.reverse();
-            // An opaque gradient hides the color: painting it anyway would
-            // leave its antialiased edge as a hairline around the box.
-            let covered = gradients.iter().any(|(gradient, _)| {
-                gradient
-                    .stops
-                    .iter()
-                    .all(|stop| stop.color.to_alpha_color::<color::Srgb>().components[3] >= 1.0)
-            });
-            // Past the budget the text still gets its ground.
-            let bg_color = match refused {
-                true => inline_ground(&background.background_image.0, &current_color)
-                    .unwrap_or(bg_color),
-                false => bg_color,
-            };
-            if bg_color != Color::TRANSPARENT && !covered {
-                scene.fill(
-                    Fill::NonZero,
-                    transform,
-                    bg_color,
-                    None,
-                    &rect,
-                    AntiAliasing::Enabled,
-                );
-            }
-            for (gradient, gradient_transform) in &gradients {
-                scene.fill(
-                    Fill::NonZero,
-                    transform,
-                    anyrender::Paint::Gradient(gradient),
-                    *gradient_transform,
-                    &rect,
-                    AntiAliasing::Enabled,
-                );
+            // Picacho patch: `background-clip: text` on an inline element is
+            // drawn into its text and that of the elements in it, rather
+            // than as a solid bar.
+            if let Some(styles) = text_clip_styles(doc, node_id, inline_root_id) {
+                fill_inline_box(scene, &glyph_run, &styles, true, doc, transform, painter);
             }
         }
+    }
+}
+
+/// Units for the two layers of a run clipped to its text.
+const TEXT_CLIP_UNITS: usize = 2;
+
+/// The styles of the innermost element, from `node_id` to below the inline
+/// root, that clips a background to its text. The inline root's own is drawn
+/// as a block's.
+fn text_clip_styles(
+    doc: &BaseDocument,
+    node_id: NodeId,
+    inline_root_id: NodeId,
+) -> Option<impl std::ops::Deref<Target = style::servo_arc::Arc<ComputedValues>>> {
+    let shown =
+        |styles: &ComputedValues| styles.get_inherited_box().visibility == StyloVisibility::Visible;
+    let mut at = node_id;
+    while at != inline_root_id {
+        let node = doc.get_node(at)?;
+        if let Some(styles) = node.primary_styles()
+            && styles
+                .get_background()
+                .background_clip
+                .0
+                .contains(&StyloBackgroundClip::Text)
+        {
+            // Hidden text stays hidden.
+            return doc
+                .get_node(node_id)
+                .and_then(|node| node.primary_styles())
+                .is_some_and(|own| shown(&own))
+                .then_some(styles);
+        }
+        at = node.parent?;
+    }
+    None
+}
+
+/// Draws the background layers of an inline element behind one of its runs:
+/// those clipped to the text if `text`, else the others.
+fn fill_inline_box(
+    scene: &mut impl PaintScene,
+    glyph_run: &GlyphRun<'_, TextBrush>,
+    styles: &ComputedValues,
+    text: bool,
+    doc: &BaseDocument,
+    transform: Affine,
+    painter: &BlitzDomPainter,
+) {
+    let current_color = styles.clone_color();
+    let background = styles.get_background();
+    let images = &background.background_image.0;
+    let clipped_to_text = |layer: usize| {
+        (*get_cyclic(&background.background_clip.0, layer) == StyloBackgroundClip::Text) == text
+    };
+    // The color is clipped as the last layer is.
+    let bg_color = match clipped_to_text(images.len().saturating_sub(1)) {
+        true => background
+            .background_color
+            .resolve_to_absolute(&current_color)
+            .as_srgb_color(),
+        false => Color::TRANSPARENT,
+    };
+    // Picacho patch: gradients are painted too. Emails' dark styles
+    // commonly set `background: linear-gradient(c, c)`, which paints
+    // over a light `background-color` a later rule gives the same
+    // element.
+    let has_gradient = images
+        .iter()
+        .enumerate()
+        .any(|(layer, image)| clipped_to_text(layer) && matches!(image, GenericImage::Gradient(_)));
+    if bg_color == Color::TRANSPARENT && !has_gradient {
+        return;
+    }
+
+    let rect = glyph_run_rect(glyph_run);
+    let hint = painter.visual_zoom == 1.0;
+    // Past the budget the text is drawn in the color it would be filled with,
+    // which costs what text does.
+    let flat = || inline_ground(images, &current_color).unwrap_or(bg_color);
+    if text
+        && !painter
+            .budget
+            .take(TEXT_CLIP_UNITS + glyph_run.glyphs().count() / GLYPHS_PER_UNIT)
+    {
+        draw_glyph_run(scene, glyph_run, flat(), transform, hint);
+        return;
+    }
+
+    // The first layer is on top: make them from there until one hides
+    // what is below, then paint from the last.
+    let mut gradients = Vec::new();
+    let mut refused = false;
+    let area = area_units(rect, painter.width, painter.height);
+    for (layer, image) in images.iter().enumerate() {
+        let GenericImage::Gradient(gradient) = image else {
+            continue;
+        };
+        if !clipped_to_text(layer) {
+            continue;
+        }
+        if !painter.budget.take(gradient_units(gradient) + area) {
+            refused = true;
+            break;
+        }
+        gradients.push(crate::gradient::to_peniko_gradient(
+            gradient,
+            rect,
+            rect,
+            doc.viewport().scale_f64(),
+            &current_color,
+        ));
+        if is_opaque_linear(gradient, &current_color) {
+            break;
+        }
+    }
+    gradients.reverse();
+    if refused && text {
+        draw_glyph_run(scene, glyph_run, flat(), transform, hint);
+        return;
+    }
+    // An opaque gradient hides the color: painting it anyway would
+    // leave its antialiased edge as a hairline around the box.
+    let covered = gradients.iter().any(|(gradient, _)| {
+        gradient
+            .stops
+            .iter()
+            .all(|stop| stop.color.to_alpha_color::<color::Srgb>().components[3] >= 1.0)
+    });
+    // Past the budget the text still gets its ground.
+    let bg_color = match refused {
+        true => inline_ground(images, &current_color).unwrap_or(bg_color),
+        false => bg_color,
+    };
+
+    // Glyphs reach past their advance (italics), where the fill has to be
+    // too: the mask cuts it to their shape.
+    let fill = match text {
+        true => rect.inflate(rect.height() / 4.0, rect.height() / 4.0),
+        false => rect,
+    };
+    if text {
+        scene.push_layer(
+            Fill::NonZero,
+            Mix::Normal,
+            ALMOST_OPAQUE,
+            transform,
+            &fill,
+            None,
+            None,
+        );
+    }
+    if bg_color != Color::TRANSPARENT && !covered {
+        scene.fill(
+            Fill::NonZero,
+            transform,
+            bg_color,
+            None,
+            &fill,
+            AntiAliasing::Enabled,
+        );
+    }
+    for (gradient, gradient_transform) in &gradients {
+        scene.fill(
+            Fill::NonZero,
+            transform,
+            anyrender::Paint::Gradient(gradient),
+            *gradient_transform,
+            &fill,
+            AntiAliasing::Enabled,
+        );
+    }
+    if text {
+        scene.push_layer(
+            Fill::NonZero,
+            BlendMode::new(Mix::Normal, Compose::DestIn),
+            1.0,
+            transform,
+            &fill,
+            None,
+            None,
+        );
+        draw_glyph_run(scene, glyph_run, Color::BLACK, transform, hint);
+        scene.pop_layer();
+        scene.pop_layer();
     }
 }
 

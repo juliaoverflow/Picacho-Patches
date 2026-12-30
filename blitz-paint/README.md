@@ -92,6 +92,17 @@ blitz-dom's 0012 may make fewer than the picture's own size. Needs that patch.
 
 Remove with blitz-dom's 0012.
 
+### 0006 Inline text clips
+
+`draw_inline_backgrounds` in `src/text/parley.rs`. It didn't look at
+`background-clip: text`, so a gradient heading in a `<span>` or `<a>` was
+painted as a solid bar, its transparent text unseen (on a block it worked).
+The layers clipped to the text are now drawn into the glyphs of the element
+and of the elements in it, run by run. Past the paint budget the text is
+drawn in the color of the topmost opaque gradient, or the background color.
+
+Remove when upstream clips inline backgrounds to their text.
+
 ## Upgrading
 
 ```sh

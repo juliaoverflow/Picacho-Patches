@@ -1234,7 +1234,7 @@ fn layer_paints_nothing(layer: &ImageLayerStyles) -> bool {
 }
 
 #[inline]
-pub(super) fn get_cyclic<T>(values: &[T], layer_index: usize) -> &T {
+pub(crate) fn get_cyclic<T>(values: &[T], layer_index: usize) -> &T {
     &values[layer_index % values.len()]
 }
 
