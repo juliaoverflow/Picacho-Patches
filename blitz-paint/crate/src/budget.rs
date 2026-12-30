@@ -1,5 +1,5 @@
 //! What one [`paint_scene`](crate::paint_scene) may spend on gradients, box
-//! shadows and text shadows.
+//! shadows, text shadows and text decorations.
 //!
 //! Each of them is recorded for every box or run of text it applies to, so a
 //! few hundred bytes of CSS (a thousand layers, on a thousand elements) would
@@ -34,6 +34,18 @@ impl Budget {
         let left = self.0.get().checked_sub(units);
         self.0.set(left.unwrap_or(0));
         left.is_some()
+    }
+
+    /// Takes `units` if they are there; otherwise what is left stays, for
+    /// what can be drawn more cheaply.
+    pub(crate) fn take_if_there(&self, units: usize) -> bool {
+        match self.0.get().checked_sub(units) {
+            Some(left) => {
+                self.0.set(left);
+                true
+            }
+            None => false,
+        }
     }
 
     pub(crate) fn spent(&self) -> bool {

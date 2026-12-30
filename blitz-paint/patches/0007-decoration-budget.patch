@@ -1,0 +1,276 @@
+Text decorations are made only as far as they are shown and paid for by the paint budget.
+
+diff --git a/src/budget.rs b/src/budget.rs
+index 6217ad7..5e3f1a2 100644
+--- a/src/budget.rs
++++ b/src/budget.rs
+@@ -1,5 +1,5 @@
+ //! What one [`paint_scene`](crate::paint_scene) may spend on gradients, box
+-//! shadows and text shadows.
++//! shadows, text shadows and text decorations.
+ //!
+ //! Each of them is recorded for every box or run of text it applies to, so a
+ //! few hundred bytes of CSS (a thousand layers, on a thousand elements) would
+@@ -36,6 +36,18 @@ impl Budget {
+         left.is_some()
+     }
+ 
++    /// Takes `units` if they are there; otherwise what is left stays, for
++    /// what can be drawn more cheaply.
++    pub(crate) fn take_if_there(&self, units: usize) -> bool {
++        match self.0.get().checked_sub(units) {
++            Some(left) => {
++                self.0.set(left);
++                true
++            }
++            None => false,
++        }
++    }
++
+     pub(crate) fn spent(&self) -> bool {
+         self.0.get() == 0
+     }
+diff --git a/src/text_decorations.rs b/src/text_decorations.rs
+index fdb8079..d3e8bdf 100644
+--- a/src/text_decorations.rs
++++ b/src/text_decorations.rs
+@@ -65,6 +65,22 @@ fn select_best_dash_gap(stroke_length: f64, dash_length: f64, gap_length: f64) -
+     }
+ }
+ 
++/// A dashed line's dash and gap. They are relative to the thickness (matching
++/// Blink): thinner lines use proportionally longer dashes and gaps so they
++/// don't read as dotted or solid. The gap is nudged so a whole number of
++/// dashes fits the line evenly.
++fn dashes(width: f64, size: f64) -> (f64, f64) {
++    let (dash_ratio, gap_ratio) = if size >= 3.0 { (2.0, 1.0) } else { (3.0, 2.0) };
++    let dash = size * dash_ratio;
++    let nominal_gap = size * gap_ratio;
++    let gap = if width > 2.0 * dash {
++        select_best_dash_gap(width, dash, nominal_gap)
++    } else {
++        nominal_gap
++    };
++    (dash, gap)
++}
++
+ /// A text decoration resolved from a single "decorating box" (an element that
+ /// sets `text-decoration-line`), ready to be drawn over a glyph run. Because the
+ /// `text-decoration-*` properties do not inherit, decorations are propagated from
+@@ -293,6 +309,17 @@ fn decoration_size(
+     .max(1.0) as f32
+ }
+ 
++/// Waves, dots or dashes that cost one unit of the paint budget.
++const MARKS_PER_UNIT: f64 = 12.0;
++/// No page is this large, and past it there is no room left in an `f64` to
++/// step by.
++const MOST_COORD: f64 = 1e16;
++/// A thicker wave, dot or dash is drawn solid: flattening its curves costs by
++/// their size.
++const MOST_PATTERN_SIZE: f64 = 1000.0;
++/// Kept on each side of what is shown when a line is cut to it.
++const CUT_SPARE: f64 = 64.0;
++
+ /// Draws a single decoration line of the given `text-decoration-style` spanning
+ /// `[x0, x0 + width]`. `baseline` is the line's baseline and `offset` positions the line
+ /// relative to it (`y = baseline - offset + size / 2`, growing downward). Geometry is built
+@@ -301,6 +328,11 @@ fn decoration_size(
+ ///
+ /// `double_dir` points away from the text (`+1` = down, `-1` = up) and is used to place the
+ /// second line of a `double` decoration.
++///
++/// Only the part of the line near `options.shown` is made (`blur` is how far a
++/// shadow's filter reaches from it), cut at a whole period so the pattern
++/// stands where it does in every strip. It is paid for from the budget: a
++/// line whose pattern can't be is drawn solid, and nothing once none is left.
+ #[allow(clippy::too_many_arguments)]
+ fn draw_decoration_line<S: PaintScene>(
+     scene: &mut S,
+@@ -316,25 +348,70 @@ fn draw_decoration_line<S: PaintScene>(
+     deco_style: TextDecorationStyle,
+     inset_start: f64,
+     inset_end: f64,
++    options: TextPaintOptions,
++    blur: f64,
+ ) {
+     // Inset the line from the box's start/end edges (assumes LTR: start is the left edge).
+     // Negative insets extend the line past the text.
+     let x = x0 + inset_start;
+     let w = width - inset_start - inset_end;
+-    if w <= 0.0 {
+-        return;
+-    }
+     let y_top = (baseline - offset) as f64;
+     let size = size as f64;
+     let y = y_top + size / 2.0;
++    let drawable = w > 0.0
++        && [x, w, y, size]
++            .iter()
++            .all(|value| value.abs() <= MOST_COORD);
++    if !drawable || deco_style == TextDecorationStyle::None {
++        return;
++    }
+ 
+     let [_, b, c, d, _, f] = transform.as_coeffs();
+     let axis_aligned = b == 0.0 && c == 0.0 && d != 0.0;
++    // What is shown, in the line's own coordinates.
++    let local = transform.inverse().transform_rect_bbox(options.shown);
++    if !local.is_finite() {
++        return;
++    }
++    // A wave and the second of two lines reach a few thicknesses away.
++    let reach = 4.0 * size + 2.0 * scale + blur + CUT_SPARE;
++    let lo = x.max(local.x0 - reach);
++    let hi = (x + w).min(local.x1 + reach);
++    if lo >= hi || y_top + size + reach < local.y0 || y_top - reach > local.y1 {
++        return;
++    }
++    if !options.budget.take(1) {
++        return;
++    }
++
++    // The length after which the pattern repeats.
++    let period = match deco_style {
++        TextDecorationStyle::Wavy => 2.0 * (2.0 * size).max(1.0),
++        TextDecorationStyle::Dotted => 2.0 * size,
++        TextDecorationStyle::Dashed => {
++            let (dash, gap) = dashes(w, size);
++            dash + gap
++        }
++        _ => 0.0,
++    };
++    // The periods, counted from the line's start, that have a part to show.
++    let first = ((lo - x) / period).floor();
++    let count = ((hi - x) / period).ceil() - first;
++    let patterned = period > 0.0
++        && size <= MOST_PATTERN_SIZE
++        && options
++            .budget
++            .take_if_there((count / MARKS_PER_UNIT) as usize);
++    let deco_style = match deco_style {
++        TextDecorationStyle::Double => deco_style,
++        _ if patterned => deco_style,
++        _ => TextDecorationStyle::Solid,
++    };
+     let draw_solid_line = |scene: &mut S, line_y_top: f64| {
+         if axis_aligned {
+             let snapped_device_y = (d * line_y_top + f).round();
+             let snapped_y = (snapped_device_y - f) / d;
+-            let rect = Rect::new(x, snapped_y, x + w, snapped_y + size);
++            let rect = Rect::new(lo, snapped_y, hi, snapped_y + size);
+             scene.fill(
+                 Fill::NonZero,
+                 transform,
+@@ -346,7 +423,7 @@ fn draw_decoration_line<S: PaintScene>(
+         } else {
+             let butt_stroke = Stroke::new(size).with_caps(Cap::Butt);
+             let cy = line_y_top + size / 2.0;
+-            let line = kurbo::Line::new((x, cy), (x + w, cy));
++            let line = kurbo::Line::new((lo, cy), (hi, cy));
+             scene.stroke(
+                 &butt_stroke,
+                 transform,
+@@ -382,9 +459,11 @@ fn draw_decoration_line<S: PaintScene>(
+         // Round dots (diameter = line thickness) spaced one dot apart.
+         TextDecorationStyle::Dotted => {
+             let radius = size / 2.0;
+-            let step = 2.0 * size;
+-            let mut cx = x + radius;
+-            while cx <= x + w - radius {
++            let mut cx = x + first * period + radius;
++            for _ in 0..count as usize {
++                if cx > x + w - radius {
++                    break;
++                }
+                 let dot = Circle::new((cx, y), radius);
+                 scene.fill(
+                     Fill::NonZero,
+@@ -394,24 +473,19 @@ fn draw_decoration_line<S: PaintScene>(
+                     &dot,
+                     AntiAliasing::Enabled,
+                 );
+-                cx += step;
++                cx += period;
+             }
+         }
+         // Dashes as filled rectangles. Dash/gap lengths are relative to the
+         // thickness (matching Blink): thinner lines use proportionally longer
+         // dashes and gaps so they don't read as dotted or solid.
+         TextDecorationStyle::Dashed => {
+-            let (dash_ratio, gap_ratio) = if size >= 3.0 { (2.0, 1.0) } else { (3.0, 2.0) };
+-            let dash = size * dash_ratio;
+-            let nominal_gap = size * gap_ratio;
+-            // Nudge the gap so a whole number of dashes fits the run evenly.
+-            let gap = if w > 2.0 * dash {
+-                select_best_dash_gap(w, dash, nominal_gap)
+-            } else {
+-                nominal_gap
+-            };
+-            let mut dx = x;
+-            while dx < x + w {
++            let (dash, gap) = dashes(w, size);
++            let mut dx = x + first * period;
++            for _ in 0..count as usize {
++                if dx >= x + w {
++                    break;
++                }
+                 let end = (dx + dash).min(x + w);
+                 let rect = Rect::new(dx, y - size / 2.0, end, y + size / 2.0);
+                 scene.fill(
+@@ -429,12 +503,16 @@ fn draw_decoration_line<S: PaintScene>(
+         TextDecorationStyle::Wavy => {
+             let amplitude = size;
+             let half_wave = (2.0 * size).max(1.0);
++            let mut px = x + first * period;
++            let end = (x + (first + count) * period).min(x + w);
+             let mut path = BezPath::new();
+-            path.move_to((x, y));
+-            let mut px = x;
++            path.move_to((px, y));
+             let mut up = true;
+-            while px < x + w {
+-                let nx = (px + half_wave).min(x + w);
++            for _ in 0..2 * count as usize {
++                if px >= end {
++                    break;
++                }
++                let nx = (px + half_wave).min(end);
+                 // A quad Bézier reaches half the control-point offset at its
+                 // midpoint, so use `2 * amplitude` to hit the target peak.
+                 let ctrl_y = if up {
+@@ -487,6 +565,7 @@ pub(crate) fn flush_line_decorations(
+         ),
+         None => (transform, brush_override),
+     };
++    let blur = shadow.map_or(0.0, |(shadow, _)| 3.0 * shadow.std_dev);
+     // Draw innermost boxes first so ancestors' decorations paint on top, matching the
+     // per-run drawing order this replaced (`stack.iter().rev()`).
+     for acc in deco_boxes.iter().rev() {
+@@ -587,6 +666,8 @@ pub(crate) fn flush_line_decorations(
+                 deco.style,
+                 inset_start,
+                 inset_end,
++                options,
++                blur,
+             );
+         }
+         if deco.line.contains(TextDecorationLine::OVERLINE) {
+@@ -623,6 +704,8 @@ pub(crate) fn flush_line_decorations(
+                 deco.style,
+                 inset_start,
+                 inset_end,
++                options,
++                blur,
+             );
+         }
+         if deco.line.contains(TextDecorationLine::LINE_THROUGH) {
+@@ -655,6 +738,8 @@ pub(crate) fn flush_line_decorations(
+                 deco.style,
+                 inset_start,
+                 inset_end,
++                options,
++                blur,
+             );
+         }
+         if clip.is_some() {
