@@ -77,6 +77,8 @@ page of very many large layers can hold several hundred MiB above the
 budget while it is drawn (measured: 660 MB for 10,000 transparency
 groups). The first band's sorting can't be interrupted.
 
+The budget is an estimate, not an exact limit: measured, a page can pass it by up to 2.5 times.
+
 ## Upgrading
 
 ```sh

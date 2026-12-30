@@ -24,7 +24,7 @@ const WIDE: f64 = 16.0;
 impl Renderer<'_> {
     /// Whether to fill `path` with the current transform.
     pub(crate) fn admits_fill(&self, path: &BezPath) -> bool {
-        let shape = Shape::of(path, *self.ctx.transform(), 0.0, 0.0, self.viewport());
+        let shape = Shape::of(path, *self.ctx.transform(), 0.0, self.viewport());
         !(shape.curved && shape.out_of_reach()) && affordable(shape.bytes)
     }
 
@@ -50,16 +50,17 @@ impl Renderer<'_> {
         } else {
             0.0
         };
-        let per_pixel = dashes.map_or(0.0, |_| dashes_per_unit(stroke) / scale);
+        // Every dash's two ends may cross the page: a wide line's dashes can
+        // fan out from it, or lie closer than the largest scale says.
+        let ends = end_tiles(half, self.viewport()) * TILE_BYTES;
         let shape = Shape::of(
             path,
             transform,
             half.max(f64::MIN_POSITIVE),
-            per_pixel,
             self.viewport(),
         );
         !((shape.curved || round) && shape.out_of_reach())
-            && affordable(shape.bytes + dashes.unwrap_or(0.0) * (DASH_BYTES + caps))
+            && affordable(shape.bytes + dashes.unwrap_or(0.0) * (DASH_BYTES + caps + ends))
     }
 
     /// The path to clip to: `path`, or its box where `path` itself would take
@@ -110,6 +111,14 @@ impl Renderer<'_> {
 /// Whether `bytes` more may be taken (the page is over where not).
 pub(crate) fn affordable(bytes: f64) -> bool {
     !(bytes >= ASK_FROM && page_over(bytes as usize))
+}
+
+/// How many tiles of the page the edges across a wide line's two ends cross.
+fn end_tiles(half: f64, viewport: Rect) -> f64 {
+    let across = (2.0 * half - WIDE)
+        .max(0.0)
+        .min(viewport.width().max(viewport.height()));
+    2.0 * across / 4.0
 }
 
 /// Pixels to a unit of user space, at most.
@@ -169,9 +178,8 @@ struct Shape {
 }
 
 impl Shape {
-    /// `half`: half the stroke's width in pixels, 0 for a fill. `dashes`: how
-    /// many it is cut into each pixel.
-    fn of(path: &BezPath, transform: Affine, half: f64, dashes: f64, viewport: Rect) -> Self {
+    /// `half`: half the stroke's width in pixels, 0 for a fill.
+    fn of(path: &BezPath, transform: Affine, half: f64, viewport: Rect) -> Self {
         let mut shape = Shape {
             curved: false,
             reach: half,
@@ -179,11 +187,7 @@ impl Shape {
         };
         let sides = if half > 0.0 { 2.0 } else { 1.0 };
         let joins = if half > 1.0 { 2.0 * half.sqrt() } else { 0.0 };
-        // The edges across a wide line's ends cross the page themselves.
-        let across = (2.0 * half - WIDE)
-            .max(0.0)
-            .min(viewport.width().max(viewport.height()));
-        let end_tiles = 2.0 * across / 4.0;
+        let end_tiles = end_tiles(half, viewport);
         let (mut start, mut last) = (Point::ZERO, Point::ZERO);
         for el in path.elements() {
             let (points, n, curve): ([Point; 3], usize, bool) = match transform * *el {
@@ -215,8 +219,7 @@ impl Shape {
             };
             shape.bytes += (segments * sides + joins) * SEGMENT_BYTES + tiles * sides * TILE_BYTES;
             if tiles > 0.0 {
-                let pieces = 1.0 + length.min(visible.width() + visible.height()) * dashes;
-                shape.bytes += pieces * end_tiles * TILE_BYTES;
+                shape.bytes += end_tiles * TILE_BYTES;
             }
         }
         shape
