@@ -215,6 +215,16 @@ blitz-paint's 0009, which looks styles up on each item's own node.
 
 Remove when upstream lays markers out only as painted, or shares them.
 
+### 0017 Wide pictures asked for
+
+`BaseDocument::has_picture_wider_than` in `src/document.rs`: whether 0012's
+limit says anything about any picture, so that Picacho doesn't search every
+page for pictures shown wider than the limit. Needs 0012.
+
+Picacho's `display/html/picture_tests.rs` checks what depends on it.
+
+Remove with 0012.
+
 ## Upgrading
 
 ```sh

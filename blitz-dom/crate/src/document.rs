@@ -1954,6 +1954,16 @@ impl BaseDocument {
         true
     }
 
+    /// Picacho patch: whether any picture has more than `limit` pixels
+    /// across, so that a picture limit of it says anything about it. Asked of
+    /// the pictures, which are few, so that no search of the page is made
+    /// where the limit changes nothing.
+    pub fn has_picture_wider_than(&self, limit: u32) -> bool {
+        self.image_cache
+            .values()
+            .any(|image| matches!(image, ImageData::Raster(held) if held.width > limit))
+    }
+
     /// Cache a loaded image and apply it to all nodes waiting on it
     /// (`<img>` elements, `background-image` layers and `mask-image` layers).
     fn apply_loaded_image(&mut self, request_url: &str, request_id: usize, image: ImageData) {
