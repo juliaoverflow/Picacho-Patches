@@ -44,7 +44,18 @@ impl ElementCx<'_, '_> {
     /// Compute the clip-path BezPath (if any) for this element.
     /// Returns `None` if clip-path is `none` or unsupported.
     pub(super) fn clip_path_shape(&self) -> Option<BezPath> {
-        match self.style.get_clip_path() {
+        // Picacho patch: the path is made anew for every element's layer, and
+        // is as long as the sender likes.
+        let clip_path = self.style.get_clip_path();
+        if !self.context.layer_manager.has_room()
+            || !self
+                .context
+                .budget
+                .take_if_there(path_points(&clip_path) / POINTS_PER_UNIT)
+        {
+            return None;
+        }
+        match clip_path {
             ClipPath::None => None,
             ClipPath::Url(_) => {
                 // URL references (e.g. `clip-path: url(#myClip)`) are not yet supported
@@ -196,6 +207,35 @@ impl ElementCx<'_, '_> {
             },
         }
     }
+}
+
+/// Points of a clip path a unit of the paint budget pays for.
+const POINTS_PER_UNIT: usize = 32;
+
+/// How long the path `clip_path` makes is.
+fn path_points(clip_path: &ClipPath) -> usize {
+    let ClipPath::Shape(shape, _) = clip_path else {
+        return 0;
+    };
+    match &**shape {
+        GenericBasicShape::Polygon(polygon) => polygon.coordinates.len(),
+        // An arc becomes many curves.
+        GenericBasicShape::PathOrShape(GenericPathOrShapeFunction::Path(path)) => path
+            .commands()
+            .iter()
+            .map(|command| command_points(matches!(command, GenericShapeCommand::Arc { .. })))
+            .sum(),
+        GenericBasicShape::PathOrShape(GenericPathOrShapeFunction::Shape(shape)) => shape
+            .commands
+            .iter()
+            .map(|command| command_points(matches!(command, GenericShapeCommand::Arc { .. })))
+            .sum(),
+        _ => 0,
+    }
+}
+
+fn command_points(arc: bool) -> usize {
+    if arc { 16 } else { 1 }
 }
 
 /// A resolved reference box in scaled pixel coordinates

@@ -18,7 +18,7 @@ use crate::blend::convert_blend_mode;
 use crate::budget::{Budget, off_screen};
 use crate::color::{Color, ToColorColor};
 use crate::debug_overlay::render_debug_overlay;
-use crate::filters::convert_filters;
+use crate::filters::paid_filters;
 use crate::kurbo_css::NonUniformRoundedRectRadii;
 use crate::layers::LayerManager;
 use crate::sizing::compute_object_fit;
@@ -719,9 +719,12 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 let unscrolled_transform = cx.transform;
 
                 let border_box = cx.frame.border_box_path().bounding_box();
-                let filter = convert_filters(&effects.filter.0, border_box).map(Arc::new);
-                let backdrop_filter =
-                    convert_filters(&effects.backdrop_filter.0, border_box).map(Arc::new);
+                let paid = |filters| {
+                    paid_filters(filters, border_box, &self.layer_manager, &self.budget)
+                        .map(Arc::new)
+                };
+                let filter = paid(&effects.filter.0);
+                let backdrop_filter = paid(&effects.backdrop_filter.0);
 
                 // Adjust effect layer clip by filter expansion area
                 //

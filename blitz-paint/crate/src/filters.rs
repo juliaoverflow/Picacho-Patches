@@ -5,7 +5,29 @@ pub(crate) use style::computed_values::filter::single_value::T as StyloFilter;
 use anyrender::filters::{Filter, FilterEffect};
 use kurbo::Rect;
 
-pub(crate) fn convert_filters(filters: &[StyloFilter], bounds: Rect) -> Option<Filter> {
+use crate::budget::Budget;
+use crate::layers::LayerManager;
+
+/// Picacho patch: more functions than this on one element are none.
+const MOST_FUNCTIONS: usize = 100;
+
+/// The filter `filters` make, if a layer is left to carry it and the paint
+/// budget pays for its functions: it is made anew for every element's layer,
+/// and is as long as the sender likes.
+pub(crate) fn paid_filters(
+    filters: &[StyloFilter],
+    bounds: Rect,
+    layers: &LayerManager,
+    budget: &Budget,
+) -> Option<Filter> {
+    if filters.len() > MOST_FUNCTIONS || !layers.has_room() || !budget.take_if_there(filters.len())
+    {
+        return None;
+    }
+    convert_filters(filters, bounds)
+}
+
+fn convert_filters(filters: &[StyloFilter], bounds: Rect) -> Option<Filter> {
     if filters.is_empty() {
         return None;
     }

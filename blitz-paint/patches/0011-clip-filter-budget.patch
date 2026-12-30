@@ -1,0 +1,153 @@
+Long clip paths and filters are paid for.
+
+diff --git a/src/filters.rs b/src/filters.rs
+index db9966f..2ed1537 100644
+--- a/src/filters.rs
++++ b/src/filters.rs
+@@ -5,7 +5,29 @@ pub(crate) use style::computed_values::filter::single_value::T as StyloFilter;
+ use anyrender::filters::{Filter, FilterEffect};
+ use kurbo::Rect;
+ 
+-pub(crate) fn convert_filters(filters: &[StyloFilter], bounds: Rect) -> Option<Filter> {
++use crate::budget::Budget;
++use crate::layers::LayerManager;
++
++/// Picacho patch: more functions than this on one element are none.
++const MOST_FUNCTIONS: usize = 100;
++
++/// The filter `filters` make, if a layer is left to carry it and the paint
++/// budget pays for its functions: it is made anew for every element's layer,
++/// and is as long as the sender likes.
++pub(crate) fn paid_filters(
++    filters: &[StyloFilter],
++    bounds: Rect,
++    layers: &LayerManager,
++    budget: &Budget,
++) -> Option<Filter> {
++    if filters.len() > MOST_FUNCTIONS || !layers.has_room() || !budget.take_if_there(filters.len())
++    {
++        return None;
++    }
++    convert_filters(filters, bounds)
++}
++
++fn convert_filters(filters: &[StyloFilter], bounds: Rect) -> Option<Filter> {
+     if filters.is_empty() {
+         return None;
+     }
+diff --git a/src/layers.rs b/src/layers.rs
+index 17764ca..2a7c1ed 100644
+--- a/src/layers.rs
++++ b/src/layers.rs
+@@ -16,6 +16,12 @@ pub(crate) struct LayerManager {
+ }
+ 
+ impl LayerManager {
++    /// Picacho patch: whether another layer would be pushed, asked before
++    /// what it would be clipped or filtered with is made.
++    pub(crate) fn has_room(&self) -> bool {
++        self.layers_used.get() <= LAYER_LIMIT
++    }
++
+     #[allow(clippy::too_many_arguments)]
+     pub(crate) fn maybe_with_layer<S: PaintScene, F: FnOnce(&mut S)>(
+         &self,
+@@ -61,8 +67,7 @@ impl LayerManager {
+         self.layers_wanted.update(|x| x + 1);
+ 
+         // Check if clips are above limit
+-        let layers_available = self.layers_used.get() <= LAYER_LIMIT;
+-        if !layers_available {
++        if !self.has_room() {
+             return false;
+         }
+ 
+diff --git a/src/render.rs b/src/render.rs
+index 91e1fdc..082a809 100644
+--- a/src/render.rs
++++ b/src/render.rs
+@@ -18,7 +18,7 @@ use crate::blend::convert_blend_mode;
+ use crate::budget::{Budget, off_screen};
+ use crate::color::{Color, ToColorColor};
+ use crate::debug_overlay::render_debug_overlay;
+-use crate::filters::convert_filters;
++use crate::filters::paid_filters;
+ use crate::kurbo_css::NonUniformRoundedRectRadii;
+ use crate::layers::LayerManager;
+ use crate::sizing::compute_object_fit;
+@@ -719,9 +719,12 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+                 let unscrolled_transform = cx.transform;
+ 
+                 let border_box = cx.frame.border_box_path().bounding_box();
+-                let filter = convert_filters(&effects.filter.0, border_box).map(Arc::new);
+-                let backdrop_filter =
+-                    convert_filters(&effects.backdrop_filter.0, border_box).map(Arc::new);
++                let paid = |filters| {
++                    paid_filters(filters, border_box, &self.layer_manager, &self.budget)
++                        .map(Arc::new)
++                };
++                let filter = paid(&effects.filter.0);
++                let backdrop_filter = paid(&effects.backdrop_filter.0);
+ 
+                 // Adjust effect layer clip by filter expansion area
+                 //
+diff --git a/src/render/clip_path.rs b/src/render/clip_path.rs
+index 75581aa..078704a 100644
+--- a/src/render/clip_path.rs
++++ b/src/render/clip_path.rs
+@@ -44,7 +44,18 @@ impl ElementCx<'_, '_> {
+     /// Compute the clip-path BezPath (if any) for this element.
+     /// Returns `None` if clip-path is `none` or unsupported.
+     pub(super) fn clip_path_shape(&self) -> Option<BezPath> {
+-        match self.style.get_clip_path() {
++        // Picacho patch: the path is made anew for every element's layer, and
++        // is as long as the sender likes.
++        let clip_path = self.style.get_clip_path();
++        if !self.context.layer_manager.has_room()
++            || !self
++                .context
++                .budget
++                .take_if_there(path_points(&clip_path) / POINTS_PER_UNIT)
++        {
++            return None;
++        }
++        match clip_path {
+             ClipPath::None => None,
+             ClipPath::Url(_) => {
+                 // URL references (e.g. `clip-path: url(#myClip)`) are not yet supported
+@@ -198,6 +209,35 @@ impl ElementCx<'_, '_> {
+     }
+ }
+ 
++/// Points of a clip path a unit of the paint budget pays for.
++const POINTS_PER_UNIT: usize = 32;
++
++/// How long the path `clip_path` makes is.
++fn path_points(clip_path: &ClipPath) -> usize {
++    let ClipPath::Shape(shape, _) = clip_path else {
++        return 0;
++    };
++    match &**shape {
++        GenericBasicShape::Polygon(polygon) => polygon.coordinates.len(),
++        // An arc becomes many curves.
++        GenericBasicShape::PathOrShape(GenericPathOrShapeFunction::Path(path)) => path
++            .commands()
++            .iter()
++            .map(|command| command_points(matches!(command, GenericShapeCommand::Arc { .. })))
++            .sum(),
++        GenericBasicShape::PathOrShape(GenericPathOrShapeFunction::Shape(shape)) => shape
++            .commands
++            .iter()
++            .map(|command| command_points(matches!(command, GenericShapeCommand::Arc { .. })))
++            .sum(),
++        _ => 0,
++    }
++}
++
++fn command_points(arc: bool) -> usize {
++    if arc { 16 } else { 1 }
++}
++
+ /// A resolved reference box in scaled pixel coordinates
+ #[derive(Clone, Copy)]
+ struct ReferenceBox {

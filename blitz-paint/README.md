@@ -157,6 +157,19 @@ Picacho's `display/html/svg_budget_tests.rs` checks this.
 
 Remove when upstream bounds what one scene may record.
 
+### 0011 Clip paths and filters
+
+`clip_path_shape` in `src/render/clip_path.rs`, and `paid_filters` in
+`src/filters.rs`. A clip path and a filter are made anew for every element's
+layer, so small messages could take gigabytes. Neither is made where no layer is left. A clip path takes a unit
+of 0004's budget for 32 points and a filter one for each function; one that
+can't be paid for is left out, as is a filter of more than 100 functions.
+`backdrop-filter` and `clip-path: path()` go the same way. Needs 0004.
+
+Picacho's `display/html/svg_budget_tests.rs` checks this.
+
+Remove when upstream bounds what one scene may record.
+
 ## Upgrading
 
 ```sh

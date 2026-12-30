@@ -16,6 +16,12 @@ pub(crate) struct LayerManager {
 }
 
 impl LayerManager {
+    /// Picacho patch: whether another layer would be pushed, asked before
+    /// what it would be clipped or filtered with is made.
+    pub(crate) fn has_room(&self) -> bool {
+        self.layers_used.get() <= LAYER_LIMIT
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn maybe_with_layer<S: PaintScene, F: FnOnce(&mut S)>(
         &self,
@@ -61,8 +67,7 @@ impl LayerManager {
         self.layers_wanted.update(|x| x + 1);
 
         // Check if clips are above limit
-        let layers_available = self.layers_used.get() <= LAYER_LIMIT;
-        if !layers_available {
+        if !self.has_room() {
             return false;
         }
 
