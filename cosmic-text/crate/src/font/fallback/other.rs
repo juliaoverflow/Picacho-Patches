@@ -27,8 +27,24 @@ impl Fallback for PlatformFallback {
 }
 
 // Fallbacks to use after any script specific fallbacks
+#[cfg(not(target_os = "android"))]
 const fn common_fallback() -> &'static [&'static str] {
     &[]
+}
+
+// Android's own families: asked before every other face, and all there is
+// until `FontSystem::prepare_fallback` has read the rest.
+#[cfg(target_os = "android")]
+const fn common_fallback() -> &'static [&'static str] {
+    &[
+        "Noto Sans",
+        "Noto Sans CJK JP",
+        "Noto Sans Devanagari",
+        "Noto Naskh Arabic",
+        "Noto Sans Arabic",
+        "Noto Sans Hebrew",
+        "Noto Sans Thai",
+    ]
 }
 
 // Fallbacks to never use

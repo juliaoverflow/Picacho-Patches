@@ -104,6 +104,10 @@ path = "tests/wrap_stability.rs"
 name = "wrap_word_fallback"
 path = "tests/wrap_word_fallback.rs"
 
+[[test]]
+name = "missing_characters"
+path = "tests/missing_characters.rs"
+
 [[bench]]
 name = "layout"
 path = "benches/layout.rs"
@@ -195,6 +199,10 @@ default-features = false
 
 [dependencies.unicode-linebreak]
 version = "0.1.5"
+
+[dependencies.unicode-normalization]
+version = "0.1.22"
+default-features = false
 
 [dependencies.unicode-script]
 version = "0.5.8"

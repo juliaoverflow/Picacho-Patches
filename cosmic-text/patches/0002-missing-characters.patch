@@ -1,0 +1,735 @@
+A character the preset fonts lack is looked for only in faces that have it, by their character maps; one no face has ends the search.
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 222c8bc..7d60d2f 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -104,6 +104,10 @@ path = "tests/wrap_stability.rs"
+ name = "wrap_word_fallback"
+ path = "tests/wrap_word_fallback.rs"
+ 
++[[test]]
++name = "missing_characters"
++path = "tests/missing_characters.rs"
++
+ [[bench]]
+ name = "layout"
+ path = "benches/layout.rs"
+@@ -196,6 +200,10 @@ default-features = false
+ [dependencies.unicode-linebreak]
+ version = "0.1.5"
+ 
++[dependencies.unicode-normalization]
++version = "0.1.22"
++default-features = false
++
+ [dependencies.unicode-script]
+ version = "0.5.8"
+ 
+diff --git a/src/font/coverage.rs b/src/font/coverage.rs
+new file mode 100644
+index 0000000..c4b6423
+--- /dev/null
++++ b/src/font/coverage.rs
+@@ -0,0 +1,220 @@
++//! Which faces have which characters, so that a character the preset fonts
++//! lack is looked for only in faces that have it.
++
++use alloc::boxed::Box;
++use alloc::sync::Arc;
++use alloc::vec::Vec;
++use skrifa::MetadataProvider as _;
++
++use crate::{HashMap, HashSet};
++
++/// Characters as sorted, disjoint, inclusive ranges.
++type Ranges = Box<[(u32, u32)]>;
++
++/// The characters of every face, read from their character maps.
++#[derive(Default)]
++pub(crate) struct Coverage {
++    /// Faces with the same characters (the weights of a family) share an entry.
++    sets: HashMap<Ranges, Vec<fontdb::ID>>,
++    seen: HashSet<fontdb::ID>,
++}
++
++impl Coverage {
++    /// Reads the faces of `db` that weren't read yet.
++    pub(crate) fn add(&mut self, db: &fontdb::Database) {
++        for face in db.faces() {
++            if !self.seen.insert(face.id) {
++                continue;
++            }
++            let ranges = db.with_face_data(face.id, |data, index| {
++                let font = skrifa::FontRef::from_index(data, index).ok()?;
++                let mut chars: Vec<u32> = font.charmap().mappings().map(|(c, _)| c).collect();
++                chars.sort_unstable();
++                let mut ranges: Vec<(u32, u32)> = Vec::new();
++                for c in chars {
++                    match ranges.last_mut() {
++                        Some(last) if c <= last.1 + 1 => last.1 = c,
++                        _ => ranges.push((c, c)),
++                    }
++                }
++                Some(ranges.into_boxed_slice())
++            });
++            if let Some(Some(ranges)) = ranges {
++                self.sets.entry(ranges).or_default().push(face.id);
++            }
++        }
++    }
++
++    pub(crate) fn faces_with(&self, c: char) -> Arc<[fontdb::ID]> {
++        let c = u32::from(c);
++        self.sets
++            .iter()
++            .filter(|(ranges, _)| {
++                let after = ranges.partition_point(|&(start, _)| start <= c);
++                after > 0 && ranges[after - 1].1 >= c
++            })
++            .flat_map(|(_, faces)| faces.iter().copied())
++            .collect()
++    }
++}
++
++/// [`Coverage`] as far as it is known.
++#[derive(Default)]
++pub(crate) struct LazyCoverage {
++    ready: Option<Coverage>,
++    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
++    building: Option<std::thread::JoinHandle<Coverage>>,
++    /// Faces may have been added since `ready` was read.
++    faces_added: bool,
++    /// Text was shaped while reading, and lacks glyphs.
++    missed: bool,
++    by_char: HashMap<char, Arc<[fontdb::ID]>>,
++}
++
++impl LazyCoverage {
++    const BY_CHAR_LIMIT: usize = 4096;
++
++    pub(crate) fn database_changed(&mut self) {
++        self.faces_added = true;
++        self.by_char.clear();
++    }
++
++    /// Starts reading on a thread of its own, if nothing was read yet.
++    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
++    pub(crate) fn build_in_background(
++        &mut self,
++        db: &fontdb::Database,
++        hold: impl FnOnce() + Send + 'static,
++    ) {
++        if self.ready.is_some() || self.building.is_some() {
++            return;
++        }
++        let db = db.clone();
++        self.building = std::thread::Builder::new()
++            .name("font-coverage".into())
++            .spawn(move || {
++                hold();
++                let mut coverage = Coverage::default();
++                coverage.add(&db);
++                coverage
++            })
++            .ok();
++    }
++
++    pub(crate) fn note_missed(&mut self) {
++        self.missed = true;
++    }
++
++    /// See [`crate::FontSystem::poll_fallback`].
++    pub(crate) fn poll(&mut self) -> Option<bool> {
++        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
++        if let Some(building) = &self.building {
++            if !building.is_finished() {
++                return None;
++            }
++            self.wait();
++        }
++        Some(core::mem::take(&mut self.missed))
++    }
++
++    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
++    pub(crate) fn is_building(&self) -> bool {
++        self.building.is_some()
++    }
++
++    /// Takes over what a background thread has read, waiting for it.
++    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
++    pub(crate) fn wait(&mut self) {
++        if let Some(building) = self.building.take() {
++            self.ready = building.join().ok();
++            self.faces_added = true;
++        }
++    }
++
++    /// The faces that have `c`. `None` while a background thread is still
++    /// reading; this never waits for it. Without one, reads here and now.
++    pub(crate) fn faces_with(
++        &mut self,
++        db: &fontdb::Database,
++        c: char,
++    ) -> Option<Arc<[fontdb::ID]>> {
++        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
++        if let Some(building) = &self.building {
++            if !building.is_finished() {
++                return None;
++            }
++            self.wait();
++        }
++        if self.ready.is_none() {
++            self.faces_added = true;
++        }
++        let coverage = self.ready.get_or_insert_with(Coverage::default);
++        if core::mem::take(&mut self.faces_added) {
++            coverage.add(db);
++            self.by_char.clear();
++        }
++        if self.by_char.len() >= Self::BY_CHAR_LIMIT {
++            self.by_char.clear();
++        }
++        Some(
++            self.by_char
++                .entry(c)
++                .or_insert_with(|| coverage.faces_with(c))
++                .clone(),
++        )
++    }
++}
++
++#[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
++mod tests {
++    use crate::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping};
++
++    fn missing(font_system: &mut FontSystem) -> usize {
++        let mut buffer = Buffer::new(font_system, Metrics::new(14.0, 20.0));
++        let attrs = Attrs::new().family(Family::Name("Inter"));
++        buffer.set_text("a\u{5d0}", &attrs, Shaping::Advanced, None);
++        buffer.shape_until_scroll(font_system, false);
++        let glyphs = buffer.layout_runs().flat_map(|run| run.glyphs.iter());
++        glyphs.filter(|glyph| glyph.glyph_id == 0).count()
++    }
++
++    #[test]
++    fn text_shaped_while_reading_is_reported_and_has_its_glyphs_after() {
++        let mut db = fontdb::Database::new();
++        for file in ["fonts/Inter-Regular.ttf", "fonts/NotoSansHebrew.ttf"] {
++            db.load_font_file(file).unwrap();
++        }
++        let mut font_system =
++            FontSystem::new_with_locale_and_db_and_fallback("en-US".into(), db, NoPresets);
++        let (go, held) = std::sync::mpsc::channel::<()>();
++        font_system.prepare_fallback_after(move || _ = held.recv());
++        assert_eq!(missing(&mut font_system), 1);
++        assert_eq!(font_system.poll_fallback(), None);
++
++        drop(go);
++        let missed = loop {
++            match font_system.poll_fallback() {
++                Some(missed) => break missed,
++                None => std::thread::yield_now(),
++            }
++        };
++        assert!(missed);
++        assert_eq!(missing(&mut font_system), 0);
++        // Reported once.
++        assert_eq!(font_system.poll_fallback(), Some(false));
++    }
++
++    struct NoPresets;
++
++    impl crate::Fallback for NoPresets {
++        fn common_fallback(&self) -> &[&'static str] {
++            &[]
++        }
++        fn forbidden_fallback(&self) -> &[&'static str] {
++            &[]
++        }
++        fn script_fallback(&self, _: unicode_script::Script, _: &str) -> &[&'static str] {
++            &[]
++        }
++    }
++}
+diff --git a/src/font/fallback/mod.rs b/src/font/fallback/mod.rs
+index 7ee9a6f..a264f18 100644
+--- a/src/font/fallback/mod.rs
++++ b/src/font/fallback/mod.rs
+@@ -8,7 +8,7 @@ use core::{mem, ops::Range};
+ use fontdb::Family;
+ use unicode_script::Script;
+ 
+-use crate::{BuildHasher, Font, FontMatchKey, FontSystem, HashMap, ShapeBuffer};
++use crate::{BuildHasher, Font, FontMatchKey, FontSystem, HashMap, HashSet, ShapeBuffer};
+ 
+ #[cfg(not(any(all(unix, not(target_os = "android")), target_os = "windows")))]
+ #[path = "other.rs"]
+@@ -194,6 +194,9 @@ pub struct FontFallbackIter<'a> {
+     other_i: usize,
+     end: bool,
+     ideal_weight: fontdb::Weight,
++    /// Where set, the faces that may help where no preset family did: the
++    /// monospace fallbacks and the last resort are held to these.
++    useful: Option<HashSet<fontdb::ID>>,
+ }
+ 
+ impl<'a> FontFallbackIter<'a> {
+@@ -221,9 +224,78 @@ impl<'a> FontFallbackIter<'a> {
+             other_i: 0,
+             end: false,
+             ideal_weight,
++            useful: None,
+         }
+     }
+ 
++    /// Holds the faces beyond the preset families to those that have a
++    /// character of the `clusters` which `first` lacks. False if no face at
++    /// all can do more for them than `first` did.
++    pub(crate) fn look_for<'c>(
++        &mut self,
++        first: &Font,
++        clusters: impl Iterator<Item = &'c str>,
++    ) -> bool {
++        let charmap = first.as_swash().charmap();
++        let mut faces: HashSet<fontdb::ID> = HashSet::default();
++        for cluster in clusters {
++            if !cluster
++                .chars()
++                .any(|c| charmap.map(c) == 0 && !is_default_ignorable(c))
++            {
++                continue;
++            }
++            // A cluster is only taken from a face that has all of it, so only
++            // those are asked for. What draws nothing needn't be in it.
++            let mut whole: Option<Vec<fontdb::ID>> = None;
++            for c in cluster
++                .chars()
++                .filter(|&c| !is_default_ignorable(c) && !c.is_whitespace())
++            {
++                let Some(found) = self.faces_for(c) else {
++                    // Not read yet: the preset families only.
++                    self.useful = Some(HashSet::default());
++                    return true;
++                };
++                match &mut whole {
++                    None => whole = Some(found),
++                    Some(whole) => keep_shared(whole, &found),
++                }
++                if whole.as_ref().is_some_and(Vec::is_empty) {
++                    break;
++                }
++            }
++            faces.extend(whole.unwrap_or_default());
++        }
++        let any = !faces.is_empty();
++        self.useful = Some(faces);
++        any
++    }
++
++    /// The faces that have `c`, and those that have all its canonical parts,
++    /// which the shaper can draw it from.
++    fn faces_for(&mut self, c: char) -> Option<Vec<fontdb::ID>> {
++        let mut found = self.font_system.faces_with(c)?.to_vec();
++        let mut parts = Vec::new();
++        unicode_normalization::char::decompose_canonical(c, |part| parts.push(part));
++        if parts != [c] {
++            let mut whole: Option<Vec<fontdb::ID>> = None;
++            for part in parts {
++                let faces = self.font_system.faces_with(part)?;
++                match &mut whole {
++                    None => whole = Some(faces.to_vec()),
++                    Some(whole) => keep_shared(whole, &faces),
++                }
++            }
++            found.extend(whole.unwrap_or_default());
++        }
++        Some(found)
++    }
++
++    fn is_useful(&self, id: fontdb::ID) -> bool {
++        self.useful.as_ref().is_none_or(|faces| faces.contains(&id))
++    }
++
+     pub fn check_missing(&self, word: &str) {
+         if self.end {
+             missing_warn!(
+@@ -287,7 +359,10 @@ impl<'a> FontFallbackIter<'a> {
+     }
+ 
+     fn next_item(&mut self, fallbacks: &Fallbacks) -> Option<<Self as Iterator>::Item> {
+-        if let Some(fallback_info) = self.font_system.monospace_fallbacks_buffer.pop_first() {
++        while let Some(fallback_info) = self.font_system.monospace_fallbacks_buffer.pop_first() {
++            if !self.is_useful(fallback_info.id) {
++                continue;
++            }
+             if let Some(font) = self
+                 .font_system
+                 .get_font(fallback_info.id, self.ideal_weight)
+@@ -470,6 +545,9 @@ impl<'a> FontFallbackIter<'a> {
+         while self.other_i < self.font_match_keys.len() {
+             let id = self.font_match_keys[self.other_i].id;
+             self.other_i += 1;
++            if !self.is_useful(id) {
++                continue;
++            }
+             if forbidden_families
+                 .iter()
+                 .all(|family_name| !self.face_contains_family(id, family_name))
+@@ -494,3 +572,43 @@ impl Iterator for FontFallbackIter<'_> {
+         item
+     }
+ }
++
++fn keep_shared(faces: &mut Vec<fontdb::ID>, other: &[fontdb::ID]) {
++    let other: HashSet<fontdb::ID> = other.iter().copied().collect();
++    faces.retain(|id| other.contains(id));
++}
++
++/// Characters that draw nothing, which a font needn't have. The shaper doesn't
++/// hide the Hangul fillers (U+115F, U+1160, U+3164, U+FFA0), so those are
++/// looked for like any other.
++fn is_default_ignorable(c: char) -> bool {
++    matches!(
++        c,
++        '\u{ad}'
++            | '\u{34f}'
++            | '\u{61c}'
++            | '\u{fff0}'..='\u{fff8}'
++            | '\u{1d173}'..='\u{1d17a}'
++            | '\u{180b}'..='\u{180f}'
++            | '\u{17b4}'..='\u{17b5}'
++            | '\u{200b}'..='\u{200f}'
++            | '\u{202a}'..='\u{202e}'
++            | '\u{2060}'..='\u{206f}'
++            | '\u{fe00}'..='\u{fe0f}'
++            | '\u{feff}'
++            | '\u{e0000}'..='\u{e0fff}'
++    )
++}
++
++#[cfg(test)]
++mod tests {
++    use super::is_default_ignorable;
++
++    #[test]
++    fn hangul_fillers_are_looked_for() {
++        // They draw blank: left to the first font, they would be boxes.
++        for c in ['\u{115f}', '\u{1160}', '\u{3164}', '\u{ffa0}'] {
++            assert!(!is_default_ignorable(c), "{c:?}");
++        }
++    }
++}
+diff --git a/src/font/fallback/other.rs b/src/font/fallback/other.rs
+index 77d821a..68da88e 100644
+--- a/src/font/fallback/other.rs
++++ b/src/font/fallback/other.rs
+@@ -27,10 +27,26 @@ impl Fallback for PlatformFallback {
+ }
+ 
+ // Fallbacks to use after any script specific fallbacks
++#[cfg(not(target_os = "android"))]
+ const fn common_fallback() -> &'static [&'static str] {
+     &[]
+ }
+ 
++// Android's own families: asked before every other face, and all there is
++// until `FontSystem::prepare_fallback` has read the rest.
++#[cfg(target_os = "android")]
++const fn common_fallback() -> &'static [&'static str] {
++    &[
++        "Noto Sans",
++        "Noto Sans CJK JP",
++        "Noto Sans Devanagari",
++        "Noto Naskh Arabic",
++        "Noto Sans Arabic",
++        "Noto Sans Hebrew",
++        "Noto Sans Thai",
++    ]
++}
++
+ // Fallbacks to never use
+ const fn forbidden_fallback() -> &'static [&'static str] {
+     &[]
+diff --git a/src/font/mod.rs b/src/font/mod.rs
+index f7b09e0..39e15ec 100644
+--- a/src/font/mod.rs
++++ b/src/font/mod.rs
+@@ -18,6 +18,7 @@ use alloc::vec::Vec;
+ use fontdb::Style;
+ use self_cell::self_cell;
+ 
++mod coverage;
+ pub mod fallback;
+ pub use fallback::{Fallback, PlatformFallback};
+ 
+diff --git a/src/font/system.rs b/src/font/system.rs
+index 6542289..f011d11 100644
+--- a/src/font/system.rs
++++ b/src/font/system.rs
+@@ -14,6 +14,7 @@ use skrifa::MetadataProvider;
+ pub use fontdb;
+ pub use harfrust;
+ 
++use super::coverage::LazyCoverage;
+ use super::fallback::{Fallback, Fallbacks, MonospaceFallbackInfo, PlatformFallback};
+ 
+ // The fields are used in the derived Ord implementation for sorting fallback candidates.
+@@ -163,6 +164,9 @@ pub struct FontSystem {
+     #[cfg(feature = "shape-run-cache")]
+     pub shape_run_cache: crate::ShapeRunCache,
+ 
++    /// Which faces have which characters, for those the preset fonts lack.
++    coverage: LazyCoverage,
++
+     /// List of fallbacks
+     pub(crate) dyn_fallback: Box<dyn Fallback>,
+ 
+@@ -261,6 +265,7 @@ impl FontSystem {
+             monospace_font_ids,
+             per_script_monospace_font_ids,
+             font_cache: HashMap::default(),
++            coverage: LazyCoverage::default(),
+             font_matches_cache: HashMap::default(),
+             font_codepoint_support_info_cache: HashMap::default(),
+             monospace_fallbacks_buffer: BTreeSet::default(),
+@@ -290,9 +295,55 @@ impl FontSystem {
+     /// Get a mutable reference to the database.
+     pub fn db_mut(&mut self) -> &mut fontdb::Database {
+         self.font_matches_cache.clear();
++        self.coverage.database_changed();
+         &mut self.db
+     }
+ 
++    /// Reads which characters each face has on a background thread, once.
++    ///
++    /// A character the preset fonts lack is looked for only in faces that
++    /// have it. Without this call they are read while shaping, when the first
++    /// such character is met. With it, shaping never waits for them: until
++    /// they are read, only the preset fonts are tried.
++    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
++    pub fn prepare_fallback(&mut self) {
++        self.prepare_fallback_after(|| ());
++    }
++
++    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
++    pub(crate) fn prepare_fallback_after(&mut self, hold: impl FnOnce() + Send + 'static) {
++        self.coverage.build_in_background(&self.db, hold);
++    }
++
++    /// Waits for [`Self::prepare_fallback`] to be done.
++    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
++    pub fn wait_for_fallback(&mut self) {
++        self.coverage.wait();
++    }
++
++    /// Whether the read [`Self::prepare_fallback`] started is done, without
++    /// waiting for it: `None` while it goes on. Then `Some(true)`, once, if
++    /// text shaped meanwhile lacks glyphs it may have when shaped again.
++    pub fn poll_fallback(&mut self) -> Option<bool> {
++        self.coverage.poll()
++    }
++
++    pub(crate) fn fallback_pending(&self) -> bool {
++        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
++        return self.coverage.is_building();
++        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
++        false
++    }
++
++    pub(crate) fn note_missed_fallback(&mut self) {
++        self.coverage.note_missed();
++    }
++
++    /// The faces that have `c`; `None` while they are being read.
++    pub(crate) fn faces_with(&mut self, c: char) -> Option<Arc<[fontdb::ID]>> {
++        self.coverage.faces_with(&self.db, c)
++    }
++
+     /// Consume this [`FontSystem`] and return the locale and database.
+     pub fn into_locale_and_db(self) -> (String, fontdb::Database) {
+         (self.locale, self.db)
+diff --git a/src/shape.rs b/src/shape.rs
+index 019cae2..645d6d3 100644
+--- a/src/shape.rs
++++ b/src/shape.rs
+@@ -323,7 +323,23 @@ fn shape_run(
+         )
+     };
+ 
+-    //TODO: improve performance!
++    // The clusters still missing, each once: their glyphs are side by side.
++    macro_rules! missing_clusters {
++        () => {{
++            let mut last = None;
++            glyphs[glyph_start..]
++                .iter()
++                .filter(|glyph| missing.contains(&glyph.start))
++                .filter(move |glyph| last.replace(glyph.start) != Some(glyph.start))
++                .map(|glyph| &line[glyph.start..glyph.end])
++        }};
++    }
++
++    let first = font;
++    if !missing.is_empty() && !font_iter.look_for(&first, missing_clusters!()) {
++        missing.clear();
++    }
++
+     while !missing.is_empty() {
+         let Some(font) = font_iter.next() else {
+             break;
+@@ -376,11 +392,20 @@ fn shape_run(
+         } else {
+             (&mut glyphs[glyph_start..]).sort_by(|a, b| a.start.cmp(&b.start));
+         }
++
++        // Only faces that can still help are tried.
++        if !missing.is_empty() && !font_iter.look_for(&first, missing_clusters!()) {
++            break;
++        }
+     }
+ 
+     // Debug missing font fallbacks
+     font_iter.check_missing(&line[start_run..end_run]);
+ 
++    if font_system.fallback_pending() && glyphs[glyph_start..].iter().any(|g| g.glyph_id == 0) {
++        font_system.note_missed_fallback();
++    }
++
+     /*
+     for glyph in glyphs.iter() {
+         log::trace!("'{}': {}, {}, {}, {}", &line[glyph.start..glyph.end], glyph.x_advance, glyph.y_advance, glyph.x_offset, glyph.y_offset);
+diff --git a/tests/missing_characters.rs b/tests/missing_characters.rs
+new file mode 100644
+index 0000000..394ae10
+--- /dev/null
++++ b/tests/missing_characters.rs
+@@ -0,0 +1,128 @@
++//! A character the chosen font lacks is looked for only in faces that have it.
++
++use cosmic_text::{fontdb, Attrs, Buffer, Fallback, Family, FontSystem, Metrics, Shaping};
++use unicode_script::Script;
++
++/// No preset families, so every other face is the last resort.
++struct NoPresets;
++
++impl Fallback for NoPresets {
++    fn common_fallback(&self) -> &[&'static str] {
++        &[]
++    }
++    fn forbidden_fallback(&self) -> &[&'static str] {
++        &[]
++    }
++    fn script_fallback(&self, _script: Script, _locale: &str) -> &[&'static str] {
++        &[]
++    }
++}
++
++const FIRA: &str = "fonts/FiraMono-Medium.ttf";
++const ARABIC: &str = "fonts/NotoSansArabic.ttf";
++const HEBREW: &str = "fonts/NotoSansHebrew.ttf";
++const INTER: &str = "fonts/Inter-Regular.ttf";
++
++/// A private use character none of the fonts here has.
++const NOWHERE: char = '\u{10fffd}';
++
++fn font_system(files: &[&str]) -> FontSystem {
++    let mut db = fontdb::Database::new();
++    for file in files {
++        db.load_font_file(file).unwrap();
++    }
++    FontSystem::new_with_locale_and_db_and_fallback("en-US".into(), db, NoPresets)
++}
++
++/// Each glyph's byte index, face and id, in visual order.
++fn shape(font_system: &mut FontSystem, text: &str) -> Vec<(usize, fontdb::ID, u16)> {
++    let mut buffer = Buffer::new(font_system, Metrics::new(14.0, 20.0));
++    let attrs = Attrs::new().family(Family::Name("Inter"));
++    buffer.set_text(text, &attrs, Shaping::Advanced, None);
++    buffer.shape_until_scroll(font_system, false);
++    buffer
++        .layout_runs()
++        .flat_map(|run| run.glyphs.iter())
++        .map(|g| (g.start, g.font_id, g.glyph_id))
++        .collect()
++}
++
++/// The files shaping has opened: it keeps those it tries mapped.
++fn tried(font_system: &FontSystem) -> usize {
++    font_system
++        .db()
++        .faces()
++        .filter(|face| matches!(face.source, fontdb::Source::SharedFile(..)))
++        .count()
++}
++
++fn family(font_system: &FontSystem, id: fontdb::ID) -> String {
++    font_system.db().face(id).unwrap().families[0].0.clone()
++}
++
++#[test]
++fn a_character_no_face_has_tries_no_other_face() {
++    let mut font_system = font_system(&[INTER, FIRA, ARABIC, HEBREW]);
++    let glyphs = shape(&mut font_system, &format!("a{NOWHERE}b {NOWHERE}{NOWHERE}"));
++    assert!(glyphs.iter().any(|g| g.2 == 0));
++    assert_eq!(tried(&font_system), 1);
++}
++
++#[test]
++fn only_faces_that_have_a_missing_character_are_tried() {
++    let mut font_system = font_system(&[INTER, FIRA, ARABIC, HEBREW]);
++    let glyphs = shape(&mut font_system, &format!("ab\u{5d0}\u{5d1}{NOWHERE}cd"));
++    assert_eq!(tried(&font_system), 2);
++    for (start, face, id) in glyphs {
++        let hebrew = (2..6).contains(&start);
++        assert_eq!(family(&font_system, face) == "Noto Sans Hebrew", hebrew);
++        assert_eq!(id == 0, (6..10).contains(&start));
++    }
++}
++
++#[test]
++fn a_cluster_no_face_has_all_of_tries_no_other_face() {
++    let mut font_system = font_system(&[INTER, FIRA, ARABIC, HEBREW]);
++    // Hebrew letters with an Arabic vowel sign.
++    let glyphs = shape(&mut font_system, "\u{5d0}\u{64e} \u{5d1}\u{64e}");
++    assert!(glyphs.iter().any(|g| g.2 == 0));
++    assert_eq!(tried(&font_system), 1);
++}
++
++#[test]
++fn glyphs_taken_over_keep_their_order() {
++    let mut font_system = font_system(&[INTER, ARABIC, HEBREW]);
++    let text = "a\u{5d0}b\u{5d1}c\u{5d2}".repeat(20);
++    let starts: Vec<usize> = shape(&mut font_system, &text).iter().map(|g| g.0).collect();
++    let mut sorted = starts.clone();
++    sorted.sort_unstable();
++    sorted.dedup();
++    assert_eq!(sorted.len(), 120);
++    assert_eq!(starts.len(), 120);
++
++    // Right to left, the marks of a cluster staying with it.
++    let text = "\u{628}\u{64e}\u{627}\u{628}".repeat(20);
++    let glyphs = shape(&mut font_system, &text);
++    assert!(glyphs.iter().all(|g| g.2 != 0));
++    assert!(glyphs
++        .iter()
++        .all(|g| family(&font_system, g.1) == "Noto Sans Arabic"));
++}
++
++#[test]
++fn a_font_added_later_is_found() {
++    let mut font_system = font_system(&[INTER]);
++    let has = |glyphs: Vec<(usize, fontdb::ID, u16)>| glyphs.iter().all(|g| g.2 != 0);
++    assert!(!has(shape(&mut font_system, "\u{5d0}")));
++    font_system.db_mut().load_font_file(HEBREW).unwrap();
++    assert!(has(shape(&mut font_system, "\u{5d0}")));
++}
++
++#[test]
++fn characters_read_in_the_background_are_found() {
++    let mut font_system = font_system(&[INTER, HEBREW]);
++    font_system.prepare_fallback();
++    font_system.wait_for_fallback();
++    let glyphs = shape(&mut font_system, "\u{5d0}");
++    assert!(glyphs.iter().all(|g| g.2 != 0));
++}

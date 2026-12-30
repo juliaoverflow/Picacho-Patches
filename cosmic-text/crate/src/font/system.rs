@@ -14,6 +14,7 @@ use skrifa::MetadataProvider;
 pub use fontdb;
 pub use harfrust;
 
+use super::coverage::LazyCoverage;
 use super::fallback::{Fallback, Fallbacks, MonospaceFallbackInfo, PlatformFallback};
 
 // The fields are used in the derived Ord implementation for sorting fallback candidates.
@@ -163,6 +164,9 @@ pub struct FontSystem {
     #[cfg(feature = "shape-run-cache")]
     pub shape_run_cache: crate::ShapeRunCache,
 
+    /// Which faces have which characters, for those the preset fonts lack.
+    coverage: LazyCoverage,
+
     /// List of fallbacks
     pub(crate) dyn_fallback: Box<dyn Fallback>,
 
@@ -261,6 +265,7 @@ impl FontSystem {
             monospace_font_ids,
             per_script_monospace_font_ids,
             font_cache: HashMap::default(),
+            coverage: LazyCoverage::default(),
             font_matches_cache: HashMap::default(),
             font_codepoint_support_info_cache: HashMap::default(),
             monospace_fallbacks_buffer: BTreeSet::default(),
@@ -290,7 +295,53 @@ impl FontSystem {
     /// Get a mutable reference to the database.
     pub fn db_mut(&mut self) -> &mut fontdb::Database {
         self.font_matches_cache.clear();
+        self.coverage.database_changed();
         &mut self.db
+    }
+
+    /// Reads which characters each face has on a background thread, once.
+    ///
+    /// A character the preset fonts lack is looked for only in faces that
+    /// have it. Without this call they are read while shaping, when the first
+    /// such character is met. With it, shaping never waits for them: until
+    /// they are read, only the preset fonts are tried.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub fn prepare_fallback(&mut self) {
+        self.prepare_fallback_after(|| ());
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn prepare_fallback_after(&mut self, hold: impl FnOnce() + Send + 'static) {
+        self.coverage.build_in_background(&self.db, hold);
+    }
+
+    /// Waits for [`Self::prepare_fallback`] to be done.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub fn wait_for_fallback(&mut self) {
+        self.coverage.wait();
+    }
+
+    /// Whether the read [`Self::prepare_fallback`] started is done, without
+    /// waiting for it: `None` while it goes on. Then `Some(true)`, once, if
+    /// text shaped meanwhile lacks glyphs it may have when shaped again.
+    pub fn poll_fallback(&mut self) -> Option<bool> {
+        self.coverage.poll()
+    }
+
+    pub(crate) fn fallback_pending(&self) -> bool {
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        return self.coverage.is_building();
+        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+        false
+    }
+
+    pub(crate) fn note_missed_fallback(&mut self) {
+        self.coverage.note_missed();
+    }
+
+    /// The faces that have `c`; `None` while they are being read.
+    pub(crate) fn faces_with(&mut self, c: char) -> Option<Arc<[fontdb::ID]>> {
+        self.coverage.faces_with(&self.db, c)
     }
 
     /// Consume this [`FontSystem`] and return the locale and database.

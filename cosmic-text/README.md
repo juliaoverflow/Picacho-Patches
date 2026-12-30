@@ -1,0 +1,47 @@
+# cosmic-text
+
+Upstream: [`cosmic-text`](https://crates.io/crates/cosmic-text) 0.19.0, from
+[pop-os/cosmic-text](https://github.com/pop-os/cosmic-text).
+License: MIT or Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`). Copyright
+belongs to System76 and the cosmic-text authors.
+
+`crate/` is the crates.io release with `patches/` applied in order.
+
+## Patches
+
+### 0001 Linear font fallback
+
+Taking over the glyphs of a fallback font was `Vec::contains`, `remove` and
+`insert` for each glyph, quadratic in a word's length.
+This is upstream's commit
+[2b4c6bee](https://github.com/pop-os/cosmic-text/commit/2b4c6bee34d7636ff9253d4465aef6f377b6ba38)
+("fix: non-quadratic font fallback", by Mim van den Bos), as it is.
+
+Remove with the first release after 0.19.0.
+
+### 0002 Characters are looked for only in faces that have them
+
+While a word had a character no preset font has, every installed face was
+shaped with it in turn, and again for the next word; each stayed mapped.
+One mail with a few such characters froze the window for seconds.
+
+Now the character maps say which faces have which characters
+(`src/font/coverage.rs`). The faces beyond the preset families are held to
+those that have a missing one, and where none has any, the search ends at
+once. A cluster is only taken from a face that has all of it, so only faces
+with all its characters (or all their canonical parts) are asked for; what
+draws nothing, and white space, needn't be in them.
+
+`FontSystem::prepare_fallback` reads the maps on a background thread; until
+it is done only the preset families are tried, and shaping never waits.
+Without the call they are read the first time such a character is shaped.
+`db_mut` has the faces added since read the next time.
+`FontSystem::poll_fallback` says, without waiting, when the read is done and
+whether text shaped meanwhile lacks glyphs, so that it can be shaped again.
+On Android, which had no preset families, Noto's are now preset: they are all
+there is during the read.
+Adds a dependency on `unicode-normalization`.
+
+`cargo test --test missing_characters` and `cargo test --lib`.
+
+Not yet offered upstream.

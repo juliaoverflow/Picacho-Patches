@@ -8,7 +8,7 @@ use core::{mem, ops::Range};
 use fontdb::Family;
 use unicode_script::Script;
 
-use crate::{BuildHasher, Font, FontMatchKey, FontSystem, HashMap, ShapeBuffer};
+use crate::{BuildHasher, Font, FontMatchKey, FontSystem, HashMap, HashSet, ShapeBuffer};
 
 #[cfg(not(any(all(unix, not(target_os = "android")), target_os = "windows")))]
 #[path = "other.rs"]
@@ -194,6 +194,9 @@ pub struct FontFallbackIter<'a> {
     other_i: usize,
     end: bool,
     ideal_weight: fontdb::Weight,
+    /// Where set, the faces that may help where no preset family did: the
+    /// monospace fallbacks and the last resort are held to these.
+    useful: Option<HashSet<fontdb::ID>>,
 }
 
 impl<'a> FontFallbackIter<'a> {
@@ -221,7 +224,76 @@ impl<'a> FontFallbackIter<'a> {
             other_i: 0,
             end: false,
             ideal_weight,
+            useful: None,
         }
+    }
+
+    /// Holds the faces beyond the preset families to those that have a
+    /// character of the `clusters` which `first` lacks. False if no face at
+    /// all can do more for them than `first` did.
+    pub(crate) fn look_for<'c>(
+        &mut self,
+        first: &Font,
+        clusters: impl Iterator<Item = &'c str>,
+    ) -> bool {
+        let charmap = first.as_swash().charmap();
+        let mut faces: HashSet<fontdb::ID> = HashSet::default();
+        for cluster in clusters {
+            if !cluster
+                .chars()
+                .any(|c| charmap.map(c) == 0 && !is_default_ignorable(c))
+            {
+                continue;
+            }
+            // A cluster is only taken from a face that has all of it, so only
+            // those are asked for. What draws nothing needn't be in it.
+            let mut whole: Option<Vec<fontdb::ID>> = None;
+            for c in cluster
+                .chars()
+                .filter(|&c| !is_default_ignorable(c) && !c.is_whitespace())
+            {
+                let Some(found) = self.faces_for(c) else {
+                    // Not read yet: the preset families only.
+                    self.useful = Some(HashSet::default());
+                    return true;
+                };
+                match &mut whole {
+                    None => whole = Some(found),
+                    Some(whole) => keep_shared(whole, &found),
+                }
+                if whole.as_ref().is_some_and(Vec::is_empty) {
+                    break;
+                }
+            }
+            faces.extend(whole.unwrap_or_default());
+        }
+        let any = !faces.is_empty();
+        self.useful = Some(faces);
+        any
+    }
+
+    /// The faces that have `c`, and those that have all its canonical parts,
+    /// which the shaper can draw it from.
+    fn faces_for(&mut self, c: char) -> Option<Vec<fontdb::ID>> {
+        let mut found = self.font_system.faces_with(c)?.to_vec();
+        let mut parts = Vec::new();
+        unicode_normalization::char::decompose_canonical(c, |part| parts.push(part));
+        if parts != [c] {
+            let mut whole: Option<Vec<fontdb::ID>> = None;
+            for part in parts {
+                let faces = self.font_system.faces_with(part)?;
+                match &mut whole {
+                    None => whole = Some(faces.to_vec()),
+                    Some(whole) => keep_shared(whole, &faces),
+                }
+            }
+            found.extend(whole.unwrap_or_default());
+        }
+        Some(found)
+    }
+
+    fn is_useful(&self, id: fontdb::ID) -> bool {
+        self.useful.as_ref().is_none_or(|faces| faces.contains(&id))
     }
 
     pub fn check_missing(&self, word: &str) {
@@ -287,7 +359,10 @@ impl<'a> FontFallbackIter<'a> {
     }
 
     fn next_item(&mut self, fallbacks: &Fallbacks) -> Option<<Self as Iterator>::Item> {
-        if let Some(fallback_info) = self.font_system.monospace_fallbacks_buffer.pop_first() {
+        while let Some(fallback_info) = self.font_system.monospace_fallbacks_buffer.pop_first() {
+            if !self.is_useful(fallback_info.id) {
+                continue;
+            }
             if let Some(font) = self
                 .font_system
                 .get_font(fallback_info.id, self.ideal_weight)
@@ -470,6 +545,9 @@ impl<'a> FontFallbackIter<'a> {
         while self.other_i < self.font_match_keys.len() {
             let id = self.font_match_keys[self.other_i].id;
             self.other_i += 1;
+            if !self.is_useful(id) {
+                continue;
+            }
             if forbidden_families
                 .iter()
                 .all(|family_name| !self.face_contains_family(id, family_name))
@@ -492,5 +570,45 @@ impl Iterator for FontFallbackIter<'_> {
         let item = self.next_item(&fallbacks);
         mem::swap(&mut fallbacks, &mut self.font_system.fallbacks);
         item
+    }
+}
+
+fn keep_shared(faces: &mut Vec<fontdb::ID>, other: &[fontdb::ID]) {
+    let other: HashSet<fontdb::ID> = other.iter().copied().collect();
+    faces.retain(|id| other.contains(id));
+}
+
+/// Characters that draw nothing, which a font needn't have. The shaper doesn't
+/// hide the Hangul fillers (U+115F, U+1160, U+3164, U+FFA0), so those are
+/// looked for like any other.
+fn is_default_ignorable(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_default_ignorable;
+
+    #[test]
+    fn hangul_fillers_are_looked_for() {
+        // They draw blank: left to the first font, they would be boxes.
+        for c in ['\u{115f}', '\u{1160}', '\u{3164}', '\u{ffa0}'] {
+            assert!(!is_default_ignorable(c), "{c:?}");
+        }
     }
 }
