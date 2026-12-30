@@ -164,6 +164,17 @@ included) brought Picacho down at start.
 Remove when upstream's stack has a family Android ships, or platforms set
 their own fallbacks.
 
+### 0006 Glyphs held to a budget
+
+A glyph is rasterized for each size and each of four places within a pixel
+and stayed in its window's atlas until the scale changed: a few thousand
+Chinese or Japanese characters held 80 MB at a scale of 2. Once a window's
+glyphs take more than 32 MiB, those the last frame didn't draw are removed
+(`WindowGlyphCache::trim` in `src/window.rs`); they are rasterized again
+when next drawn.
+
+Test: `glyphs_over_the_budget_leave_only_those_drawn`.
+
 ## Upgrading
 
 ```sh

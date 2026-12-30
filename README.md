@@ -18,7 +18,7 @@ patched here.
 | [boa_parser](boa_parser) 0.22.0 | ICU4X 2.4 accepted |
 | [cosmic-text](cosmic-text) 0.19.0 | Font fallback linear in a word's length; a missing character looked for only in faces that have it |
 | [fcm_receiver_rs](fcm_receiver_rs) `fc43098` | Android messaging tokens use the Firebase installation ID and auth token; received messages are acknowledged, so they aren't delivered again; no unused audio dependency; current reqwest and crypto crates |
-| [gpui](gpui) 0.3.0 | Backdrop blur primitive; right-to-left layouts and bidirectional text; nested synthetic accessibility nodes, and test windows that act as a screen reader; live regions (`aria_live`, `aria_atomic`, `aria_busy`); Roboto in the fallback stack (Android) |
+| [gpui](gpui) 0.3.0 | Backdrop blur primitive; right-to-left layouts and bidirectional text; nested synthetic accessibility nodes, and test windows that act as a screen reader; live regions (`aria_live`, `aria_atomic`, `aria_busy`); Roboto in the fallback stack (Android); a window's glyphs held to a budget |
 | [gpui-base](gpui-base) 1.1.0 | Arrow keys follow the text's direction; monospace defaults on iOS and Android |
 | [gpui-component](gpui-component) 1.1.0 | Window resize edges over the content; inputs in right-to-left windows |
 | [gpui_renderer_wgpu](gpui_renderer_wgpu) 0.3.0 | Backdrop blur in the wgpu renderer |

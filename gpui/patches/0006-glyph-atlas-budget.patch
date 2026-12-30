@@ -1,0 +1,241 @@
+Once a window's glyphs take more than 32 MiB of its atlas, those the last frame didn't draw are removed.
+
+diff --git a/src/window.rs b/src/window.rs
+index 43b10ad..cd55dc7 100644
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -9,24 +9,24 @@ use crate::subscription::SingleSubscriberSet;
+ use crate::taffy::TaffyLayoutEngine;
+ use crate::{
+     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
+-    AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, BackdropBlur, Background,
+-    BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle,
+-    Decorations, DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId,
+-    Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId,
+-    GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference, IsZero, KeyBinding,
+-    KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex,
+-    Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
+-    MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas, PlatformDisplay,
+-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
+-    PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams,
+-    RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
+-    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimation,
+-    SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
+-    SystemWindowTabController, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
+-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
+-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+-    WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
+-    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
++    AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTile, AvailableSpace,
++    BackdropBlur, Background, BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners,
++    CursorHideMode, CursorStyle, Decorations, DevicePixels, DispatchActionListener, DispatchNodeId,
++    DispatchTree, DisplayId, Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId,
++    Global, GlobalElementId, GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference,
++    IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId,
++    LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent,
++    MouseMoveEvent, MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas,
++    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
++    Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage,
++    RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
++    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
++    SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
++    SystemWindowTab, SystemWindowTabController, TabStopMap, Task, TextInputConfiguration,
++    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
++    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
++    WindowBounds, WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams,
++    WindowTextSystem, WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
+ };
+ 
+ use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
+@@ -1447,6 +1447,9 @@ enum InputModality {
+ }
+ 
+ const MAX_GLYPH_CACHE_ENTRIES: usize = 16_384;
++/// What a window's glyphs may take of its atlas before those the last frame
++/// didn't draw are dropped.
++const MAX_GLYPH_ATLAS_BYTES: usize = 32 * 1024 * 1024;
+ 
+ #[derive(Clone, Copy)]
+ struct CachedGlyph {
+@@ -1461,12 +1464,21 @@ struct CachedGlyph {
+ /// atlas was cleared or glyph tiles were removed.
+ struct WindowGlyphCache {
+     entries: FxHashMap<RenderGlyphParams, CachedGlyph>,
++    /// Every glyph this window has in its atlas, with the tile's id and
++    /// bytes. Outlives `entries`.
++    held: FxHashMap<RenderGlyphParams, (AtlasTextureId, u32, usize)>,
++    held_bytes: usize,
++    /// `held_bytes` above which glyphs are dropped.
++    trim_above: usize,
+ }
+ 
+ impl WindowGlyphCache {
+     fn new() -> Self {
+         Self {
+             entries: FxHashMap::default(),
++            held: FxHashMap::default(),
++            held_bytes: 0,
++            trim_above: MAX_GLYPH_ATLAS_BYTES,
+         }
+     }
+ 
+@@ -1474,6 +1486,47 @@ impl WindowGlyphCache {
+         self.entries.clear();
+     }
+ 
++    /// Forgets the glyphs of other scales, which were removed from the atlas.
++    fn keep_scale(&mut self, scale_factor: f32) {
++        self.held
++            .retain(|params, _| params.scale_factor == scale_factor);
++        self.held_bytes = self.held.values().map(|(.., bytes)| bytes).sum();
++    }
++
++    /// Once the glyphs hold too much of the atlas, removes those `scene`
++    /// doesn't draw. A view painted again from the last frame draws only
++    /// what that scene holds.
++    fn trim(&mut self, scene: &Scene, sprite_atlas: &Arc<dyn PlatformAtlas>) {
++        if self.held_bytes <= self.trim_above {
++            return;
++        }
++        let drawn: FxHashSet<(AtlasTextureId, u32)> = scene
++            .monochrome_sprites
++            .iter()
++            .map(|sprite| sprite.tile)
++            .chain(scene.subpixel_sprites.iter().map(|sprite| sprite.tile))
++            .chain(scene.polychrome_sprites.iter().map(|sprite| sprite.tile))
++            .map(|tile| (tile.texture_id, tile.tile_id.0))
++            .collect();
++        let mut unused = FxHashSet::default();
++        self.held.retain(|params, (texture, tile, bytes)| {
++            let keep = drawn.contains(&(*texture, *tile));
++            if !keep {
++                self.held_bytes -= *bytes;
++                unused.insert(params.clone());
++            }
++            keep
++        });
++        sprite_atlas.remove_where(&mut |key| match key {
++            AtlasKey::Glyph(params) => unused.contains(params),
++            _ => false,
++        });
++        // What one frame draws may be more than the budget: don't go over it
++        // again at every frame then.
++        self.trim_above = MAX_GLYPH_ATLAS_BYTES.max(self.held_bytes + self.held_bytes / 2);
++        self.entries.clear();
++    }
++
+     fn resolve_glyph(
+         &mut self,
+         params: RenderGlyphParams,
+@@ -1495,6 +1548,17 @@ impl WindowGlyphCache {
+                     Ok(Some((size, Cow::Owned(bytes))))
+                 })?
+                 .context("missing atlas tile for glyph")?;
++            let pixel = match AtlasKey::from(params.clone()).texture_kind() {
++                AtlasTextureKind::Monochrome => 1,
++                AtlasTextureKind::Polychrome | AtlasTextureKind::Subpixel => 4,
++            };
++            let size = tile.bounds.size;
++            let bytes = size.width.0.max(0) as usize * size.height.0.max(0) as usize * pixel;
++            let held = (tile.texture_id, tile.tile_id.0, bytes);
++            self.held_bytes += bytes;
++            if let Some((.., before)) = self.held.insert(params.clone(), held) {
++                self.held_bytes -= before;
++            }
+             Some(tile)
+         };
+ 
+@@ -4256,6 +4320,7 @@ impl Window {
+                 });
+                 self.sprite_atlas.take_glyphs_invalidated();
+                 self.glyph_cache.clear();
++                self.glyph_cache.keep_scale(scale_factor);
+                 self.last_atlas_scale_factor = scale_factor;
+             } else if self.sprite_atlas.take_glyphs_invalidated() {
+                 self.glyph_cache.clear();
+@@ -4319,6 +4384,8 @@ impl Window {
+             self.sprite_atlas.as_ref(),
+             &self.rendered_frame.painted_images,
+         );
++        self.glyph_cache
++            .trim(&self.rendered_frame.scene, &self.sprite_atlas);
+         let current_focus_path = self.rendered_frame.focus_path();
+         let current_window_active = self.rendered_frame.window_active;
+         let mut focus_before_listeners = self.focus;
+@@ -9805,6 +9872,76 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn glyphs_over_the_budget_leave_only_those_drawn() {
++        use crate::{
++            AtlasKey, Bounds, FontId, GlyphId, HeadlessAtlas, MonochromeSprite, PlatformAtlas,
++            RenderGlyphParams, ScaledPixels, Scene, SpriteAnimationId, TextSystem,
++            TransformationMatrix, WindowTextSystem,
++            text_system::font_resolution_tests::CountingTextSystem,
++        };
++        use std::sync::Arc;
++
++        let platform = Arc::new(CountingTextSystem::new(1));
++        let text_system = WindowTextSystem::new(Arc::new(TextSystem::new(platform)));
++        let headless = Arc::new(HeadlessAtlas::default());
++        let atlas: Arc<dyn PlatformAtlas> = headless.clone();
++        let mut cache = super::WindowGlyphCache::new();
++        let glyph = |id| RenderGlyphParams {
++            font_id: FontId(1),
++            glyph_id: GlyphId(id),
++            font_size: px(14.),
++            subpixel_variant: Point::default(),
++            scale_factor: 2.0,
++            is_emoji: false,
++            subpixel_rendering: false,
++            dilation: 0,
++        };
++
++        let tiles: Vec<_> = (1..=3)
++            .map(|id| {
++                cache
++                    .resolve_glyph(glyph(id), &text_system, &atlas)
++                    .unwrap()
++                    .1
++                    .unwrap()
++            })
++            .collect();
++        let held = cache.held_bytes;
++        assert!(held > 0);
++
++        // The frame draws the second glyph alone.
++        let bounds = Bounds {
++            origin: Point::default(),
++            size: crate::size(ScaledPixels(10.), ScaledPixels(10.)),
++        };
++        let mut scene = Scene::default();
++        scene.insert_primitive(MonochromeSprite {
++            order: 0,
++            animation: SpriteAnimationId::NONE,
++            bounds,
++            content_mask: crate::ContentMask { bounds },
++            color: crate::black(),
++            tile: tiles[1],
++            transformation: TransformationMatrix::unit(),
++        });
++
++        cache.trim(&scene, &atlas);
++        assert!(
++            (1..=3).all(|id| headless.contains(&AtlasKey::from(glyph(id)))),
++            "nothing is dropped within the budget"
++        );
++
++        cache.trim_above = 0;
++        cache.trim(&scene, &atlas);
++        assert!(headless.contains(&AtlasKey::from(glyph(2))));
++        assert!(!headless.contains(&AtlasKey::from(glyph(1))));
++        assert!(!headless.contains(&AtlasKey::from(glyph(3))));
++        assert_eq!(cache.held_bytes, held / 3);
++        assert!(atlas.take_glyphs_invalidated());
++        assert!(cache.entries.is_empty());
++    }
++
+     #[test]
+     fn glyph_cache_reuses_tiles_until_cleared() {
+         use crate::{
