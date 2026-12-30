@@ -44,6 +44,37 @@ one side far longer than the picture's.
 With hayro-syntax's patch 0003: drawing the copies of a tiling pattern
 stops once a page is over.
 
+### 0004 One path or tile
+
+vello takes a whole path at once, and nothing is asked in between, so a
+page under a kilobyte took gigabytes in one operator.
+Before a fill, stroke, clip or glyph reaches it:
+
+- a dashed line that would be cut into more than 100,000 dashes is drawn
+  whole;
+- a curve (or a stroke with round joins or caps) reaching past 10 million
+  pixels is left out, and a clip path past the bounds becomes its box;
+- a path estimated past 8 MiB is asked about like any large allocation, and
+  ends the page where there's no room for it;
+- a pattern's tile of more than 64 million pixels, or one there is no room
+  for, is left blank.
+
+The estimate is rough, from the path's segments and the tiles they cross.
+Glyph runs are asked about between glyphs.
+
+### 0005 Bands
+
+A watched page is rasterized in bands of rows, sized to take about 200 ms
+each, and `limits::page_abandoned` is asked between them: a page already
+over, or no longer wanted, ends there. What the page holds isn't looked at
+again, so a page read whole within its budget is still drawn.
+
+Not held to the budget: what vello itself allocates to rasterize (it sorts
+every draw into every row of tiles it covers, again for each band), so a
+page of very many large layers can hold several hundred MiB above the
+budget while it is drawn (measured: 660 MB for 10,000 transparency
+groups). The first band's sorting can't be interrupted.
+
 ## Upgrading
 
 ```sh

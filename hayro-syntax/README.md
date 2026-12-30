@@ -67,9 +67,10 @@ JPX is also held to `image_samples_allowed`, with its components, before it
 is decoded: the decoder takes four bytes a sample of up to 255 components,
 and the check in hayro-interpret came after.
 
-Not covered: what one item allocates between two questions (one stream up to
-`max_decoded_stream`, one picture up to `max_image_pixels`), so the budget
-can be passed by about that much.
+Not covered: what is allocated between two questions (one stream up to
+`max_decoded_stream`, one picture up to `max_image_pixels`, a list of the
+renderer's that doubles), and what vello allocates to rasterize, so a page
+can hold well over the budget: up to about twice it in the cases measured.
 
 ### 0003 A page given up on
 
@@ -84,6 +85,11 @@ patches 0003).
 
 Before a page's contents grow, what the growth takes is asked for: a list that doubles holds the old and the new at once.
 Without it a page could reach two or three times its budget between two questions.
+
+### 0005 Asked while rasterizing
+
+`limits::page_abandoned` asks the watch only whether the page was already
+over or is no longer wanted (it is given `None`), for hayro's patch 0005.
 
 ## Upgrading
 
