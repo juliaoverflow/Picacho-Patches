@@ -296,7 +296,7 @@ impl ElementCx<'_, '_> {
     /// Whether the budget pays for a text clip group over this element.
     fn take_text_clip(&self) -> bool {
         let units = text_clip_units(
-            self.frame.border_box,
+            self.transform.transform_rect_bbox(self.frame.border_box),
             self.context.width,
             self.context.height,
         );
@@ -809,7 +809,8 @@ impl ElementCx<'_, '_> {
         }
 
         let tile_rect = Rect::new(0.0, 0.0, x.rect_len, y.rect_len);
-        let area = area_units(tile_rect, self.context.width, self.context.height);
+        let painted = base_transform.transform_rect_bbox(tile_rect);
+        let area = area_units(painted, self.context.width, self.context.height);
         let units = (gradient_units(gradient) + area) * (x.count * y.count) as usize;
         if !self.context.budget.take(units) {
             return;

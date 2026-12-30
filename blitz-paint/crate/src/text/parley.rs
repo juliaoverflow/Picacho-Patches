@@ -145,13 +145,21 @@ fn fill_inline_box(
     }
 
     let rect = glyph_run_rect(glyph_run);
+    // Glyphs reach past their advance (italics), where the fill has to be
+    // too: the mask cuts it to their shape.
+    let fill = match text {
+        true => rect.inflate(rect.height() / 4.0, rect.height() / 4.0),
+        false => rect,
+    };
+    // What it covers once CSS transforms have had their say.
+    let painted = transform.transform_rect_bbox(fill);
     let hint = painter.visual_zoom == 1.0;
     // Past the budget the text is drawn in the color it would be filled with,
     // which costs what text does.
     let flat = || inline_ground(images, &current_color, clipped_to_text).unwrap_or(bg_color);
     if text
         && !painter.budget.take(
-            text_clip_units(rect, painter.width, painter.height)
+            text_clip_units(painted, painter.width, painter.height)
                 + glyph_run.glyphs().count() / GLYPHS_PER_UNIT,
         )
     {
@@ -163,7 +171,7 @@ fn fill_inline_box(
     // what is below, then paint from the last.
     let mut gradients = Vec::new();
     let mut refused = false;
-    let area = area_units(rect, painter.width, painter.height);
+    let area = area_units(painted, painter.width, painter.height);
     for (layer, image) in images.iter().enumerate().take(INLINE_LAYERS) {
         let GenericImage::Gradient(gradient) = image else {
             continue;
@@ -205,12 +213,6 @@ fn fill_inline_box(
         false => bg_color,
     };
 
-    // Glyphs reach past their advance (italics), where the fill has to be
-    // too: the mask cuts it to their shape.
-    let fill = match text {
-        true => rect.inflate(rect.height() / 4.0, rect.height() / 4.0),
-        false => rect,
-    };
     if text {
         scene.push_layer(
             Fill::NonZero,

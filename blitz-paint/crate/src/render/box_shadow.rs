@@ -91,6 +91,7 @@ impl ElementCx<'_, '_> {
         let painted = box_shape
             .rect
             .inflate(spread + 3.0 * std_dev, spread + 3.0 * std_dev);
+        let painted = self.transform.transform_rect_bbox(painted);
         let area = area_units(painted, self.context.width, self.context.height);
         if !self.context.budget.take(SHADOW_UNITS + area) {
             return;

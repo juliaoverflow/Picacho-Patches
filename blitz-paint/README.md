@@ -105,6 +105,11 @@ The two layers a run or a block is clipped with are paid for by their area,
 the first 16 layers of an inline element are looked at,
 and the flat ground is taken from layers clipped as what is drawn.
 
+0004's charges by area go by the size painted: that of a run's fill,
+past its advance, and that of any box once CSS transforms apply.
+A blurred text shadow pays for the room its blur takes,
+and a CSS mask's layers for the element's size.
+
 Remove when upstream clips inline backgrounds to their text.
 
 ## Upgrading

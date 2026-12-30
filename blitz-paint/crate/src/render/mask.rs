@@ -18,6 +18,7 @@
 //! The mask image layers themselves are positioned/sized/repeated using the same
 //! code as `background-image` layers (see `background.rs`), as the `mask-*` and
 //! `background-*` properties share computed value types.
+use crate::budget::area_units;
 use crate::render::background::get_cyclic;
 
 use super::background::ImageLayerStyles;
@@ -43,9 +44,12 @@ impl ElementCx<'_, '_> {
     /// to be drawn into. Returns whether a layer was pushed, which should later be
     /// passed to [`maybe_pop_css_mask_layer`](Self::maybe_pop_css_mask_layer).
     pub(super) fn maybe_push_css_mask_layer(&self, scene: &mut impl PaintScene) -> bool {
-        // Each mask layer records layers of its own.
+        // Each mask layer records layers of its own, as large as the element.
         let layers = self.style.get_svg().mask_image.0.len();
-        if !self.has_css_mask() || !self.context.budget.take(layers) {
+        let painted = self.transform.transform_rect_bbox(self.frame.border_box);
+        let area = area_units(painted, self.context.width, self.context.height);
+        let units = layers.saturating_mul(1 + area);
+        if !self.has_css_mask() || !self.context.budget.take(units) {
             return false;
         }
 

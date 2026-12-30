@@ -26,7 +26,7 @@ index 40c4505..6217ad7 100644
  pub(crate) fn gradient_units(gradient: &StyloGradient) -> usize {
      let stops = match gradient {
 diff --git a/src/render/background.rs b/src/render/background.rs
-index 4182428..4c7512a 100644
+index 4182428..4399c17 100644
 --- a/src/render/background.rs
 +++ b/src/render/background.rs
 @@ -1,5 +1,5 @@
@@ -61,7 +61,7 @@ index 4182428..4c7512a 100644
 +    /// Whether the budget pays for a text clip group over this element.
 +    fn take_text_clip(&self) -> bool {
 +        let units = text_clip_units(
-+            self.frame.border_box,
++            self.transform.transform_rect_bbox(self.frame.border_box),
 +            self.context.width,
 +            self.context.height,
 +        );
@@ -71,7 +71,17 @@ index 4182428..4c7512a 100644
      /// Starts an isolated group for `background-clip: text` layers; layers drawn
      /// until [`end_text_clip_group`](Self::end_text_clip_group) are clipped to text.
      fn begin_text_clip_group(&self, scene: &mut impl PaintScene) {
-@@ -1185,16 +1195,20 @@ fn ground_color(
+@@ -799,7 +809,8 @@ impl ElementCx<'_, '_> {
+         }
+ 
+         let tile_rect = Rect::new(0.0, 0.0, x.rect_len, y.rect_len);
+-        let area = area_units(tile_rect, self.context.width, self.context.height);
++        let painted = base_transform.transform_rect_bbox(tile_rect);
++        let area = area_units(painted, self.context.width, self.context.height);
+         let units = (gradient_units(gradient) + area) * (x.count * y.count) as usize;
+         if !self.context.budget.take(units) {
+             return;
+@@ -1185,16 +1196,20 @@ fn ground_color(
  }
  
  /// The flat ground of an inline box with these layers, which are drawn over
@@ -95,7 +105,7 @@ index 4182428..4c7512a 100644
              _ => None,
          })
  }
-@@ -1234,7 +1248,7 @@ fn layer_paints_nothing(layer: &ImageLayerStyles) -> bool {
+@@ -1234,7 +1249,7 @@ fn layer_paints_nothing(layer: &ImageLayerStyles) -> bool {
  }
  
  #[inline]
@@ -103,6 +113,45 @@ index 4182428..4c7512a 100644
 +pub(crate) fn get_cyclic<T>(values: &[T], layer_index: usize) -> &T {
      &values[layer_index % values.len()]
  }
+ 
+diff --git a/src/render/box_shadow.rs b/src/render/box_shadow.rs
+index 365d0b0..f2aaaa6 100644
+--- a/src/render/box_shadow.rs
++++ b/src/render/box_shadow.rs
+@@ -91,6 +91,7 @@ impl ElementCx<'_, '_> {
+         let painted = box_shape
+             .rect
+             .inflate(spread + 3.0 * std_dev, spread + 3.0 * std_dev);
++        let painted = self.transform.transform_rect_bbox(painted);
+         let area = area_units(painted, self.context.width, self.context.height);
+         if !self.context.budget.take(SHADOW_UNITS + area) {
+             return;
+diff --git a/src/render/mask.rs b/src/render/mask.rs
+index 5f0b92e..454b29c 100644
+--- a/src/render/mask.rs
++++ b/src/render/mask.rs
+@@ -18,6 +18,7 @@
+ //! The mask image layers themselves are positioned/sized/repeated using the same
+ //! code as `background-image` layers (see `background.rs`), as the `mask-*` and
+ //! `background-*` properties share computed value types.
++use crate::budget::area_units;
+ use crate::render::background::get_cyclic;
+ 
+ use super::background::ImageLayerStyles;
+@@ -43,9 +44,12 @@ impl ElementCx<'_, '_> {
+     /// to be drawn into. Returns whether a layer was pushed, which should later be
+     /// passed to [`maybe_pop_css_mask_layer`](Self::maybe_pop_css_mask_layer).
+     pub(super) fn maybe_push_css_mask_layer(&self, scene: &mut impl PaintScene) -> bool {
+-        // Each mask layer records layers of its own.
++        // Each mask layer records layers of its own, as large as the element.
+         let layers = self.style.get_svg().mask_image.0.len();
+-        if !self.has_css_mask() || !self.context.budget.take(layers) {
++        let painted = self.transform.transform_rect_bbox(self.frame.border_box);
++        let area = area_units(painted, self.context.width, self.context.height);
++        let units = layers.saturating_mul(1 + area);
++        if !self.has_css_mask() || !self.context.budget.take(units) {
+             return false;
+         }
  
 diff --git a/src/render.rs b/src/render.rs
 index 7a422fc..53c4d17 100644
@@ -127,7 +176,7 @@ index 7a422fc..53c4d17 100644
  /// A view of the track positions reported by taffy in physical (left-to-right /
  /// top-to-bottom) order. Taffy reports tracks in logical order, which for RTL grid
 diff --git a/src/text/parley.rs b/src/text/parley.rs
-index 52b4a94..e189bd4 100644
+index 52b4a94..16087be 100644
 --- a/src/text/parley.rs
 +++ b/src/text/parley.rs
 @@ -3,17 +3,20 @@ use blitz_dom::CopyStyleGetters;
@@ -157,7 +206,7 @@ index 52b4a94..e189bd4 100644
  };
  use crate::{FONT_EMBOLDEN_ENABLED, SELECTION_COLOR};
  
-@@ -51,97 +54,211 @@ pub(crate) fn draw_inline_backgrounds<'a>(
+@@ -51,97 +54,213 @@ pub(crate) fn draw_inline_backgrounds<'a>(
                  continue;
              }
  
@@ -338,13 +387,21 @@ index 52b4a94..e189bd4 100644
 +    }
 +
 +    let rect = glyph_run_rect(glyph_run);
++    // Glyphs reach past their advance (italics), where the fill has to be
++    // too: the mask cuts it to their shape.
++    let fill = match text {
++        true => rect.inflate(rect.height() / 4.0, rect.height() / 4.0),
++        false => rect,
++    };
++    // What it covers once CSS transforms have had their say.
++    let painted = transform.transform_rect_bbox(fill);
 +    let hint = painter.visual_zoom == 1.0;
 +    // Past the budget the text is drawn in the color it would be filled with,
 +    // which costs what text does.
 +    let flat = || inline_ground(images, &current_color, clipped_to_text).unwrap_or(bg_color);
 +    if text
 +        && !painter.budget.take(
-+            text_clip_units(rect, painter.width, painter.height)
++            text_clip_units(painted, painter.width, painter.height)
 +                + glyph_run.glyphs().count() / GLYPHS_PER_UNIT,
 +        )
 +    {
@@ -356,18 +413,18 @@ index 52b4a94..e189bd4 100644
 +    // what is below, then paint from the last.
 +    let mut gradients = Vec::new();
 +    let mut refused = false;
-+    let area = area_units(rect, painter.width, painter.height);
++    let area = area_units(painted, painter.width, painter.height);
 +    for (layer, image) in images.iter().enumerate().take(INLINE_LAYERS) {
 +        let GenericImage::Gradient(gradient) = image else {
 +            continue;
 +        };
 +        if !clipped_to_text(layer) {
 +            continue;
-+        }
+         }
 +        if !painter.budget.take(gradient_units(gradient) + area) {
 +            refused = true;
 +            break;
-         }
++        }
 +        gradients.push(crate::gradient::to_peniko_gradient(
 +            gradient,
 +            rect,
@@ -398,12 +455,6 @@ index 52b4a94..e189bd4 100644
 +        false => bg_color,
 +    };
 +
-+    // Glyphs reach past their advance (italics), where the fill has to be
-+    // too: the mask cuts it to their shape.
-+    let fill = match text {
-+        true => rect.inflate(rect.height() / 4.0, rect.height() / 4.0),
-+        false => rect,
-+    };
 +    if text {
 +        scene.push_layer(
 +            Fill::NonZero,
@@ -455,3 +506,54 @@ index 52b4a94..e189bd4 100644
      }
  }
  
+diff --git a/src/text_decorations.rs b/src/text_decorations.rs
+index fdb8079..3d766d2 100644
+--- a/src/text_decorations.rs
++++ b/src/text_decorations.rs
+@@ -737,12 +737,6 @@ pub(crate) fn draw_line_text_shadows(
+ 
+         // Every shadow draws the batch's glyphs again.
+         let glyphs: usize = batch().map(|run| run.glyphs().count()).sum();
+-        let units = glyphs / GLYPHS_PER_UNIT
+-            + area_units(
+-                batch_bounds,
+-                options.shown.width() as u32,
+-                options.shown.height() as u32,
+-            );
+ 
+         for shadow in shadow_list.iter().rev() {
+             let reach =
+@@ -750,12 +744,19 @@ pub(crate) fn draw_line_text_shadows(
+             if shadow.color.components[3] <= 0.0 || off_screen(reach, transform, options.shown) {
+                 continue;
+             }
+-            let own = if shadow.is_blurred() {
+-                BLURRED_SHADOW_UNITS
++            let (own, margin) = if shadow.is_blurred() {
++                (BLURRED_SHADOW_UNITS, 3.0 * shadow.std_dev)
+             } else {
+-                SHADOW_UNITS
++                (SHADOW_UNITS, 0.0)
+             };
+-            if !options.budget.take(units + own) {
++            // The shadowed content's bounds, offset, plus room for the blur.
++            let clip = (batch_bounds + shadow.offset).inflate(margin, margin);
++            let area = area_units(
++                transform.transform_rect_bbox(clip),
++                options.shown.width() as u32,
++                options.shown.height() as u32,
++            );
++            if !options.budget.take(glyphs / GLYPHS_PER_UNIT + area + own) {
+                 return;
+             }
+             if shadow.is_blurred() {
+@@ -763,9 +764,6 @@ pub(crate) fn draw_line_text_shadows(
+                     FilterEffect::blur(shadow.std_dev as f32),
+                     batch_bounds + shadow.offset,
+                 ));
+-                // Layer clip: the shadowed content's bounds, offset, plus room for the blur.
+-                let margin = 3.0 * shadow.std_dev;
+-                let clip = (batch_bounds + shadow.offset).inflate(margin, margin);
+                 scene.push_layer(
+                     Fill::NonZero,
+                     Mix::Normal,

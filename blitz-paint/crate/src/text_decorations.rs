@@ -737,12 +737,6 @@ pub(crate) fn draw_line_text_shadows(
 
         // Every shadow draws the batch's glyphs again.
         let glyphs: usize = batch().map(|run| run.glyphs().count()).sum();
-        let units = glyphs / GLYPHS_PER_UNIT
-            + area_units(
-                batch_bounds,
-                options.shown.width() as u32,
-                options.shown.height() as u32,
-            );
 
         for shadow in shadow_list.iter().rev() {
             let reach =
@@ -750,12 +744,19 @@ pub(crate) fn draw_line_text_shadows(
             if shadow.color.components[3] <= 0.0 || off_screen(reach, transform, options.shown) {
                 continue;
             }
-            let own = if shadow.is_blurred() {
-                BLURRED_SHADOW_UNITS
+            let (own, margin) = if shadow.is_blurred() {
+                (BLURRED_SHADOW_UNITS, 3.0 * shadow.std_dev)
             } else {
-                SHADOW_UNITS
+                (SHADOW_UNITS, 0.0)
             };
-            if !options.budget.take(units + own) {
+            // The shadowed content's bounds, offset, plus room for the blur.
+            let clip = (batch_bounds + shadow.offset).inflate(margin, margin);
+            let area = area_units(
+                transform.transform_rect_bbox(clip),
+                options.shown.width() as u32,
+                options.shown.height() as u32,
+            );
+            if !options.budget.take(glyphs / GLYPHS_PER_UNIT + area + own) {
                 return;
             }
             if shadow.is_blurred() {
@@ -763,9 +764,6 @@ pub(crate) fn draw_line_text_shadows(
                     FilterEffect::blur(shadow.std_dev as f32),
                     batch_bounds + shadow.offset,
                 ));
-                // Layer clip: the shadowed content's bounds, offset, plus room for the blur.
-                let margin = 3.0 * shadow.std_dev;
-                let clip = (batch_bounds + shadow.offset).inflate(margin, margin);
                 scene.push_layer(
                     Fill::NonZero,
                     Mix::Normal,
