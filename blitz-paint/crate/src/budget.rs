@@ -1,5 +1,6 @@
 //! What one [`paint_scene`](crate::paint_scene) may spend on gradients, box
-//! shadows, text shadows and text decorations.
+//! shadows, text shadows, text decorations, SVG pictures drawn again, clip
+//! paths and filters.
 //!
 //! Each of them is recorded for every box or run of text it applies to, so a
 //! few hundred bytes of CSS (a thousand layers, on a thousand elements) would
@@ -7,7 +8,11 @@
 //! everything else is.
 
 use std::cell::Cell;
+#[cfg(feature = "svg")]
+use std::{cell::RefCell, collections::HashMap, collections::hash_map::Entry};
 
+#[cfg(feature = "svg")]
+use anyrender_svg::usvg;
 use kurbo::{Affine, Rect};
 use style::values::computed::Gradient as StyloGradient;
 use style::values::generics::image::GenericGradient;
@@ -19,11 +24,21 @@ const LIMIT: usize = 100_000;
 const AREA_PER_UNIT: f64 = 10_000.0;
 const TEXT_CLIP_UNITS: usize = 2;
 
-pub(crate) struct Budget(Cell<usize>);
+pub(crate) struct Budget(
+    Cell<usize>,
+    /// The SVG pictures drawn so far, each with what drawing it again takes,
+    /// once that was counted.
+    #[cfg(feature = "svg")]
+    RefCell<HashMap<usize, Option<usize>>>,
+);
 
 impl Default for Budget {
     fn default() -> Self {
-        Self(Cell::new(LIMIT))
+        Self(
+            Cell::new(LIMIT),
+            #[cfg(feature = "svg")]
+            Default::default(),
+        )
     }
 }
 
@@ -46,6 +61,22 @@ impl Budget {
             }
             None => false,
         }
+    }
+
+    /// Whether `tree` may be drawn. Its first drawing always is, so a large
+    /// picture alone is shown; each one after that is paid for.
+    #[cfg(feature = "svg")]
+    pub(crate) fn take_svg(&self, tree: &usvg::Tree) -> bool {
+        let units = match self.1.borrow_mut().entry(std::ptr::from_ref(tree).addr()) {
+            Entry::Vacant(first) => {
+                first.insert(None);
+                return true;
+            }
+            Entry::Occupied(mut drawn) => *drawn
+                .get_mut()
+                .get_or_insert_with(|| crate::svg_budget::units(tree, LIMIT + 1)),
+        };
+        self.take_if_there(units)
     }
 
     pub(crate) fn spent(&self) -> bool {

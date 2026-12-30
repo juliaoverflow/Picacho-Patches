@@ -13,7 +13,7 @@ patched here.
 | --- | --- |
 | [accesskit_android](accesskit_android) 0.7.5 | Android: turning the last accessibility service off no longer ends the app |
 | [blitz-dom](blitz-dom) 0.3.0-beta.8 | Tables restacked for narrow screens; text selection hit where it is painted; blocks in tables; email legacy attributes; media device pixel ratio; reduced motion and contrast preferences; SVG images stay inside; inline SVG text stays text, and an SVG's pictures share a pixel budget; huge table spans no longer panic; pictures kept no larger than shown, and shrunk by the area each pixel covers; 16 picture layers for an element; a budget for the text a style sheet writes |
-| [blitz-paint](blitz-paint) 0.3.0-beta.8 | Inline gradient backgrounds; anonymous table rows; SVG image layers; a budget for gradients, shadows and text decorations; shrunk pictures; inline `background-clip: text` |
+| [blitz-paint](blitz-paint) 0.3.0-beta.8 | Inline gradient backgrounds; anonymous table rows; SVG image layers; a budget for gradients, shadows, text decorations and repeated SVG pictures, clip paths and filters; shrunk pictures; inline `background-clip: text` |
 | [boa_engine](boa_engine) 0.22.0 | ICU4X 2.4 accepted |
 | [boa_parser](boa_parser) 0.22.0 | ICU4X 2.4 accepted |
 | [cosmic-text](cosmic-text) 0.19.0 | Font fallback linear in a word's length; a missing character looked for only in faces that have it; a shape cache that tells directions apart and stays bounded |

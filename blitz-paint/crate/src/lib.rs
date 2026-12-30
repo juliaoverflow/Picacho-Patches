@@ -13,6 +13,8 @@ mod kurbo_css;
 mod layers;
 mod render;
 mod sizing;
+#[cfg(feature = "svg")]
+mod svg_budget;
 mod text;
 mod text_decorations;
 

@@ -1,0 +1,219 @@
+Drawing an SVG picture again is paid for.
+
+diff --git a/src/budget.rs b/src/budget.rs
+index 5e3f1a2..e537454 100644
+--- a/src/budget.rs
++++ b/src/budget.rs
+@@ -1,5 +1,6 @@
+ //! What one [`paint_scene`](crate::paint_scene) may spend on gradients, box
+-//! shadows, text shadows and text decorations.
++//! shadows, text shadows, text decorations, SVG pictures drawn again, clip
++//! paths and filters.
+ //!
+ //! Each of them is recorded for every box or run of text it applies to, so a
+ //! few hundred bytes of CSS (a thousand layers, on a thousand elements) would
+@@ -7,7 +8,11 @@
+ //! everything else is.
+ 
+ use std::cell::Cell;
++#[cfg(feature = "svg")]
++use std::{cell::RefCell, collections::HashMap, collections::hash_map::Entry};
+ 
++#[cfg(feature = "svg")]
++use anyrender_svg::usvg;
+ use kurbo::{Affine, Rect};
+ use style::values::computed::Gradient as StyloGradient;
+ use style::values::generics::image::GenericGradient;
+@@ -19,11 +24,21 @@ const LIMIT: usize = 100_000;
+ const AREA_PER_UNIT: f64 = 10_000.0;
+ const TEXT_CLIP_UNITS: usize = 2;
+ 
+-pub(crate) struct Budget(Cell<usize>);
++pub(crate) struct Budget(
++    Cell<usize>,
++    /// The SVG pictures drawn so far, each with what drawing it again takes,
++    /// once that was counted.
++    #[cfg(feature = "svg")]
++    RefCell<HashMap<usize, Option<usize>>>,
++);
+ 
+ impl Default for Budget {
+     fn default() -> Self {
+-        Self(Cell::new(LIMIT))
++        Self(
++            Cell::new(LIMIT),
++            #[cfg(feature = "svg")]
++            Default::default(),
++        )
+     }
+ }
+ 
+@@ -48,6 +63,22 @@ impl Budget {
+         }
+     }
+ 
++    /// Whether `tree` may be drawn. Its first drawing always is, so a large
++    /// picture alone is shown; each one after that is paid for.
++    #[cfg(feature = "svg")]
++    pub(crate) fn take_svg(&self, tree: &usvg::Tree) -> bool {
++        let units = match self.1.borrow_mut().entry(std::ptr::from_ref(tree).addr()) {
++            Entry::Vacant(first) => {
++                first.insert(None);
++                return true;
++            }
++            Entry::Occupied(mut drawn) => *drawn
++                .get_mut()
++                .get_or_insert_with(|| crate::svg_budget::units(tree, LIMIT + 1)),
++        };
++        self.take_if_there(units)
++    }
++
+     pub(crate) fn spent(&self) -> bool {
+         self.0.get() == 0
+     }
+diff --git a/src/lib.rs b/src/lib.rs
+index 408749b..2443960 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -13,6 +13,8 @@ mod kurbo_css;
+ mod layers;
+ mod render;
+ mod sizing;
++#[cfg(feature = "svg")]
++mod svg_budget;
+ mod text;
+ mod text_decorations;
+ 
+diff --git a/src/render.rs b/src/render.rs
+index f924b4e..91e1fdc 100644
+--- a/src/render.rs
++++ b/src/render.rs
+@@ -346,6 +346,13 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+         tree: &anyrender_svg::usvg::Tree,
+         transform: Affine,
+     ) {
++        // Picacho patch: what isn't shown is passed over, and drawing a
++        // picture again is paid for.
++        let size = tree.size();
++        let drawn = Rect::new(0.0, 0.0, size.width() as f64, size.height() as f64);
++        if off_screen(drawn, transform, self.shown()) || !self.budget.take_svg(tree) {
++            return;
++        }
+         // `1.0 - EPSILON` stops the layer from being demoted to a non-isolating clip layer.
+         self.layer_manager.maybe_with_layer(
+             scene,
+diff --git a/src/svg_budget.rs b/src/svg_budget.rs
+new file mode 100644
+index 0000000..96965cd
+--- /dev/null
++++ b/src/svg_budget.rs
+@@ -0,0 +1,109 @@
++//! Picacho patch: what drawing an SVG picture again records.
++//!
++//! Every use of a picture puts its whole tree into the scene again.
++
++use std::collections::HashSet;
++
++use anyrender_svg::usvg;
++
++/// Shapes a unit of the paint budget pays for: each is recorded with its path.
++const SHAPES_PER_UNIT: usize = 4;
++/// Path segments, gradient stops and dashes that weigh as much as a shape.
++const PARTS_PER_SHAPE: usize = 16;
++/// Pixels that weigh as much as a shape: an embedded picture is decoded anew
++/// each time.
++const PIXELS_PER_SHAPE: usize = 64;
++
++/// The units for drawing `tree` once more, or `most` if they come to more.
++/// Looks at no more of the tree than that.
++pub(crate) fn units(tree: &usvg::Tree, most: usize) -> usize {
++    let mut count = Count {
++        shapes: 0,
++        most: most.saturating_mul(SHAPES_PER_UNIT),
++        patterns: HashSet::new(),
++    };
++    count.group(tree.root());
++    (count.shapes / SHAPES_PER_UNIT).min(most)
++}
++
++struct Count {
++    shapes: usize,
++    most: usize,
++    /// A pattern is made once for a drawing.
++    patterns: HashSet<*const usvg::Pattern>,
++}
++
++impl Count {
++    fn add(&mut self, shapes: usize) {
++        self.shapes = self.shapes.saturating_add(shapes);
++    }
++
++    fn group(&mut self, group: &usvg::Group) {
++        for node in group.children() {
++            if self.shapes > self.most {
++                return;
++            }
++            self.add(1);
++            match node {
++                usvg::Node::Group(group) => {
++                    for filter in group.filters() {
++                        self.add(filter.nodes().len());
++                    }
++                    for mask in std::iter::successors(group.mask(), |mask| mask.mask()) {
++                        if self.shapes > self.most {
++                            return;
++                        }
++                        self.add(1);
++                        self.group(mask.root());
++                    }
++                    for clip in std::iter::successors(group.clip_path(), |clip| clip.clip_path()) {
++                        if self.shapes > self.most {
++                            return;
++                        }
++                        self.add(1);
++                        self.group(clip.root());
++                    }
++                    self.group(group);
++                }
++                usvg::Node::Path(path) => self.path(path),
++                usvg::Node::Image(image) => match image.kind() {
++                    usvg::ImageKind::SVG(tree) => self.group(tree.root()),
++                    _ => {
++                        let size = image.size();
++                        let pixels = size.width() as usize * size.height() as usize;
++                        self.add(pixels / PIXELS_PER_SHAPE);
++                    }
++                },
++                usvg::Node::Text(text) => self.group(text.flattened()),
++            }
++        }
++    }
++
++    fn path(&mut self, path: &usvg::Path) {
++        self.add(path.data().len() / PARTS_PER_SHAPE);
++        if let Some(stroke) = path.stroke() {
++            let dashes = stroke.dasharray().map_or(0, <[f32]>::len);
++            self.add(dashes / PARTS_PER_SHAPE);
++        }
++        let paints = [
++            path.fill().map(usvg::Fill::paint),
++            path.stroke().map(usvg::Stroke::paint),
++        ];
++        for paint in paints.into_iter().flatten() {
++            match paint {
++                usvg::Paint::Color(_) => {}
++                usvg::Paint::LinearGradient(gradient) => {
++                    self.add(gradient.stops().len() / PARTS_PER_SHAPE);
++                }
++                usvg::Paint::RadialGradient(gradient) => {
++                    self.add(gradient.stops().len() / PARTS_PER_SHAPE);
++                }
++                usvg::Paint::Pattern(pattern) => {
++                    if self.patterns.insert(std::sync::Arc::as_ptr(pattern)) {
++                        self.group(pattern.root());
++                    }
++                }
++            }
++        }
++    }
++}

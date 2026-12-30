@@ -144,6 +144,19 @@ patch.
 
 Remove with blitz-dom's 0016.
 
+### 0010 SVG pictures drawn again
+
+`src/svg_budget.rs`, `Budget::take_svg` and `draw_svg_image`. Every use of an
+SVG puts its whole tree into the scene again, so small messages could take
+gigabytes. A picture that isn't shown is passed over. Its first drawing in a paint is free; each one after
+takes a unit of 0004's budget for four shapes, where path segments, gradient
+stops and the pixels of embedded pictures weigh too, and is left out once the
+budget is short. Needs 0004.
+
+Picacho's `display/html/svg_budget_tests.rs` checks this.
+
+Remove when upstream bounds what one scene may record.
+
 ## Upgrading
 
 ```sh
