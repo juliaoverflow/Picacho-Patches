@@ -50,8 +50,8 @@ vello takes a whole path at once, and nothing is asked in between, so a
 page under a kilobyte took gigabytes in one operator.
 Before a fill, stroke, clip or glyph reaches it:
 
-- a dashed line that would be cut into more than 100,000 dashes is drawn
-  whole;
+- a dashed line that would be cut into more than a million dashes (gaps not
+  counted) is drawn whole;
 - a curve (or a stroke with round joins or caps) reaching past 10 million
   pixels is left out, and a clip path past the bounds becomes its box;
 - a path estimated past 8 MiB is asked about like any large allocation, and

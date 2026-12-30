@@ -7,7 +7,7 @@ use hayro_interpret::hayro_syntax::limits::page_over;
 use kurbo::{Affine, BezPath, Cap, Join, PathEl, Point, Rect, Stroke};
 
 /// The most dashes one path is cut into; past it the line is drawn whole.
-const MAX_DASHES: f64 = 100_000.0;
+const MAX_DASHES: f64 = 1_000_000.0;
 /// Curves reaching further than this, in pixels, are left out: flattening
 /// them takes segments without bound.
 const MAX_CURVE_REACH: f64 = 1e7;
@@ -16,7 +16,7 @@ const ASK_FROM: f64 = (8 << 20) as f64;
 /// About what a flattened segment and a tile it crosses take.
 const SEGMENT_BYTES: f64 = 64.0;
 const TILE_BYTES: f64 = 48.0;
-const DASH_BYTES: f64 = 512.0;
+const DASH_BYTES: f64 = 600.0;
 /// The width, in pixels, past which the two ends of a segment or a dash are
 /// counted by the tiles they cross.
 const WIDE: f64 = 16.0;
@@ -118,12 +118,13 @@ fn scale_of(transform: Affine) -> f64 {
     a.abs().max(b.abs()).max(c.abs()).max(d.abs())
 }
 
-/// How many dashes and gaps `stroke` cuts a unit of length
+/// How many dashes, not counting the gaps, `stroke` cuts a unit of length
 /// into (infinite or not a number: not dashed).
 fn dashes_per_unit(stroke: &Stroke) -> f64 {
-    // As kurbo takes them: negative ones count as none.
+    // As kurbo takes them: negative ones count as none, and an odd number of
+    // lengths is gone through twice.
     let period: f64 = stroke.dash_pattern.iter().map(|d| d.max(0.0)).sum();
-    stroke.dash_pattern.len() as f64 / period
+    stroke.dash_pattern.len() as f64 / 2.0 / period
 }
 
 /// How many dashes `stroke` cuts `path` into, about (`None`: not dashed).

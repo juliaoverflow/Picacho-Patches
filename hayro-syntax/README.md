@@ -70,7 +70,7 @@ and the check in hayro-interpret came after.
 Not covered: what is allocated between two questions (one stream up to
 `max_decoded_stream`, one picture up to `max_image_pixels`, a list of the
 renderer's that doubles), and what vello allocates to rasterize, so a page
-can hold well over the budget: up to about twice it in the cases measured.
+can hold well over the budget: up to about 2.5 times it in the cases measured.
 
 ### 0003 A page given up on
 

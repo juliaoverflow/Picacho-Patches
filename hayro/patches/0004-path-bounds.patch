@@ -2,10 +2,10 @@ One stroke, fill or clip is looked at before vello is given it: too many dashes 
 
 diff --git b/src/bounds.rs b/src/bounds.rs
 new file mode 100644
-index 0000000..4bd11e4
+index 0000000..d94cd3a
 --- /dev/null
 +++ b/src/bounds.rs
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,236 @@
 +//! What one fill, stroke or clip would take, looked at before vello is given
 +//! it: vello cuts up and flattens the whole path at once, however long or
 +//! large, and nothing is asked in between.
@@ -15,7 +15,7 @@ index 0000000..4bd11e4
 +use kurbo::{Affine, BezPath, Cap, Join, PathEl, Point, Rect, Stroke};
 +
 +/// The most dashes one path is cut into; past it the line is drawn whole.
-+const MAX_DASHES: f64 = 100_000.0;
++const MAX_DASHES: f64 = 1_000_000.0;
 +/// Curves reaching further than this, in pixels, are left out: flattening
 +/// them takes segments without bound.
 +const MAX_CURVE_REACH: f64 = 1e7;
@@ -24,7 +24,7 @@ index 0000000..4bd11e4
 +/// About what a flattened segment and a tile it crosses take.
 +const SEGMENT_BYTES: f64 = 64.0;
 +const TILE_BYTES: f64 = 48.0;
-+const DASH_BYTES: f64 = 512.0;
++const DASH_BYTES: f64 = 600.0;
 +/// The width, in pixels, past which the two ends of a segment or a dash are
 +/// counted by the tiles they cross.
 +const WIDE: f64 = 16.0;
@@ -126,12 +126,13 @@ index 0000000..4bd11e4
 +    a.abs().max(b.abs()).max(c.abs()).max(d.abs())
 +}
 +
-+/// How many dashes and gaps `stroke` cuts a unit of length
++/// How many dashes, not counting the gaps, `stroke` cuts a unit of length
 +/// into (infinite or not a number: not dashed).
 +fn dashes_per_unit(stroke: &Stroke) -> f64 {
-+    // As kurbo takes them: negative ones count as none.
++    // As kurbo takes them: negative ones count as none, and an odd number of
++    // lengths is gone through twice.
 +    let period: f64 = stroke.dash_pattern.iter().map(|d| d.max(0.0)).sum();
-+    stroke.dash_pattern.len() as f64 / period
++    stroke.dash_pattern.len() as f64 / 2.0 / period
 +}
 +
 +/// How many dashes `stroke` cuts `path` into, about (`None`: not dashed).
