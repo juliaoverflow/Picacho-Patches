@@ -296,6 +296,8 @@ impl FontSystem {
     pub fn db_mut(&mut self) -> &mut fontdb::Database {
         self.font_matches_cache.clear();
         self.coverage.database_changed();
+        #[cfg(feature = "shape-run-cache")]
+        self.shape_run_cache.clear();
         &mut self.db
     }
 

@@ -10,6 +10,8 @@ pub struct ShapeRunKey {
     pub text: String,
     pub default_attrs: AttrsOwned,
     pub attrs_spans: Vec<(Range<usize>, AttrsOwned)>,
+    /// A bracket is another glyph from right to left.
+    pub rtl: bool,
 }
 
 /// A helper structure for caching shape runs.
@@ -17,6 +19,8 @@ pub struct ShapeRunKey {
 pub struct ShapeRunCache {
     age: u64,
     cache: HashMap<ShapeRunKey, (u64, Vec<ShapeGlyph>)>,
+    /// Bytes of lines shaped since the last trim.
+    shaped: usize,
 }
 
 impl ShapeRunCache {
@@ -31,6 +35,39 @@ impl ShapeRunCache {
     /// Insert cache item with current age
     pub fn insert(&mut self, key: ShapeRunKey, glyphs: Vec<ShapeGlyph>) {
         self.cache.insert(key, (self.age, glyphs));
+    }
+
+    /// How much text is shaped before the words not met in it are forgotten.
+    const TRIM_EVERY: usize = 16 * 1024;
+
+    /// Keeps the cache bounded, when called after each line of `bytes` of
+    /// text: forgets the words not met in the last [`Self::TRIM_EVERY`] bytes,
+    /// and every word after a line longer than that.
+    pub fn line_shaped(&mut self, bytes: usize) {
+        if bytes > Self::TRIM_EVERY {
+            self.clear();
+            return;
+        }
+        self.shaped += bytes;
+        if self.shaped >= Self::TRIM_EVERY {
+            self.shaped = 0;
+            self.trim(0);
+        }
+    }
+
+    /// Forgets everything.
+    pub fn clear(&mut self) {
+        self.cache = HashMap::default();
+        self.shaped = 0;
+    }
+
+    /// How many words are kept.
+    pub fn len(&self) -> usize {
+        self.cache.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cache.is_empty()
     }
 
     /// Remove anything in the cache with an age older than `keep_ages`

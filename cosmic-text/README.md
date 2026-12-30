@@ -45,3 +45,18 @@ Adds a dependency on `unicode-normalization`.
 `cargo test --test missing_characters` and `cargo test --lib`.
 
 Not yet offered upstream.
+
+### 0003 A shape cache that can be left on
+
+For the `shape-run-cache` feature, which GPUI's renderer turns on:
+
+- The key has the text's direction: a bracket shaped from right to left is
+  the mirrored glyph, and was reused from left to right.
+- `db_mut` empties the cache, and a word with a missing glyph isn't kept
+  while `prepare_fallback`'s thread is still reading.
+- `ShapeRunCache::line_shaped`, called after each line, keeps it to the words
+  of the last 16 KB or so of text; a longer line empties it.
+
+`cargo test -q --features shape-run-cache --test shape_cache`.
+
+Not yet offered upstream.

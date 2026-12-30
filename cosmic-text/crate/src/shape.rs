@@ -433,6 +433,7 @@ fn shape_run_cached(
         text: line[run_range.clone()].to_string(),
         default_attrs: AttrsOwned::new(&attrs_list.defaults()),
         attrs_spans: Vec::new(),
+        rtl: span_rtl,
     };
     for (attrs_range, attrs) in attrs_list.spans.overlapping(&run_range) {
         if attrs == &key.default_attrs {
@@ -472,6 +473,11 @@ fn shape_run_cached(
         // Adjust glyph start and end to remove run position
         glyph.start -= start_run;
         glyph.end -= start_run;
+    }
+    // A word shaped while the fonts' characters are still being read may lack
+    // glyphs it has a moment later.
+    if font_system.fallback_pending() && cache_glyphs.iter().any(|g| g.glyph_id == 0) {
+        return;
     }
     font_system.shape_run_cache.insert(key, cache_glyphs);
 }

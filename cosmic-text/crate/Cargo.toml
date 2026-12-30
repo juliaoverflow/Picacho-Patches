@@ -108,6 +108,11 @@ path = "tests/wrap_word_fallback.rs"
 name = "missing_characters"
 path = "tests/missing_characters.rs"
 
+[[test]]
+name = "shape_cache"
+path = "tests/shape_cache.rs"
+required-features = ["shape-run-cache"]
+
 [[bench]]
 name = "layout"
 path = "benches/layout.rs"

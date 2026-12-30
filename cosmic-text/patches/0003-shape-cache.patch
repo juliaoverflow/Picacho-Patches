@@ -1,0 +1,184 @@
+The shape-run cache tells text directions apart, is emptied when fonts change and can be held to the words of the last 16 KB of text.
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 7d60d2f..3eddcdf 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -108,6 +108,11 @@ path = "tests/wrap_word_fallback.rs"
+ name = "missing_characters"
+ path = "tests/missing_characters.rs"
+ 
++[[test]]
++name = "shape_cache"
++path = "tests/shape_cache.rs"
++required-features = ["shape-run-cache"]
++
+ [[bench]]
+ name = "layout"
+ path = "benches/layout.rs"
+diff --git a/src/font/system.rs b/src/font/system.rs
+index f011d11..c4ee1ec 100644
+--- a/src/font/system.rs
++++ b/src/font/system.rs
+@@ -296,6 +296,8 @@ impl FontSystem {
+     pub fn db_mut(&mut self) -> &mut fontdb::Database {
+         self.font_matches_cache.clear();
+         self.coverage.database_changed();
++        #[cfg(feature = "shape-run-cache")]
++        self.shape_run_cache.clear();
+         &mut self.db
+     }
+ 
+diff --git a/src/shape.rs b/src/shape.rs
+index 645d6d3..7335297 100644
+--- a/src/shape.rs
++++ b/src/shape.rs
+@@ -433,6 +433,7 @@ fn shape_run_cached(
+         text: line[run_range.clone()].to_string(),
+         default_attrs: AttrsOwned::new(&attrs_list.defaults()),
+         attrs_spans: Vec::new(),
++        rtl: span_rtl,
+     };
+     for (attrs_range, attrs) in attrs_list.spans.overlapping(&run_range) {
+         if attrs == &key.default_attrs {
+@@ -473,6 +474,11 @@ fn shape_run_cached(
+         glyph.start -= start_run;
+         glyph.end -= start_run;
+     }
++    // A word shaped while the fonts' characters are still being read may lack
++    // glyphs it has a moment later.
++    if font_system.fallback_pending() && cache_glyphs.iter().any(|g| g.glyph_id == 0) {
++        return;
++    }
+     font_system.shape_run_cache.insert(key, cache_glyphs);
+ }
+ 
+diff --git a/src/shape_run_cache.rs b/src/shape_run_cache.rs
+index 2e1ffc7..4eb5cbe 100644
+--- a/src/shape_run_cache.rs
++++ b/src/shape_run_cache.rs
+@@ -10,6 +10,8 @@ pub struct ShapeRunKey {
+     pub text: String,
+     pub default_attrs: AttrsOwned,
+     pub attrs_spans: Vec<(Range<usize>, AttrsOwned)>,
++    /// A bracket is another glyph from right to left.
++    pub rtl: bool,
+ }
+ 
+ /// A helper structure for caching shape runs.
+@@ -17,6 +19,8 @@ pub struct ShapeRunKey {
+ pub struct ShapeRunCache {
+     age: u64,
+     cache: HashMap<ShapeRunKey, (u64, Vec<ShapeGlyph>)>,
++    /// Bytes of lines shaped since the last trim.
++    shaped: usize,
+ }
+ 
+ impl ShapeRunCache {
+@@ -33,6 +37,39 @@ impl ShapeRunCache {
+         self.cache.insert(key, (self.age, glyphs));
+     }
+ 
++    /// How much text is shaped before the words not met in it are forgotten.
++    const TRIM_EVERY: usize = 16 * 1024;
++
++    /// Keeps the cache bounded, when called after each line of `bytes` of
++    /// text: forgets the words not met in the last [`Self::TRIM_EVERY`] bytes,
++    /// and every word after a line longer than that.
++    pub fn line_shaped(&mut self, bytes: usize) {
++        if bytes > Self::TRIM_EVERY {
++            self.clear();
++            return;
++        }
++        self.shaped += bytes;
++        if self.shaped >= Self::TRIM_EVERY {
++            self.shaped = 0;
++            self.trim(0);
++        }
++    }
++
++    /// Forgets everything.
++    pub fn clear(&mut self) {
++        self.cache = HashMap::default();
++        self.shaped = 0;
++    }
++
++    /// How many words are kept.
++    pub fn len(&self) -> usize {
++        self.cache.len()
++    }
++
++    pub fn is_empty(&self) -> bool {
++        self.cache.is_empty()
++    }
++
+     /// Remove anything in the cache with an age older than `keep_ages`
+     pub fn trim(&mut self, keep_ages: u64) {
+         self.cache
+diff --git a/tests/shape_cache.rs b/tests/shape_cache.rs
+new file mode 100644
+index 0000000..81b38f8
+--- /dev/null
++++ b/tests/shape_cache.rs
+@@ -0,0 +1,61 @@
++//! The cache of shaped words: what tells words apart, and what it keeps.
++#![cfg(feature = "shape-run-cache")]
++
++use cosmic_text::{fontdb, Attrs, Buffer, Family, FontSystem, Metrics, Shaping};
++
++fn font_system() -> FontSystem {
++    let mut db = fontdb::Database::new();
++    for file in ["fonts/Inter-Regular.ttf", "fonts/NotoSansHebrew.ttf"] {
++        db.load_font_file(file).unwrap();
++    }
++    FontSystem::new_with_locale_and_db("en-US".into(), db)
++}
++
++fn glyphs(font_system: &mut FontSystem, text: &str) -> Vec<u16> {
++    let mut buffer = Buffer::new(font_system, Metrics::new(14.0, 20.0));
++    buffer.set_size(None, None);
++    let attrs = Attrs::new().family(Family::Name("Inter"));
++    buffer.set_text(text, &attrs, Shaping::Advanced, None);
++    buffer.shape_until_scroll(font_system, false);
++    buffer
++        .layout_runs()
++        .flat_map(|run| run.glyphs.iter().map(|g| g.glyph_id))
++        .collect()
++}
++
++#[test]
++fn a_bracket_shaped_right_to_left_isnt_reused_left_to_right() {
++    let expected = glyphs(&mut font_system(), "a ( b");
++    let mut font_system = font_system();
++    glyphs(&mut font_system, "\u{5d0} ( \u{5d1}");
++    assert_eq!(glyphs(&mut font_system, "a ( b"), expected);
++}
++
++#[test]
++fn words_not_met_again_are_forgotten() {
++    let mut font_system = font_system();
++    let mut most = 0;
++    for line in 0..400 {
++        let text: String = (0..20).map(|word| format!("w{line}x{word} ")).collect();
++        glyphs(&mut font_system, &text);
++        font_system.shape_run_cache.line_shaped(text.len());
++        most = most.max(font_system.shape_run_cache.len());
++    }
++    // 8,000 words in some 60 KB of text, of which two trims' worth is kept.
++    assert!(most < 5000, "{most}");
++
++    let long: String = (0..4000).map(|word| format!("l{word} ")).collect();
++    assert!(long.len() > 16 * 1024);
++    glyphs(&mut font_system, &long);
++    font_system.shape_run_cache.line_shaped(long.len());
++    assert!(font_system.shape_run_cache.is_empty());
++}
++
++#[test]
++fn a_change_of_fonts_empties_the_cache() {
++    let mut font_system = font_system();
++    glyphs(&mut font_system, "word");
++    assert!(!font_system.shape_run_cache.is_empty());
++    font_system.db_mut();
++    assert!(font_system.shape_run_cache.is_empty());
++}
