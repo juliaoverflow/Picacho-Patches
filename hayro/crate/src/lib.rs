@@ -60,6 +60,7 @@ use vello_cpu::color::{AlphaColor, Srgb};
 use vello_cpu::peniko::{Compose, Fill, Mix};
 use vello_cpu::{Mask, Pixmap, RenderContext, peniko};
 
+mod bounds;
 mod clip;
 mod glyph;
 mod glyph_cache;

@@ -8,7 +8,8 @@ impl Renderer<'_> {
 
         self.ctx.set_fill_rule(convert_fill_rule(fill));
         self.ctx.set_transform(Affine::IDENTITY);
-        self.ctx.push_clip_path(clip_path);
+        let clip_path = self.clip_within_bounds(clip_path);
+        self.ctx.push_clip_path(&clip_path);
 
         self.ctx.set_transform(old_transform);
     }

@@ -1,6 +1,7 @@
 use crate::{Renderer, convert_fill_rule};
 use hayro_interpret::font::{Glyph, GlyphRun, OutlineGlyph};
 use hayro_interpret::hayro_cmap::WritingMode;
+use hayro_interpret::hayro_syntax::limits::page_over;
 use hayro_interpret::{DrawMode, DrawProps, FillRule, Paint, StrokeProps};
 use kurbo::{Affine, BezPath, Rect, Shape};
 use std::rc::Rc;
@@ -222,6 +223,9 @@ impl Renderer<'_> {
                     let Glyph::Outline(outline) = &**glyph else {
                         continue;
                     };
+                    if page_over(0) {
+                        break;
+                    }
 
                     let id = outline.identifier().glyph_key();
                     let (path, transform, hinted) =
@@ -230,7 +234,9 @@ impl Renderer<'_> {
                     if !use_cache || !self.fill_cached_glyph(id, hinted, &path, transform, color) {
                         self.ctx.set_paint(color);
                         self.ctx.set_transform(transform);
-                        self.ctx.fill_path(path.as_ref());
+                        if self.admits_fill(path.as_ref()) {
+                            self.ctx.fill_path(path.as_ref());
+                        }
                     }
                 }
                 self.finish_run(clip_path);
@@ -239,7 +245,12 @@ impl Renderer<'_> {
                 let outlines = self.transformed_fill_outlines(glyph_run, props.transform);
                 let clip_path = self.begin_fill_run(props, Self::outline_bbox(&outlines));
                 for outline in &outlines {
-                    self.ctx.fill_path(outline);
+                    if page_over(0) {
+                        break;
+                    }
+                    if self.admits_fill(outline) {
+                        self.ctx.fill_path(outline);
+                    }
                 }
                 self.finish_run(clip_path);
             }
@@ -260,9 +271,15 @@ impl Renderer<'_> {
                         continue;
                     };
 
+                    if page_over(0) {
+                        break;
+                    }
+
                     let outline = self.cached_outline(outline, outline.identifier().glyph_key());
                     let outline = glyph.transform() * outline.as_ref().clone();
-                    self.ctx.stroke_path(&outline);
+                    if self.admits_stroke(&outline) {
+                        self.ctx.stroke_path(&outline);
+                    }
                 }
                 self.finish_run(clip_path);
             }
@@ -271,7 +288,12 @@ impl Renderer<'_> {
                 let clip_path =
                     self.begin_stroke_run(props, stroke_props, Self::outline_bbox(&outlines));
                 for outline in &outlines {
-                    self.ctx.stroke_path(outline);
+                    if page_over(0) {
+                        break;
+                    }
+                    if self.admits_stroke(outline) {
+                        self.ctx.stroke_path(outline);
+                    }
                 }
                 self.finish_run(clip_path);
             }

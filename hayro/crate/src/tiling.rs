@@ -47,6 +47,12 @@ impl Renderer<'_> {
     fn render_tiling(&self, t: &TilingPattern<'_>, x: &TileAxis, y: &TileAxis) -> Pixmap {
         let to_texture =
             Affine::scale_non_uniform(x.scale, y.scale) * Affine::translate((-x.start, -y.start));
+        // A skewed or rotated pattern can ask for a tile far larger than the
+        // page: left blank.
+        let pixels = u64::from(x.size) * u64::from(y.size);
+        if pixels > MAX_TILE_PIXELS || !crate::bounds::affordable(pixels as f64 * 4.0) {
+            return Pixmap::new(1, 1);
+        }
         let mut ctx = self.child_context(x.size, y.size);
         let mut renderer = Renderer::new(&mut ctx, self.global);
         renderer.inside_pattern = true;
@@ -70,6 +76,9 @@ impl Renderer<'_> {
         pixmap
     }
 }
+
+/// The most pixels one tile of a pattern is drawn at.
+const MAX_TILE_PIXELS: u64 = 64 << 20;
 
 struct TileAxis {
     start: f64,

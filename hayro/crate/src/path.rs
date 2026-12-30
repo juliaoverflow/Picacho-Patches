@@ -67,6 +67,9 @@ impl Renderer<'_> {
             return;
         }
 
+        if !self.admits_stroke(path) {
+            return;
+        }
         let clip_path = self.set_paint(&props.paint, || path.bounding_box(), true);
         if let Some(clip_path) = clip_path.as_ref() {
             self.push_clip_path_inner(clip_path, FillRule::NonZero);
@@ -85,6 +88,9 @@ impl Renderer<'_> {
     pub(super) fn fill_path(&mut self, path: &BezPath, props: DrawProps<'_>, fill_rule: FillRule) {
         self.ctx.set_fill_rule(convert_fill_rule(fill_rule));
         self.apply_draw_props(&props);
+        if !self.admits_fill(path) {
+            return;
+        }
 
         let clip_path = self.set_paint(&props.paint, || path.bounding_box(), false);
         if let Some(clip_path) = clip_path.as_ref() {
