@@ -1,0 +1,116 @@
+A text's lines all above or below what shows aren't painted.
+
+diff --git a/src/elements/text.rs b/src/elements/text.rs
+index 9dba6f0..e2af7c4 100644
+--- a/src/elements/text.rs
++++ b/src/elements/text.rs
+@@ -906,7 +906,18 @@ impl TextLayout {
+         let line_height = element_state.line_height;
+         let mut line_origin = bounds.origin;
+         let align = element_state.align;
++        // A long text is mostly out of view, on every frame: lines all above
++        // or below what shows are passed over, but for one line's height, for
++        // ink that leaves its line.
++        let shown = window.content_mask().bounds;
+         for line in &element_state.lines {
++            let height = line.size(line_height).height;
++            if line_origin.y + height + line_height < shown.top()
++                || line_origin.y - line_height > shown.bottom()
++            {
++                line_origin.y += height;
++                continue;
++            }
+             if matches!(pass, TextPaintPass::All | TextPaintPass::Background) {
+                 line.paint_background(line_origin, line_height, align, Some(bounds), window, cx)
+                     .log_err();
+@@ -915,7 +926,7 @@ impl TextLayout {
+                 line.paint(line_origin, line_height, align, Some(bounds), window, cx)
+                     .log_err();
+             }
+-            line_origin.y += line.size(line_height).height;
++            line_origin.y += height;
+         }
+         Ok(())
+     }
+@@ -1383,6 +1394,81 @@ impl Element for InteractiveText {
+ mod tests {
+     use super::*;
+ 
++    #[crate::test]
++    fn lines_in_view_keep_their_places_and_decorations(cx: &mut crate::TestAppContext) {
++        use crate::{
++            IntoElement as _, ParentElement as _, Styled as _, TextRun, UnderlineStyle, div, font,
++            px,
++        };
++
++        let cx = cx.add_empty_window();
++        let line_height = px(20.);
++        // Twelve paragraphs, the second to last of them wrapping onto several
++        // rows, all underlined, scrolled so that the first nine are out of view.
++        let wrapping = "wraps over rows ".repeat(8);
++        let text = format!("{}{wrapping}\nlast", "one\n".repeat(10));
++        let underlined =
++            |cx: &mut crate::VisualTestContext, offset: crate::Pixels, tall: crate::Pixels| {
++                let text = SharedString::from(text.clone());
++                // Read before the window draws itself again, which clears the frame.
++                cx.update(|window, cx| {
++                    let arena = crate::window::ElementArenaScope::enter(&cx.element_arena);
++                    let run = TextRun {
++                        len: text.len(),
++                        font: font("Helvetica"),
++                        color: crate::black(),
++                        background_color: None,
++                        underline: Some(UnderlineStyle {
++                            thickness: px(1.),
++                            color: None,
++                            wavy: false,
++                        }),
++                        strikethrough: None,
++                    };
++                    let styled = StyledText::new(text.clone()).with_runs(vec![run]);
++                    let mut element = div()
++                        .w(px(200.))
++                        .h(tall)
++                        .overflow_hidden()
++                        .line_height(line_height)
++                        .child(div().mt(-offset).child(styled))
++                        .into_any_element();
++                    window.next_frame.scene.underlines.clear();
++                    window.invalidator.set_phase(crate::DrawPhase::Prepaint);
++                    element.layout_as_root(crate::size(px(200.), tall).into(), window, cx);
++                    element.prepaint_at(crate::point(px(0.), px(0.)), window, cx);
++                    window.invalidator.set_phase(crate::DrawPhase::Paint);
++                    element.paint(window, cx);
++                    window.invalidator.set_phase(crate::DrawPhase::None);
++                    let scale = window.scale_factor();
++                    let places = window
++                        .next_frame
++                        .scene
++                        .underlines
++                        .iter()
++                        .map(|underline| underline.bounds.origin.y.0 / scale)
++                        .collect::<Vec<_>>();
++                    drop(element);
++                    arena.exit(&cx.element_arena).clear(cx);
++                    places
++                })
++            };
++        let all = underlined(cx, px(0.), px(1000.));
++        let scrolled = underlined(cx, px(200.), px(100.));
++        // Those in view at 200 px down are the ones at 200 to 300 px before.
++        let expected: Vec<f32> = all
++            .iter()
++            .map(|y| y - 200.)
++            .filter(|y| (0. ..100.).contains(y))
++            .collect();
++        assert!(expected.len() > 1, "{all:?}");
++        let shown: Vec<f32> = scrolled
++            .into_iter()
++            .filter(|y| (0. ..100.).contains(y))
++            .collect();
++        assert_eq!(shown, expected);
++    }
++
+     #[crate::test]
+     fn text_measurement_depends_only_on_its_inputs(cx: &mut crate::TestAppContext) {
+         let cx = cx.add_empty_window();

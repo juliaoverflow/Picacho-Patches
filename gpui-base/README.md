@@ -40,6 +40,16 @@ neither ships, so code was set in the proportional fallback.
 
 Remove when upstream names a family for each.
 
+### 0003 Rows out of view aren't measured
+
+`Inline::text_line_bounds` (`src/text/inline.rs`) measured every row of every
+paragraph, walking its glyphs from the start, and then dropped those outside
+the content mask: on every frame, for a long text mostly scrolled away. A
+paragraph or a row with none of it in the mask is now passed over before it is
+measured. The boxes are the same.
+
+Test: `a_mask_anywhere_keeps_the_rows_it_would_clip_to`.
+
 ## Upgrading
 
 ```sh

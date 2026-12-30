@@ -175,6 +175,16 @@ when next drawn.
 
 Test: `glyphs_over_the_budget_leave_only_those_drawn`.
 
+### 0007 Lines out of view aren't painted
+
+`TextLayout::paint_lines` (`src/elements/text.rs`) painted every line of a
+text, glyph by glyph, on every frame, and left it to the content mask to drop
+them: with a long plain mail open, a frame took 10 ms where 4 are usual. A
+line that ends more than a line's height above the mask, or begins as far
+below it, is passed over.
+
+Test: `lines_in_view_keep_their_places_and_decorations`.
+
 ## Upgrading
 
 ```sh

@@ -1369,6 +1369,15 @@ impl Inline {
         let mut row_ix = 0;
         let mut y = origin.y;
         for line in lines {
+            // A long text is mostly out of view, on every frame: what has no
+            // row in the mask isn't measured. The rows are counted all the same.
+            let rows = line.wrap_boundaries.len() + 1;
+            let bottom = y + line_height * rows;
+            if bottom <= mask_bounds.top() || y >= mask_bounds.bottom() {
+                row_ix += rows;
+                y = bottom;
+                continue;
+            }
             let layout = &line.unwrapped_layout;
             let mut row_start = 0;
             let row_ends = line
@@ -1377,6 +1386,12 @@ impl Inline {
                 .map(|boundary| layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index)
                 .chain([line.len()]);
             for row_end in row_ends {
+                if y + line_height <= mask_bounds.top() || y >= mask_bounds.bottom() {
+                    row_ix += 1;
+                    y += line_height;
+                    row_start = row_end;
+                    continue;
+                }
                 let mut width = layout.x_for_index(row_end) - layout.x_for_index(row_start);
                 row_ix += 1;
                 if row_ix < row_count {
@@ -2429,6 +2444,66 @@ mod line_bounds_tests {
             line_bounds.push(current);
         }
         line_bounds
+    }
+
+    /// Rows out of view are passed over: what is left is what clipping every
+    /// row gave, wherever the edges fall, as a selection dragged past an edge
+    /// while the text scrolls sees them.
+    #[test]
+    fn a_mask_anywhere_keeps_the_rows_it_would_clip_to() {
+        let mut app = TestApp::with_text_system(Arc::new(WideMonoTextSystem));
+        in_prepaint(&mut app, |window, cx| {
+            let style = TextStyle {
+                font_family: BODY.into(),
+                font_size: px(16.).into(),
+                ..Default::default()
+            };
+            let text = "first paragraph that wraps around\nsecond one, longer still, \
+                        that wraps onto several rows\n\nfourth\nand the last of them";
+            let styled = StyledText::new(SharedString::from(text)).with_runs(text_runs(
+                text.len(),
+                &style,
+                &[],
+            ));
+            let layout = styled.layout().clone();
+            let mut element = gpui::IntoElement::into_any_element(styled);
+            element.layout_as_root(
+                size(
+                    AvailableSpace::Definite(px(80.)),
+                    AvailableSpace::MinContent,
+                ),
+                window,
+                cx,
+            );
+            element.prepaint_at(point(px(0.), px(0.)), window, cx);
+            let line_height = layout.line_height();
+            let painted = PaintedSelectionLayout::new(&layout);
+            let everywhere = Bounds::new(point(px(0.), px(0.)), size(px(1000.), px(10_000.)));
+            let all = Inline::text_line_bounds(&painted, line_height, everywhere);
+            assert!(all.len() > 8);
+            // The last row alone isn't widened: the rows passed over count.
+            assert!(all[all.len() - 1].size.width < px(80.) + line_height.half());
+
+            let height = f32::from(line_height) * all.len() as f32;
+            let step = f32::from(line_height) / 4.;
+            let mut top = -step * 4.;
+            while top < height + step * 4. {
+                for tall in [step, f32::from(line_height), step * 11.] {
+                    let mask = Bounds::new(point(px(0.), px(top)), size(px(1000.), px(tall)));
+                    let expected: Vec<_> = all
+                        .iter()
+                        .map(|row| row.intersect(&mask))
+                        .filter(|row| row.size.width > px(0.) && row.size.height > px(0.))
+                        .collect();
+                    assert_eq!(
+                        Inline::text_line_bounds(&painted, line_height, mask),
+                        expected,
+                        "from {top} for {tall}"
+                    );
+                }
+                top += step;
+            }
+        });
     }
 
     #[test]
