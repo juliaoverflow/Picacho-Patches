@@ -94,12 +94,16 @@ Remove with blitz-dom's 0012.
 
 ### 0006 Inline text clips
 
-`draw_inline_backgrounds` in `src/text/parley.rs`. It didn't look at
+`draw_inline_backgrounds` in `src/text/parley.rs`, with the charge for a
+block's text clip in `src/render/background.rs`. It didn't look at
 `background-clip: text`, so a gradient heading in a `<span>` or `<a>` was
 painted as a solid bar, its transparent text unseen (on a block it worked).
 The layers clipped to the text are now drawn into the glyphs of the element
 and of the elements in it, run by run. Past the paint budget the text is
 drawn in the color of the topmost opaque gradient, or the background color.
+The two layers a run or a block is clipped with are paid for by their area,
+the first 16 layers of an inline element are looked at,
+and the flat ground is taken from layers clipped as what is drawn.
 
 Remove when upstream clips inline backgrounds to their text.
 

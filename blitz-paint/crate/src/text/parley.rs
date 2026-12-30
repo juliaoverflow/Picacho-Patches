@@ -10,7 +10,7 @@ use style::properties::ComputedValues;
 use style::properties::generated::longhands::background_clip::single_value::computed_value::T as StyloBackgroundClip;
 use style::values::generics::image::GenericImage;
 
-use crate::budget::{Budget, area_units, gradient_units, off_screen};
+use crate::budget::{Budget, area_units, gradient_units, off_screen, text_clip_units};
 use crate::color::{Color, ToColorColor as _};
 use crate::render::{ALMOST_OPAQUE, BlitzDomPainter, get_cyclic, inline_ground, is_opaque_linear};
 use crate::text_decorations::{
@@ -68,8 +68,9 @@ pub(crate) fn draw_inline_backgrounds<'a>(
     }
 }
 
-/// Units for the two layers of a run clipped to its text.
-const TEXT_CLIP_UNITS: usize = 2;
+/// How many of an inline element's background layers are looked at. Every run
+/// reads them, and the lists are as long as the sender likes.
+const INLINE_LAYERS: usize = 16;
 
 /// The styles of the innermost element, from `node_id` to below the inline
 /// root, that clips a background to its text. The inline root's own is drawn
@@ -89,7 +90,9 @@ fn text_clip_styles(
                 .get_background()
                 .background_clip
                 .0
-                .contains(&StyloBackgroundClip::Text)
+                .iter()
+                .take(INLINE_LAYERS)
+                .any(|clip| *clip == StyloBackgroundClip::Text)
         {
             // Hidden text stays hidden.
             return doc
@@ -135,6 +138,7 @@ fn fill_inline_box(
     let has_gradient = images
         .iter()
         .enumerate()
+        .take(INLINE_LAYERS)
         .any(|(layer, image)| clipped_to_text(layer) && matches!(image, GenericImage::Gradient(_)));
     if bg_color == Color::TRANSPARENT && !has_gradient {
         return;
@@ -144,11 +148,12 @@ fn fill_inline_box(
     let hint = painter.visual_zoom == 1.0;
     // Past the budget the text is drawn in the color it would be filled with,
     // which costs what text does.
-    let flat = || inline_ground(images, &current_color).unwrap_or(bg_color);
+    let flat = || inline_ground(images, &current_color, clipped_to_text).unwrap_or(bg_color);
     if text
-        && !painter
-            .budget
-            .take(TEXT_CLIP_UNITS + glyph_run.glyphs().count() / GLYPHS_PER_UNIT)
+        && !painter.budget.take(
+            text_clip_units(rect, painter.width, painter.height)
+                + glyph_run.glyphs().count() / GLYPHS_PER_UNIT,
+        )
     {
         draw_glyph_run(scene, glyph_run, flat(), transform, hint);
         return;
@@ -159,7 +164,7 @@ fn fill_inline_box(
     let mut gradients = Vec::new();
     let mut refused = false;
     let area = area_units(rect, painter.width, painter.height);
-    for (layer, image) in images.iter().enumerate() {
+    for (layer, image) in images.iter().enumerate().take(INLINE_LAYERS) {
         let GenericImage::Gradient(gradient) = image else {
             continue;
         };
@@ -196,7 +201,7 @@ fn fill_inline_box(
     });
     // Past the budget the text still gets its ground.
     let bg_color = match refused {
-        true => inline_ground(images, &current_color).unwrap_or(bg_color),
+        true => flat(),
         false => bg_color,
     };
 
@@ -238,12 +243,16 @@ fn fill_inline_box(
         );
     }
     if text {
+        // Were both layers cut at the same edge between two pixels, a faint
+        // line of the background would stay around the box.
+        let [a, b, c, d, ..] = transform.as_coeffs();
+        let spare = 2.0 / a.hypot(b).min(c.hypot(d)).max(0.1);
         scene.push_layer(
             Fill::NonZero,
             BlendMode::new(Mix::Normal, Compose::DestIn),
             1.0,
             transform,
-            &fill,
+            &fill.inflate(spare, spare),
             None,
             None,
         );

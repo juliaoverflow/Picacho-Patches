@@ -17,6 +17,7 @@ use style::values::generics::image::GenericGradient;
 const LIMIT: usize = 100_000;
 /// The work of painting grows with the pixels, not only with what's recorded.
 const AREA_PER_UNIT: f64 = 10_000.0;
+const TEXT_CLIP_UNITS: usize = 2;
 
 pub(crate) struct Budget(Cell<usize>);
 
@@ -53,6 +54,12 @@ pub(crate) fn off_screen(rect: Rect, transform: Affine, shown: Rect) -> bool {
 pub(crate) fn area_units(rect: Rect, width: u32, height: u32) -> usize {
     let area = rect.width().abs().min(width as f64) * rect.height().abs().min(height as f64);
     (area / AREA_PER_UNIT) as usize
+}
+
+/// The units for the two layers that clip a background to the text in `rect`,
+/// which cost by their area.
+pub(crate) fn text_clip_units(rect: Rect, width: u32, height: u32) -> usize {
+    TEXT_CLIP_UNITS * (1 + 2 * area_units(rect, width, height))
 }
 
 /// The units for one fill with `gradient`, its area aside.

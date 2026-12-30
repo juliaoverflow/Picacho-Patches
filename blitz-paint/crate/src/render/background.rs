@@ -1,5 +1,5 @@
 use super::{ALMOST_OPAQUE, ElementCx, to_image_quality, to_peniko_image};
-use crate::budget::{area_units, gradient_units};
+use crate::budget::{area_units, gradient_units, text_clip_units};
 use crate::color::{Color, ToColorColor};
 use crate::gradient::to_peniko_gradient;
 use anyrender::{AntiAliasing, NonUniformRoundedRect, PaintScene};
@@ -144,7 +144,7 @@ impl ElementCx<'_, '_> {
         // No new text clip group once the budget is spent: each draws the
         // element's text again. A color meant for the glyphs alone is then
         // left out, as it would fill the box.
-        let mut text_run = last_clip == StyloBackgroundClip::Text && !self.context.budget.spent();
+        let mut text_run = last_clip == StyloBackgroundClip::Text && self.take_text_clip();
         if text_run {
             self.begin_text_clip_group(scene);
         }
@@ -188,7 +188,7 @@ impl ElementCx<'_, '_> {
             if layer.text_clip != text_run {
                 if text_run {
                     self.end_text_clip_group(scene);
-                } else if text_groups == MAX_TEXT_CLIP_GROUPS {
+                } else if text_groups == MAX_TEXT_CLIP_GROUPS || !self.take_text_clip() {
                     continue;
                 } else {
                     text_groups += 1;
@@ -291,6 +291,16 @@ impl ElementCx<'_, '_> {
                 return;
             }
         }
+    }
+
+    /// Whether the budget pays for a text clip group over this element.
+    fn take_text_clip(&self) -> bool {
+        let units = text_clip_units(
+            self.frame.border_box,
+            self.context.width,
+            self.context.height,
+        );
+        self.context.budget.take(units)
     }
 
     /// Starts an isolated group for `background-clip: text` layers; layers drawn
@@ -1185,16 +1195,20 @@ fn ground_color(
 }
 
 /// The flat ground of an inline box with these layers, which are drawn over
-/// all of it.
+/// all of it: of those `of_kind` says are clipped as what is being drawn.
 pub(crate) fn inline_ground(
     images: &[ComputedImage],
     current_color: &style::color::AbsoluteColor,
+    of_kind: impl Fn(usize) -> bool,
 ) -> Option<Color> {
     images
         .iter()
+        .enumerate()
         .take(GROUND_LAYERS)
-        .find_map(|image| match image {
-            GenericImage::Gradient(gradient) => ground_color(gradient, current_color),
+        .find_map(|(layer, image)| match image {
+            GenericImage::Gradient(gradient) if of_kind(layer) => {
+                ground_color(gradient, current_color)
+            }
             _ => None,
         })
 }
