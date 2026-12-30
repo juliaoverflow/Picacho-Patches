@@ -190,6 +190,21 @@ goes in two steps, or some rows would weigh nothing.
 
 Remove with 0012.
 
+### 0015 Generated text budget
+
+`src/layout/generated.rs`, used by `pe_content_text` (`src/layout/construct.rs`)
+and `marker_for_style` (`src/layout/list.rs`). A `content` string is copied
+for each `::before` and `::after`, and a `list-style-type` string or symbol for
+each list item, then shaped letter by letter, so small messages could take
+gigabytes. A document now holds at most 1,000,000 such letters; past that a string is cut,
+and so are all after it. What is replaced is given back, so laying a document
+out again uses nothing up. Numbers and bullets aren't counted. The first 256
+items of a `content` list are read.
+
+Picacho's `display/html/generated_text_tests.rs` checks this.
+
+Remove when upstream bounds generated text.
+
 ## Upgrading
 
 ```sh

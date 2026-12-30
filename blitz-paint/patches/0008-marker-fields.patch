@@ -1,0 +1,14 @@
+draw_marker passes over ListItemLayout's new field.
+
+diff --git a/src/render.rs b/src/render.rs
+index 53c4d17..5f470cc 100644
+--- a/src/render.rs
++++ b/src/render.rs
+@@ -1240,6 +1240,7 @@ impl ElementCx<'_, '_> {
+             marker,
+             position: ListItemLayoutPosition::Outside(layout),
+             content_box_subpixel_offset,
++            ..
+         }) = self.list_item
+         {
+             let x_padding = match marker {

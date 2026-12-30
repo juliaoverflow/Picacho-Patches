@@ -128,6 +128,13 @@ Picacho's `display/html/decoration_tests.rs` checks this.
 
 Remove when upstream bounds what one scene may record.
 
+### 0008 Marker fields
+
+`draw_marker` in `src/render.rs` passes over the field blitz-dom's 0015 adds
+to `ListItemLayout`. Needs that patch.
+
+Remove with blitz-dom's 0015.
+
 ## Upgrading
 
 ```sh

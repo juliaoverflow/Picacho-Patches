@@ -1025,6 +1025,8 @@ pub struct ListItemLayout {
     /// `final_layout`. Paint draws text from the unrounded origin so that it keeps its sub-pixel
     /// position while box edges stay snapped. Set by the layout rounding pass.
     pub content_box_subpixel_offset: taffy::Point<f32>,
+    /// Picacho patch: the letters of the marker counted as generated text.
+    pub generated_letters: usize,
 }
 
 //We seperate chars from strings in order to optimise rendering - ie not needing to

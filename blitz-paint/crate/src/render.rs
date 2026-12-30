@@ -1240,6 +1240,7 @@ impl ElementCx<'_, '_> {
             marker,
             position: ListItemLayoutPosition::Outside(layout),
             content_box_subpixel_offset,
+            ..
         }) = self.list_item
         {
             let x_padding = match marker {

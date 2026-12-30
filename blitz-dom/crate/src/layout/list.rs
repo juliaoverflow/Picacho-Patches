@@ -10,6 +10,7 @@ use stylo_taffy::CopyStyleGetters;
 
 use crate::{
     BaseDocument,
+    layout::generated::GeneratedLetters,
     node::{ListItemLayout, ListItemLayoutPosition, Marker},
     text::parley::stylo_to_parley,
 };
@@ -27,17 +28,17 @@ pub(super) fn collect_list_item_children(
         children.reverse();
     }
     for child in children.into_iter() {
+        // What the marker being replaced held is free again.
+        if let Some(element_data) = doc.nodes[child].element_data_mut()
+            && let Some(old) = element_data.list_item_data.take()
+        {
+            doc.generated_letters.give_back(old.generated_letters);
+        }
         if let Some(layout) = node_list_item_child(doc, child, *index) {
             let node = &mut doc.nodes[child];
             node.element_data_mut().unwrap().list_item_data = Some(Box::new(layout));
             *index += 1;
             collect_list_item_children(doc, index, reversed, child);
-        } else {
-            // Unset marker in case it was previously set
-            let node = &mut doc.nodes[child];
-            if let Some(element_data) = node.element_data_mut() {
-                element_data.list_item_data = None;
-            }
         }
     }
 }
@@ -75,7 +76,14 @@ fn node_list_item_child(
     let styles = node.primary_styles().unwrap();
     let list_style_type = styles.get_list_style_type();
     let list_style_position = styles.clone_list_style_position();
-    let marker = marker_for_style(list_style_type, index)?;
+    let marker = marker_for_style(list_style_type, index, &mut doc.generated_letters)?;
+    // Only what the sheet spells out was counted, not numbers and bullets.
+    let generated_letters = match (&list_style_type.0, &marker) {
+        (CounterStyle::String(_) | CounterStyle::Symbols { .. }, Marker::String(marker)) => {
+            marker.chars().count()
+        }
+        _ => 0,
+    };
 
     let position = match list_style_position {
         ListStylePosition::Inside => ListItemLayoutPosition::Inside,
@@ -123,11 +131,16 @@ fn node_list_item_child(
         marker,
         position,
         content_box_subpixel_offset: taffy::Point::ZERO,
+        generated_letters,
     })
 }
 
 // Determine the marker to render for a given list style type
-fn marker_for_style(list_style_type: &ListStyleType, index: usize) -> Option<Marker> {
+fn marker_for_style(
+    list_style_type: &ListStyleType,
+    index: usize,
+    letters: &mut GeneratedLetters,
+) -> Option<Marker> {
     Some(match &list_style_type.0 {
         CounterStyle::None => return None,
         CounterStyle::Name(name) => match &*name.0 {
@@ -150,7 +163,9 @@ fn marker_for_style(list_style_type: &ListStyleType, index: usize) -> Option<Mar
             "disclosure-closed" => Marker::Char('▸'),
             _ => Marker::Char('□'),
         },
-        CounterStyle::String(atom_string) => Marker::String(atom_string.as_ref().to_string()),
+        CounterStyle::String(atom_string) => {
+            Marker::String(letters.take(atom_string.as_ref()).to_string())
+        }
         CounterStyle::Symbols { symbols, .. } => {
             // Use symbols from counter-style definition
             let syms = &symbols.0;
@@ -162,11 +177,11 @@ fn marker_for_style(list_style_type: &ListStyleType, index: usize) -> Option<Mar
                 let idx = if len > 1 { index % len } else { 0 };
                 // Symbol is String or Ident variant, extract the string value
                 let sym = &syms[idx];
-                let marker_str = match sym {
-                    style::counter_style::Symbol::String(s) => s.to_string(),
-                    style::counter_style::Symbol::Ident(id) => id.0.to_string(),
+                let symbol: &str = match sym {
+                    style::counter_style::Symbol::String(s) => s,
+                    style::counter_style::Symbol::Ident(id) => &id.0,
                 };
-                Marker::String(marker_str)
+                Marker::String(letters.take(symbol).to_string())
             }
         }
     })
@@ -229,24 +244,26 @@ mod tests {
 
     #[test]
     fn test_marker_for_disc() {
-        let result = marker_for_style(&ListStyleType::disc(), 0);
+        let result = marker_for_style(&ListStyleType::disc(), 0, &mut Default::default());
         assert_eq!(result, Some(Marker::Char('•')));
     }
 
     #[test]
     fn test_marker_for_decimal() {
-        let result_1 = marker_for_style(&list_style("decimal"), 0);
-        let result_2 = marker_for_style(&list_style("decimal"), 1);
+        let result_1 = marker_for_style(&list_style("decimal"), 0, &mut Default::default());
+        let result_2 = marker_for_style(&list_style("decimal"), 1, &mut Default::default());
         assert_eq!(result_1, Some(Marker::String("1. ".to_string())));
         assert_eq!(result_2, Some(Marker::String("2. ".to_string())));
     }
 
     #[test]
     fn test_marker_for_lower_alpha() {
-        let result_1 = marker_for_style(&list_style("lower-alpha"), 0);
-        let result_2 = marker_for_style(&list_style("lower-alpha"), 1);
-        let result_extended_1 = marker_for_style(&list_style("lower-alpha"), 26);
-        let result_extended_2 = marker_for_style(&list_style("lower-alpha"), 27);
+        let result_1 = marker_for_style(&list_style("lower-alpha"), 0, &mut Default::default());
+        let result_2 = marker_for_style(&list_style("lower-alpha"), 1, &mut Default::default());
+        let result_extended_1 =
+            marker_for_style(&list_style("lower-alpha"), 26, &mut Default::default());
+        let result_extended_2 =
+            marker_for_style(&list_style("lower-alpha"), 27, &mut Default::default());
         assert_eq!(result_1, Some(Marker::String("a. ".to_string())));
         assert_eq!(result_2, Some(Marker::String("b. ".to_string())));
         assert_eq!(result_extended_1, Some(Marker::String("aa. ".to_string())));
@@ -255,10 +272,12 @@ mod tests {
 
     #[test]
     fn test_marker_for_upper_alpha() {
-        let result_1 = marker_for_style(&list_style("upper-alpha"), 0);
-        let result_2 = marker_for_style(&list_style("upper-alpha"), 1);
-        let result_extended_1 = marker_for_style(&list_style("upper-alpha"), 26);
-        let result_extended_2 = marker_for_style(&list_style("upper-alpha"), 27);
+        let result_1 = marker_for_style(&list_style("upper-alpha"), 0, &mut Default::default());
+        let result_2 = marker_for_style(&list_style("upper-alpha"), 1, &mut Default::default());
+        let result_extended_1 =
+            marker_for_style(&list_style("upper-alpha"), 26, &mut Default::default());
+        let result_extended_2 =
+            marker_for_style(&list_style("upper-alpha"), 27, &mut Default::default());
         assert_eq!(result_1, Some(Marker::String("A. ".to_string())));
         assert_eq!(result_2, Some(Marker::String("B. ".to_string())));
         assert_eq!(result_extended_1, Some(Marker::String("AA. ".to_string())));
