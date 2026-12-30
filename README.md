@@ -34,6 +34,7 @@ patched here.
 | [mail-auth](mail-auth) 0.17.5 | Authentication-Results entries for methods the crate doesn't build (Picacho Server's `bimi`), also in ARC seals |
 | [native-tls](native-tls) 0.2.18 | The negotiated TLS version and cipher suite (`negotiated_protocol`, `negotiated_cipher`); the peer's certificate chain; Encrypted ClientHello with OpenSSL 4 (RFC 9849); the tls-exporter channel binding (RFC 9266) |
 | [outlook-pst](outlook-pst) 1.2.0 | Limits on what reading a PST file takes, so that hostile ones end in an error; GUID lists, stale heap free counts and messages without sub-nodes read |
+| [parley](parley) 0.14.0 | A line holding a very long grapheme is no longer walked once for each of its clusters |
 | [parley_engine](parley_engine) 0.14.0 | A very long joined or kerned word is no longer shaped again for each of its lines |
 | [pgp](pgp) 0.23.1 | Curve25519 secrets with leading zeros; Ed25519 keys from GnuPG whose secret starts with zeros; LibrePGP, GnuPG's OpenPGP: version 5 keys and signatures, Kyber, and messages to them; DSA keys with a short generator no longer panic |
 | [reqwest](reqwest) 0.13.5 | The negotiated TLS version and cipher suite in `TlsInfo` with native-tls; Extended CONNECT (RFC 8441) and blocking upgrades; connector layers can connect again; HTTP/3 with TLS settings for each connection, used where the client's owner chooses, also through SOCKS5 proxies (a reset one ends the connection) |

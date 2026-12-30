@@ -1,0 +1,136 @@
+A glyph run doesn't walk a long atom back for each cluster.
+
+diff --git a/src/layout/line.rs b/src/layout/line.rs
+index 9be12e2..3868a98 100644
+--- a/src/layout/line.rs
++++ b/src/layout/line.rs
+@@ -13,7 +13,6 @@ use crate::style::Brush;
+ 
+ use core::ops::Range;
+ use parley_engine::Glyph;
+-use parley_engine::shape::ShapedCluster;
+ 
+ /// Line in a text layout.
+ #[derive(Copy, Clone)]
+@@ -370,6 +369,10 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
+             // Scan the shaped clusters of one glyph run, stopping before a style change or an
+             // inline object.
+ 
++            // Picacho patch: the atom last looked up, so that its clusters aren't walked back
++            // over for each of them.
++            let mut known_atom: Option<AtomStyle> = None;
++
+             let mut advance = 0.0;
+             let mut glyph_count = 0;
+             let mut glyph_run_style_index: Option<u16> = None;
+@@ -409,13 +412,16 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
+                     // is a style change. TODO: Is that reasonable/correct?
+                     position += 1;
+                 } else {
+-                    let atom_style_index = if cluster.is_grapheme_start() {
+-                        cluster.style_index
+-                    } else {
+-                        // TODO: We use a single style index across the whole atom to match `Cluster::style_index`.
+-                        // We should consider using `cluster.style_index` directly.
+-                        find_atom_style(shaped_clusters, cluster_idx)
+-                    };
++                    // TODO: We use a single style index across the whole atom to match `Cluster::style_index`.
++                    // We should consider using `cluster.style_index` directly.
++                    let atom_style_index = find_atom_style(
++                        |idx| {
++                            let cluster = &shaped_clusters[idx as usize];
++                            (cluster.is_grapheme_start(), cluster.style_index)
++                        },
++                        cluster_idx,
++                        &mut known_atom,
++                    );
+                     match glyph_run_style_index {
+                         Some(style_index) if style_index != atom_style_index => break,
+                         _ => glyph_run_style_index = Some(atom_style_index),
+@@ -466,11 +472,80 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
+     }
+ }
+ 
+-#[cold]
+-#[inline(never)]
+-fn find_atom_style(shaped_clusters: &[ShapedCluster], mut idx: u32) -> u16 {
+-    while idx > 0 && !shaped_clusters[idx as usize].is_grapheme_start() {
+-        idx -= 1;
++/// Clusters known to be of one atom, `first..=last`, and its style.
++#[derive(Clone, Copy)]
++struct AtomStyle {
++    first: u32,
++    last: u32,
++    style_index: u16,
++}
++
++/// The style of the atom cluster `idx` is in, which is its first cluster's. `cluster` says
++/// whether a cluster starts an atom, and its style. However the clusters of an atom are asked
++/// for, in order or in reverse, each is looked at a bounded number of times: a single atom may
++/// be as long as the text.
++#[inline]
++fn find_atom_style(
++    cluster: impl Fn(u32) -> (bool, u16),
++    idx: u32,
++    known: &mut Option<AtomStyle>,
++) -> u16 {
++    if let Some(atom) = *known
++        && (atom.first..=atom.last).contains(&idx)
++    {
++        return atom.style_index;
++    }
++    let mut at = idx;
++    loop {
++        if let Some(atom) = *known
++            && at == atom.last
++        {
++            *known = Some(AtomStyle { last: idx, ..atom });
++            return atom.style_index;
++        }
++        let (starts, style_index) = cluster(at);
++        if starts || at == 0 {
++            *known = Some(AtomStyle {
++                first: at,
++                last: idx,
++                style_index,
++            });
++            return style_index;
++        }
++        at -= 1;
++    }
++}
++
++#[cfg(test)]
++mod atom_style_tests {
++    use super::find_atom_style;
++    use core::cell::Cell;
++
++    /// Atoms of `clusters` clusters starting at 0 and at `second`, styled 1 and 2.
++    fn walk(order: impl Iterator<Item = u32>, second: u32) -> usize {
++        let looked = Cell::new(0);
++        let mut known = None;
++        for idx in order {
++            let style = find_atom_style(
++                |at| {
++                    looked.set(looked.get() + 1);
++                    let starts = at == 0 || at == second;
++                    (starts, if at < second { 1 } else { 2 })
++                },
++                idx,
++                &mut known,
++            );
++            assert_eq!(style, if idx < second { 1 } else { 2 }, "cluster {idx}");
++        }
++        looked.get()
++    }
++
++    #[test]
++    fn a_long_atom_is_walked_once_either_way() {
++        assert!(walk(0..10_000, 6_000) <= 10_000);
++        assert!(walk((0..10_000).rev(), 6_000) <= 10_000);
++        // Clusters without glyphs aren't asked for.
++        assert!(walk((0..10_000).step_by(3), 6_000) <= 10_000);
++        assert!(walk((0..10_000).rev().step_by(3), 6_000) <= 10_000);
+     }
+-    shaped_clusters[idx as usize].style_index
+ }
