@@ -16,7 +16,7 @@ index 2e1edc9..4721d90 100644
      static BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
  }
 diff --git a/src/ltp/prop_context.rs b/src/ltp/prop_context.rs
-index fcd1d47..2ac312c 100644
+index fcd1d47..b29714a 100644
 --- a/src/ltp/prop_context.rs
 +++ b/src/ltp/prop_context.rs
 @@ -609,7 +609,7 @@ impl PropertyValueReadWrite for PropertyValue {
@@ -46,10 +46,10 @@ index fcd1d47..2ac312c 100644
  
                  // rgulDataOffsets
                  let mut offsets = Vec::new();
-@@ -960,6 +960,29 @@ impl PropertyValueReadWrite for PropertyValue {
+@@ -958,6 +958,29 @@ impl PropertyValueReadWrite for PropertyValue {
+     }
+ }
  
- /// The `size` bytes a value says come next, allocated as they are read: a
- /// file can say any size.
 +impl Taken {
 +    /// `value`, the memory of its members counted too.
 +    pub(crate) fn members(&self, value: PropertyValue) -> io::Result<PropertyValue> {
@@ -73,9 +73,9 @@ index fcd1d47..2ac312c 100644
 +    Ok(count)
 +}
 +
+ /// The `size` bytes a value says come next, allocated as they are read: a
+ /// file can say any size.
  fn read_sized(f: &mut dyn Read, size: usize) -> io::Result<Vec<u8>> {
-     let mut buffer = Vec::new();
-     Read::take(f, size as u64).read_to_end(&mut buffer)?;
 @@ -1057,7 +1080,8 @@ where
                  let data = self.tree.heap().find_entry(heap_id)?;
                  self.taken.add(data.len() as u64)?;

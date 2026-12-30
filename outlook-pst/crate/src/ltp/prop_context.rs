@@ -958,8 +958,6 @@ impl PropertyValueReadWrite for PropertyValue {
     }
 }
 
-/// The `size` bytes a value says come next, allocated as they are read: a
-/// file can say any size.
 impl Taken {
     /// `value`, the memory of its members counted too.
     pub(crate) fn members(&self, value: PropertyValue) -> io::Result<PropertyValue> {
@@ -983,6 +981,8 @@ fn read_count(f: &mut dyn Read) -> io::Result<usize> {
     Ok(count)
 }
 
+/// The `size` bytes a value says come next, allocated as they are read: a
+/// file can say any size.
 fn read_sized(f: &mut dyn Read, size: usize) -> io::Result<Vec<u8>> {
     let mut buffer = Vec::new();
     Read::take(f, size as u64).read_to_end(&mut buffer)?;
