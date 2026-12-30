@@ -19,6 +19,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Deref;
 
+/// The most pages listed from a document's page tree: far more than any real
+/// one has. A kid of four bytes is a page of hundreds.
+const MAX_PAGES: usize = if cfg!(test) { 1_000 } else { 1_000_000 };
+
 #[derive(Debug, Clone)]
 struct PagesContext<'a> {
     media_box: Option<Rect>,
@@ -61,6 +65,9 @@ impl<'a> Pages<'a> {
         let mut pages = vec![];
 
         for object in xref.objects() {
+            if crate::limits::page_over(0) {
+                return None;
+            }
             if let Some(dict) = object.into_dict()
                 && let Some(page) = Page::new(&dict, &PagesContext::new(), ctx, true)
             {
@@ -125,6 +132,13 @@ fn resolve_pages<'a>(
     let mut stack = vec![PageTreeFrame::new(pages_dict, ctx)?];
 
     while let Some(frame) = stack.last_mut() {
+        if entries.len() >= MAX_PAGES {
+            break;
+        }
+        if crate::limits::no_room::<Page<'a>>(entries.len(), entries.capacity()) {
+            return None;
+        }
+
         let Some(kid) = frame.kids.next() else {
             stack.pop();
 

@@ -91,6 +91,15 @@ Without it a page could reach two or three times its budget between two question
 `limits::page_abandoned` asks the watch only whether the page was already
 over or is no longer wanted (it is given `None`), for hayro's patch 0005.
 
+### 0006 Asked while a document is opened
+
+The page tree, a cross-reference stream and an object stream's list of members
+keep something for every few bytes of a decoded stream, and are read when the
+document is opened, where nothing was asked: a 32 KB file took gigabytes.
+Each now asks `page_over` in every turn and before its list or map doubles, and
+ends there (the document is then refused, or the object stream read as empty).
+The page tree also lists no more than a million pages, watch or not.
+
 ## Upgrading
 
 ```sh

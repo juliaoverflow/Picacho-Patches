@@ -26,7 +26,7 @@ patched here.
 | [gpui-mobile](gpui-mobile) `a6d4262` | Password keyboard; iOS strings; iOS multiple windows (iPad scenes); iOS launch window; Android's text system says when fonts are read |
 | [hayro](hayro) 0.10.0 | Soft mask, glyph and outline caches kept to a number of entries (soft masks also to 64 MiB); a page can be held to a budget or given up on |
 | [hayro-interpret](hayro-interpret) 0.10.0 | Images over the pixel limit aren't decoded; a page can be held to a budget or given up on |
-| [hayro-syntax](hayro-syntax) 0.10.0 | Limits on decoded stream sizes and image pixels (and hayro-jbig2's memory limit), and a watch that ends a page that holds too much or is no longer wanted |
+| [hayro-syntax](hayro-syntax) 0.10.0 | Limits on decoded stream sizes and image pixels (and hayro-jbig2's memory limit), and a watch that ends a page, or the opening of a document, that holds too much or is no longer wanted; a bound on pages |
 | [hickory-net](hickory-net) 0.26.4 | DNS over QUIC: queries padded, DoQ's error codes, new sessions after an address change, silent servers left alone, connections about to idle out replaced; DNS over HTTPS with an IPv6 address or another port in the URI |
 | [imap-codec](imap-codec) 2.0.0-alpha.10 | Gmail FETCH items; OBJECTID's EMAILID, THREADID and STATUS MAILBOXID; PREVIEW and SAVEDATE; FETCH ANNOTATION; STATUS APPENDLIMIT; LIST-EXTENDED data after the name; UIDONLY's UIDFETCH; BINARY's origin; bounded lists; a large message's room is let go of |
 | [imap-next](imap-next) 0.3.4 | Commands encoded by the caller; a literal refused with NO ends its command; each response's bytes as received |

@@ -879,6 +879,13 @@ fn xref_stream_subsection<'a>(
     insert_map: &mut XrefMap,
 ) -> Option<()> {
     for i in 0..num_elements {
+        if crate::limits::no_room::<(ObjectIdentifier, EntryType)>(
+            insert_map.len(),
+            insert_map.capacity(),
+        ) {
+            return None;
+        }
+
         let f_type = if f1_len == 0 {
             1
         } else {
@@ -997,6 +1004,12 @@ impl ObjectStream {
         let mut last_start = None;
 
         for _ in 0..num_objects {
+            if crate::limits::no_room::<(u32, Option<Range<usize>>)>(
+                members.len(),
+                members.capacity(),
+            ) {
+                return None;
+            }
             r.skip_white_spaces_and_comments();
             let obj_num = r.read_without_context::<u32>()?;
             r.skip_white_spaces_and_comments();
@@ -1144,6 +1157,74 @@ mod tests {
         let data = b"xref\n0 999999999999999999999\ntrailer\n<<>>";
         let mut reader = Reader::new(data);
         assert!(read_xref_table_trailer(&mut reader, &ReaderContext::dummy()).is_none());
+    }
+
+    /// A page that may take 64 KiB more, which only a growing list or map
+    /// asks for.
+    fn watch_small() {
+        crate::limits::set_page_watch(Some(|more| more.is_some_and(|more| more > 64 << 10)));
+    }
+
+    #[test]
+    fn a_long_cross_reference_stream_ends_past_the_budget() {
+        let data = vec![0; 100_000];
+        let read = || {
+            let mut xref_map = FxHashMap::default();
+            let result =
+                xref_stream_subsection(&mut Reader::new(&data), 1, 100_000, 0, 1, 0, &mut xref_map);
+            (result, xref_map.len())
+        };
+        assert_eq!(read(), (Some(()), 100_000));
+        watch_small();
+        let (result, listed) = read();
+        crate::limits::set_page_watch(None);
+        assert!(result.is_none() && listed < 10_000, "{listed} listed");
+    }
+
+    #[test]
+    fn a_long_list_of_members_ends_past_the_budget() {
+        let head = "1 0 ".repeat(100_000);
+        let body = format!(
+            "1 0 obj\n<< /N 100000 /First {0} /Length {0} >>\nstream\n{head}\nendstream\nendobj",
+            head.len()
+        );
+        let stream = Reader::new(body.as_bytes())
+            .read_with_context::<IndirectObject<Stream<'_>>>(&ReaderContext::dummy())
+            .unwrap()
+            .get();
+        let read = || ObjectStream::read_members(&stream, head.as_bytes()).map(|m| m.len());
+        assert_eq!(read(), Some(100_000));
+        watch_small();
+        let listed = read();
+        crate::limits::set_page_watch(None);
+        assert_eq!(listed, None);
+    }
+
+    /// A document of `kids` pages of four bytes each.
+    fn pages_in_line(kids: usize) -> Vec<u8> {
+        format!(
+            "%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+             2 0 obj\n<< /Type /Pages /Kids [{}] >>\nendobj\n\
+             trailer\n<< /Root 1 0 R >>\n%%EOF\n",
+            "<<>>".repeat(kids)
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn pages_past_the_budget_refuse_the_document() {
+        let data = pages_in_line(900);
+        assert_eq!(crate::Pdf::new(data.clone()).unwrap().pages().len(), 900);
+        crate::limits::set_page_watch(Some(|more| more.is_some_and(|more| more > 16 << 10)));
+        let read = crate::Pdf::new(data);
+        crate::limits::set_page_watch(None);
+        assert!(read.is_err());
+    }
+
+    #[test]
+    fn a_document_lists_no_more_than_a_bound_of_pages() {
+        let pdf = crate::Pdf::new(pages_in_line(1_500)).unwrap();
+        assert_eq!(pdf.pages().len(), 1_000);
     }
 
     #[test]

@@ -51,6 +51,20 @@ pub fn page_over(more: usize) -> bool {
     }
 }
 
+/// Whether a list or map of `T` holding `len` of `capacity` may not take one
+/// more: the page is over, or would be with what doubling it takes (the old
+/// one is held already).
+pub(crate) fn no_room<T>(len: usize, capacity: usize) -> bool {
+    page_over(if len < capacity {
+        0
+    } else {
+        capacity
+            .max(4)
+            .saturating_mul(2)
+            .saturating_mul(size_of::<T>())
+    })
+}
+
 /// Whether the page on this thread was already over or isn't wanted any
 /// more, without looking at what it holds: asked while it is rasterized,
 /// once it has been read whole.
