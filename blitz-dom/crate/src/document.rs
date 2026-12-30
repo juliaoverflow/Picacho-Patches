@@ -476,7 +476,31 @@ pub struct BaseDocument {
 pub(crate) struct PendingImage {
     pub(crate) request_id: usize,
     pub(crate) waiters: Vec<(NodeId, ImageType)>,
+    /// What is in `waiters`, which can be every element of a document: looked
+    /// through for each one added, that took minutes.
+    queued: HashSet<(NodeId, ImageType)>,
 }
+
+impl PendingImage {
+    pub(crate) fn new(request_id: usize, waiter: (NodeId, ImageType)) -> Self {
+        Self {
+            request_id,
+            waiters: vec![waiter],
+            queued: HashSet::from([waiter]),
+        }
+    }
+
+    pub(crate) fn wait(&mut self, waiter: (NodeId, ImageType)) {
+        if self.queued.insert(waiter) {
+            self.waiters.push(waiter);
+        }
+    }
+}
+
+/// The most `background-image` or `mask-image` layers of one element that are
+/// loaded and painted. CSS has no limit; each is work for every element that
+/// has it, at every restyle.
+pub(crate) const MAX_IMAGE_LAYERS: usize = 16;
 
 /// Buffers reused across runs of document-wide passes to avoid reallocating
 /// them. Recursive passes use them as stacks: each level pushes above the
@@ -784,9 +808,7 @@ impl BaseDocument {
         if let Some(pending) = self.pending_images.get_mut(url.as_str()) {
             #[cfg(feature = "tracing")]
             tracing::info!("Image {url} already pending, queueing node {node_id}");
-            if !pending.waiters.contains(&waiting) {
-                pending.waiters.push(waiting);
-            }
+            pending.wait(waiting);
             return;
         }
 
@@ -808,10 +830,7 @@ impl BaseDocument {
         );
         self.pending_images.insert(
             url.as_str().to_string(),
-            PendingImage {
-                request_id: handler.request_id(),
-                waiters: vec![waiting],
-            },
+            PendingImage::new(handler.request_id(), waiting),
         );
         self.net_provider
             .fetch(self.id(), request, Box::new(handler));
@@ -822,7 +841,9 @@ impl BaseDocument {
     pub(crate) fn remove_pending_image_waiter(&mut self, node_id: NodeId) {
         let target = (node_id, ImageType::Image);
         for pending in self.pending_images.values_mut() {
-            pending.waiters.retain(|entry| *entry != target);
+            if pending.queued.remove(&target) {
+                pending.waiters.retain(|entry| *entry != target);
+            }
         }
     }
 

@@ -3,7 +3,7 @@ use blitz_traits::node_id::NodeId;
 use markup5ever::local_name;
 use stylo_taffy::CopyStyleGetters;
 
-use crate::document::PendingImage;
+use crate::document::{MAX_IMAGE_LAYERS, PendingImage};
 use crate::net::ResourceHandler;
 use crate::node::NodeFlags;
 use crate::stylo::BlitzNode;
@@ -581,7 +581,7 @@ impl BaseDocument {
             ImageLayerKind::Mask => (&style.get_svg().mask_image.0, &mut elem.mask_images),
         };
 
-        let len = style_images.len();
+        let len = style_images.len().min(MAX_IMAGE_LAYERS);
         elem_images.resize(len, None);
 
         for idx in 0..len {
@@ -608,10 +608,7 @@ impl BaseDocument {
                         // Image is already being fetched, queue this node
                         #[cfg(feature = "tracing")]
                         tracing::info!("Image {url_str} already pending, queueing node {node_id}");
-                        let waiting = (node_id, kind.image_type(idx));
-                        if !pending.waiters.contains(&waiting) {
-                            pending.waiters.push(waiting);
-                        }
+                        pending.wait((node_id, kind.image_type(idx)));
                         Some(ImageResourceData::new(new_url.clone()))
                     } else {
                         // Start fetch and track as pending
@@ -627,10 +624,10 @@ impl BaseDocument {
                         );
                         self.pending_images.insert(
                             url_str.to_string(),
-                            PendingImage {
-                                request_id: handler.request_id(),
-                                waiters: vec![(node_id, kind.image_type(idx))],
-                            },
+                            PendingImage::new(
+                                handler.request_id(),
+                                (node_id, kind.image_type(idx)),
+                            ),
                         );
 
                         self.net_provider.fetch(

@@ -367,11 +367,14 @@ fn sync_pseudo_element_styles(
 /// dedicated storage on the node: the URLs referenced by the new style differ
 /// from the image data currently stored on the node.
 fn needs_style_image_flush(node: &Node, style: &ComputedValues) -> bool {
+    use crate::document::MAX_IMAGE_LAYERS;
     use crate::node::ImageResourceData;
     use style::url::ComputedUrl;
     use style::values::computed::image::Image;
 
     fn out_of_sync(style_images: &[Image], stored: &[Option<ImageResourceData>]) -> bool {
+        // Only so many are stored.
+        let style_images = &style_images[..style_images.len().min(MAX_IMAGE_LAYERS)];
         if style_images.len() != stored.len() {
             // Differing lengths only matter if either side references an image
             // (a style list of `none` layers and empty storage are in sync).

@@ -164,6 +164,19 @@ of what is see-through doesn't darken the edges.
 
 Remove when upstream decodes pictures at the size they're shown.
 
+### 0013 Image layers
+
+`MAX_IMAGE_LAYERS` and `PendingImage` in `src/document.rs`,
+`flush_image_layers_from_style` in `src/layout/damage.rs` and
+`needs_style_image_flush` in `src/stylo/traversal.rs`. An element's
+`background-image` and `mask-image` layers had no limit, and each element
+waiting for a picture was looked for in the list of all the others: 47 KB of
+HTML (300 layers on 1,000 elements) took 21 s to lay out in a debug build.
+The first 16 layers of an element are loaded now (the others aren't painted),
+and the waiting elements are kept in a set.
+
+Remove when upstream bounds them.
+
 ## Upgrading
 
 ```sh

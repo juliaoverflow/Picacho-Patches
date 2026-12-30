@@ -1,0 +1,154 @@
+An element's background and mask pictures are bounded
+
+diff --git a/src/document.rs b/src/document.rs
+index d78218a..b5a1247 100644
+--- a/src/document.rs
++++ b/src/document.rs
+@@ -476,8 +476,32 @@ pub struct BaseDocument {
+ pub(crate) struct PendingImage {
+     pub(crate) request_id: usize,
+     pub(crate) waiters: Vec<(NodeId, ImageType)>,
++    /// What is in `waiters`, which can be every element of a document: looked
++    /// through for each one added, that took minutes.
++    queued: HashSet<(NodeId, ImageType)>,
+ }
+ 
++impl PendingImage {
++    pub(crate) fn new(request_id: usize, waiter: (NodeId, ImageType)) -> Self {
++        Self {
++            request_id,
++            waiters: vec![waiter],
++            queued: HashSet::from([waiter]),
++        }
++    }
++
++    pub(crate) fn wait(&mut self, waiter: (NodeId, ImageType)) {
++        if self.queued.insert(waiter) {
++            self.waiters.push(waiter);
++        }
++    }
++}
++
++/// The most `background-image` or `mask-image` layers of one element that are
++/// loaded and painted. CSS has no limit; each is work for every element that
++/// has it, at every restyle.
++pub(crate) const MAX_IMAGE_LAYERS: usize = 16;
++
+ /// Buffers reused across runs of document-wide passes to avoid reallocating
+ /// them. Recursive passes use them as stacks: each level pushes above the
+ /// length it found and truncates back to it before returning.
+@@ -784,9 +808,7 @@ impl BaseDocument {
+         if let Some(pending) = self.pending_images.get_mut(url.as_str()) {
+             #[cfg(feature = "tracing")]
+             tracing::info!("Image {url} already pending, queueing node {node_id}");
+-            if !pending.waiters.contains(&waiting) {
+-                pending.waiters.push(waiting);
+-            }
++            pending.wait(waiting);
+             return;
+         }
+ 
+@@ -808,10 +830,7 @@ impl BaseDocument {
+         );
+         self.pending_images.insert(
+             url.as_str().to_string(),
+-            PendingImage {
+-                request_id: handler.request_id(),
+-                waiters: vec![waiting],
+-            },
++            PendingImage::new(handler.request_id(), waiting),
+         );
+         self.net_provider
+             .fetch(self.id(), request, Box::new(handler));
+@@ -822,7 +841,9 @@ impl BaseDocument {
+     pub(crate) fn remove_pending_image_waiter(&mut self, node_id: NodeId) {
+         let target = (node_id, ImageType::Image);
+         for pending in self.pending_images.values_mut() {
+-            pending.waiters.retain(|entry| *entry != target);
++            if pending.queued.remove(&target) {
++                pending.waiters.retain(|entry| *entry != target);
++            }
+         }
+     }
+ 
+diff --git a/src/layout/damage.rs b/src/layout/damage.rs
+index f591d72..b41129f 100644
+--- a/src/layout/damage.rs
++++ b/src/layout/damage.rs
+@@ -3,7 +3,7 @@ use blitz_traits::node_id::NodeId;
+ use markup5ever::local_name;
+ use stylo_taffy::CopyStyleGetters;
+ 
+-use crate::document::PendingImage;
++use crate::document::{MAX_IMAGE_LAYERS, PendingImage};
+ use crate::net::ResourceHandler;
+ use crate::node::NodeFlags;
+ use crate::stylo::BlitzNode;
+@@ -581,7 +581,7 @@ impl BaseDocument {
+             ImageLayerKind::Mask => (&style.get_svg().mask_image.0, &mut elem.mask_images),
+         };
+ 
+-        let len = style_images.len();
++        let len = style_images.len().min(MAX_IMAGE_LAYERS);
+         elem_images.resize(len, None);
+ 
+         for idx in 0..len {
+@@ -608,10 +608,7 @@ impl BaseDocument {
+                         // Image is already being fetched, queue this node
+                         #[cfg(feature = "tracing")]
+                         tracing::info!("Image {url_str} already pending, queueing node {node_id}");
+-                        let waiting = (node_id, kind.image_type(idx));
+-                        if !pending.waiters.contains(&waiting) {
+-                            pending.waiters.push(waiting);
+-                        }
++                        pending.wait((node_id, kind.image_type(idx)));
+                         Some(ImageResourceData::new(new_url.clone()))
+                     } else {
+                         // Start fetch and track as pending
+@@ -627,10 +624,10 @@ impl BaseDocument {
+                         );
+                         self.pending_images.insert(
+                             url_str.to_string(),
+-                            PendingImage {
+-                                request_id: handler.request_id(),
+-                                waiters: vec![(node_id, kind.image_type(idx))],
+-                            },
++                            PendingImage::new(
++                                handler.request_id(),
++                                (node_id, kind.image_type(idx)),
++                            ),
+                         );
+ 
+                         self.net_provider.fetch(
+diff --git a/src/stylo/traversal.rs b/src/stylo/traversal.rs
+index 2a178d4..e78f2d0 100644
+--- a/src/stylo/traversal.rs
++++ b/src/stylo/traversal.rs
+@@ -367,11 +367,14 @@ fn sync_pseudo_element_styles(
+ /// dedicated storage on the node: the URLs referenced by the new style differ
+ /// from the image data currently stored on the node.
+ fn needs_style_image_flush(node: &Node, style: &ComputedValues) -> bool {
++    use crate::document::MAX_IMAGE_LAYERS;
+     use crate::node::ImageResourceData;
+     use style::url::ComputedUrl;
+     use style::values::computed::image::Image;
+ 
+     fn out_of_sync(style_images: &[Image], stored: &[Option<ImageResourceData>]) -> bool {
++        // Only so many are stored.
++        let style_images = &style_images[..style_images.len().min(MAX_IMAGE_LAYERS)];
+         if style_images.len() != stored.len() {
+             // Differing lengths only matter if either side references an image
+             // (a style list of `none` layers and empty storage are in sync).
+diff --git a/src/util.rs b/src/util.rs
+index 5bf8304..16a7efe 100644
+--- a/src/util.rs
++++ b/src/util.rs
+@@ -59,7 +59,7 @@ impl ImageLayerKind {
+     }
+ }
+ 
+-#[derive(Clone, Copy, Debug, PartialEq)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+ pub enum ImageType {
+     Image,
+     Background(usize),
