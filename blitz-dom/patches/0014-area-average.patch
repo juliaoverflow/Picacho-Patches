@@ -1,0 +1,165 @@
+A shrunk picture's pixels are each the mean of the area they cover, straight from the decoder's RGB.
+
+diff --git a/src/net.rs b/src/net.rs
+index 5b8852b..205c7c3 100644
+--- a/src/net.rs
++++ b/src/net.rs
+@@ -694,37 +694,147 @@ pub(crate) fn decode_picture(
+ 
+ /// The RGBA pixels of `image` made `width` × `height`.
+ fn shrink(image: image::DynamicImage, width: u32, height: u32) -> Vec<u8> {
+-    // Without alpha, shrunk before it's made RGBA, so that isn't done at full size.
+-    if !image.color().has_alpha() {
+-        let small = image.thumbnail_exact(width, height);
+-        drop(image);
+-        return small.into_rgba8().into_raw();
++    let from = (image.width() as usize, image.height() as usize);
++    let to = (width as usize, height as usize);
++    let full = match image {
++        // What most photos decode to, shrunk without being made RGBA first.
++        image::DynamicImage::ImageRgb8(rgb) => return area_average::<3>(&rgb, from, to),
++        image::DynamicImage::ImageLuma8(grey) => return area_average::<1>(&grey, from, to),
++        image => image,
++    };
++    if !full.color().has_alpha() {
++        return area_average::<4>(&full.into_rgba8(), from, to);
+     }
+     // Colors are averaged by their alpha: the color of what is see-through,
+     // black as often as not, would darken the edges.
+-    let mut full = image.into_rgba8();
++    let mut full = full.into_rgba8();
+     for pixel in full.pixels_mut() {
+         let alpha = u32::from(pixel.0[3]);
+         for c in &mut pixel.0[..3] {
+             *c = ((u32::from(*c) * alpha + 127) / 255) as u8;
+         }
+     }
+-    let mut small = image::imageops::thumbnail(&full, width, height);
++    let mut small = area_average::<4>(&full, from, to);
+     drop(full);
+-    for pixel in small.pixels_mut() {
+-        let alpha = u32::from(pixel.0[3]);
++    for pixel in small.as_chunks_mut::<4>().0 {
++        let alpha = u32::from(pixel[3]);
+         if alpha > 0 {
+-            for c in &mut pixel.0[..3] {
++            for c in &mut pixel[..3] {
+                 *c = ((u32::from(*c) * 255 + alpha / 2) / alpha).min(255) as u8;
+             }
+         }
+     }
+-    small.into_raw()
++    small
++}
++
++/// The source pixels each of `m` output pixels covers out of `n`: the first,
++/// and the weight of each, which add up to `one`.
++fn spans(n: usize, m: usize, one: u64) -> Vec<(usize, Vec<u32>)> {
++    (0..m)
++        .map(|o| {
++            // In units of which a source pixel has `m` and an output one `n`.
++            let (a, b) = (o * n, (o + 1) * n);
++            let first = a / m;
++            // By the running total, so that rounding never adds up.
++            let upto = |x: usize| (x - a) as u64 * one / n as u64;
++            let weights = (first..=(b - 1) / m)
++                .map(|i| (upto(b.min((i + 1) * m)) - upto(a.max(i * m))) as u32)
++                .collect();
++            (first, weights)
++        })
++        .collect()
++}
++
++/// `src`, rows of `N` channels, made smaller: each output pixel the mean of
++/// the area it covers, parts of pixels by their share. RGBA out.
++fn area_average<const N: usize>(
++    src: &[u8],
++    (w, h): (usize, usize),
++    (nw, nh): (usize, usize),
++) -> Vec<u8> {
++    // The rows' weights add up to 256: a steeper shrink goes in two, or rows
++    // would weigh nothing.
++    if h > nh.saturating_mul(256) {
++        let mid = h.div_ceil(256);
++        let halfway = area_average::<N>(src, (w, h), (w, mid));
++        return area_average::<4>(&halfway, (w, mid), (nw, nh));
++    }
++    let across = spans(w, nw, 1 << 15);
++    let mut row = vec![0u16; w * N];
++    let mut out = Vec::with_capacity(nw * nh * 4);
++    // Down first: whole rows are added up, which the compiler vectorizes.
++    for (first, weights) in spans(h, nh, 1 << 8) {
++        row.fill(0);
++        for (line, &weight) in src[first * w * N..].chunks_exact(w * N).zip(&weights) {
++            // The weights add up to 256, so a sum fits.
++            for (sum, &v) in row.iter_mut().zip(line) {
++                *sum += u16::from(v) * weight as u16;
++            }
++        }
++        for (first, weights) in &across {
++            let mut sum = [0u32; N];
++            for (pixel, &weight) in row[first * N..].as_chunks::<N>().0.iter().zip(weights) {
++                for (sum, &v) in sum.iter_mut().zip(pixel) {
++                    *sum += (u32::from(v) * weight) >> 7;
++                }
++            }
++            let v = sum.map(|s| ((s + (1 << 15)) >> 16) as u8);
++            // One channel is grey: the same three times.
++            let alpha = if N == 4 { v[3 % N] } else { 255 };
++            out.extend_from_slice(&[v[0], v[1 % N], v[2 % N], alpha]);
++        }
++    }
++    out
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    fn grey_row(values: &[u8]) -> image::DynamicImage {
++        image::RgbImage::from_fn(values.len() as u32, 1, |x, _| {
++            image::Rgb([values[x as usize]; 3])
++        })
++        .into()
++    }
++
++    #[test]
++    fn a_shrunk_pixel_is_the_mean_of_the_area_it_covers() {
++        // Three into two: the middle one is half in each.
++        assert_eq!(
++            shrink(grey_row(&[0, 90, 180]), 2, 1),
++            [30, 30, 30, 255, 150, 150, 150, 255]
++        );
++    }
++
++    #[test]
++    fn shrinking_keeps_a_color_at_any_ratio_and_shape() {
++        for (from, to) in [((1, 2000), (1, 1)), ((2000, 3), (3, 1)), ((7, 5), (5, 4))] {
++            let white = image::RgbImage::from_pixel(from.0, from.1, image::Rgb([255; 3]));
++            let grey = image::GrayImage::from_pixel(from.0, from.1, image::Luma([255]));
++            for picture in [white.into(), grey.into()] {
++                let small = shrink(picture, to.0, to.1);
++                assert_eq!(small.len(), (to.0 * to.1 * 4) as usize);
++                assert!(small.iter().all(|&v| v == 255), "{from:?}");
++            }
++        }
++    }
++
++    #[test]
++    fn every_row_of_a_very_steep_shrink_weighs() {
++        let striped = image::GrayImage::from_fn(1, 1024, |_, y| {
++            image::Luma([if y % 4 == 0 { 255 } else { 0 }])
++        });
++        let small = shrink(striped.into(), 1, 1);
++        assert!(small[0].abs_diff(64) <= 1, "{small:?}");
++    }
++
++    #[test]
++    fn what_is_see_through_lends_no_color() {
++        let pixels = [[0, 0, 0, 0], [200, 100, 50, 255]];
++        let half = image::RgbaImage::from_fn(2, 1, |x, _| image::Rgba(pixels[x as usize]));
++        assert_eq!(shrink(half.into(), 1, 1), [199, 100, 50, 128]);
++    }
+     use style::stylesheets::{AllowImportRules, UrlExtraData};
+ 
+     /// The source picked from the `src` list of each `@font-face` rule in `css`

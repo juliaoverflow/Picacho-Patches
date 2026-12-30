@@ -177,6 +177,19 @@ and the waiting elements are kept in a set.
 
 Remove when upstream bounds them.
 
+### 0014 Pictures shrunk by the area each pixel covers
+
+`src/net.rs`. 0012 shrank with `imageops::thumbnail`, which reads pixel by
+pixel and takes whole pixels only: a photo cost more to shrink than to
+decode, and at 1.5 to 1 came out with uneven edges. Each pixel is now the mean
+of the area it covers, parts of pixels by their share; whole rows are added up
+first, which the compiler vectorizes, and a photo's RGB is read as the decoder
+left it. Six photos of 2400 by 1600: 135 ms to 47.
+A grey picture is read as it is too, and one shrunk past 256 to 1 in height
+goes in two steps, or some rows would weigh nothing.
+
+Remove with 0012.
+
 ## Upgrading
 
 ```sh
