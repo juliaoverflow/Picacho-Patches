@@ -120,8 +120,8 @@ not, so one line of text spread far apart took gigabytes, and nested
 decorations over many lines took as much in plain fills. Only the part near
 what is shown is made now, cut at a whole period so the pattern stands where it
 did, and coordinates that aren't finite or are past 1e16 draw nothing. Each
-decoration costs a unit of 0004's budget, and each dozen waves, dots or dashes
-another; a line whose pattern can't be paid for, or thicker than 1,000 pixels,
+decoration costs a unit of 0004's budget, and each dozen waves, or two dots
+or dashes, another; a line whose pattern can't be paid for, or thicker than 1,000 pixels,
 is drawn solid, and none once nothing is left. Needs 0004.
 
 Picacho's `display/html/decoration_tests.rs` checks this.

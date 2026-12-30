@@ -31,7 +31,7 @@ index 6217ad7..5e3f1a2 100644
          self.0.get() == 0
      }
 diff --git a/src/text_decorations.rs b/src/text_decorations.rs
-index fdb8079..d3e8bdf 100644
+index 3d766d2..f991ec1 100644
 --- a/src/text_decorations.rs
 +++ b/src/text_decorations.rs
 @@ -65,6 +65,22 @@ fn select_best_dash_gap(stroke_length: f64, dash_length: f64, gap_length: f64) -
@@ -57,12 +57,15 @@ index fdb8079..d3e8bdf 100644
  /// A text decoration resolved from a single "decorating box" (an element that
  /// sets `text-decoration-line`), ready to be drawn over a glyph run. Because the
  /// `text-decoration-*` properties do not inherit, decorations are propagated from
-@@ -293,6 +309,17 @@ fn decoration_size(
+@@ -293,6 +309,20 @@ fn decoration_size(
      .max(1.0) as f32
  }
  
-+/// Waves, dots or dashes that cost one unit of the paint budget.
-+const MARKS_PER_UNIT: f64 = 12.0;
++/// Waves that cost one unit of the paint budget.
++const WAVES_PER_UNIT: f64 = 12.0;
++/// Dots or dashes for one unit: each is a fill of its own, where a wave is
++/// two curves in a path.
++const FILLS_PER_UNIT: f64 = 2.0;
 +/// No page is this large, and past it there is no room left in an `f64` to
 +/// step by.
 +const MOST_COORD: f64 = 1e16;
@@ -75,7 +78,7 @@ index fdb8079..d3e8bdf 100644
  /// Draws a single decoration line of the given `text-decoration-style` spanning
  /// `[x0, x0 + width]`. `baseline` is the line's baseline and `offset` positions the line
  /// relative to it (`y = baseline - offset + size / 2`, growing downward). Geometry is built
-@@ -301,6 +328,11 @@ fn decoration_size(
+@@ -301,6 +331,11 @@ fn decoration_size(
  ///
  /// `double_dir` points away from the text (`+1` = down, `-1` = up) and is used to place the
  /// second line of a `double` decoration.
@@ -87,7 +90,7 @@ index fdb8079..d3e8bdf 100644
  #[allow(clippy::too_many_arguments)]
  fn draw_decoration_line<S: PaintScene>(
      scene: &mut S,
-@@ -316,25 +348,70 @@ fn draw_decoration_line<S: PaintScene>(
+@@ -316,25 +351,74 @@ fn draw_decoration_line<S: PaintScene>(
      deco_style: TextDecorationStyle,
      inset_start: f64,
      inset_end: f64,
@@ -143,11 +146,15 @@ index fdb8079..d3e8bdf 100644
 +    // The periods, counted from the line's start, that have a part to show.
 +    let first = ((lo - x) / period).floor();
 +    let count = ((hi - x) / period).ceil() - first;
++    let per_unit = match deco_style {
++        TextDecorationStyle::Wavy => WAVES_PER_UNIT,
++        _ => FILLS_PER_UNIT,
++    };
 +    let patterned = period > 0.0
 +        && size <= MOST_PATTERN_SIZE
 +        && options
 +            .budget
-+            .take_if_there((count / MARKS_PER_UNIT) as usize);
++            .take_if_there((count / per_unit) as usize);
 +    let deco_style = match deco_style {
 +        TextDecorationStyle::Double => deco_style,
 +        _ if patterned => deco_style,
@@ -162,7 +169,7 @@ index fdb8079..d3e8bdf 100644
              scene.fill(
                  Fill::NonZero,
                  transform,
-@@ -346,7 +423,7 @@ fn draw_decoration_line<S: PaintScene>(
+@@ -346,7 +430,7 @@ fn draw_decoration_line<S: PaintScene>(
          } else {
              let butt_stroke = Stroke::new(size).with_caps(Cap::Butt);
              let cy = line_y_top + size / 2.0;
@@ -171,7 +178,7 @@ index fdb8079..d3e8bdf 100644
              scene.stroke(
                  &butt_stroke,
                  transform,
-@@ -382,9 +459,11 @@ fn draw_decoration_line<S: PaintScene>(
+@@ -382,9 +466,11 @@ fn draw_decoration_line<S: PaintScene>(
          // Round dots (diameter = line thickness) spaced one dot apart.
          TextDecorationStyle::Dotted => {
              let radius = size / 2.0;
@@ -186,7 +193,7 @@ index fdb8079..d3e8bdf 100644
                  let dot = Circle::new((cx, y), radius);
                  scene.fill(
                      Fill::NonZero,
-@@ -394,24 +473,19 @@ fn draw_decoration_line<S: PaintScene>(
+@@ -394,24 +480,19 @@ fn draw_decoration_line<S: PaintScene>(
                      &dot,
                      AntiAliasing::Enabled,
                  );
@@ -218,7 +225,7 @@ index fdb8079..d3e8bdf 100644
                  let end = (dx + dash).min(x + w);
                  let rect = Rect::new(dx, y - size / 2.0, end, y + size / 2.0);
                  scene.fill(
-@@ -429,12 +503,16 @@ fn draw_decoration_line<S: PaintScene>(
+@@ -429,12 +510,16 @@ fn draw_decoration_line<S: PaintScene>(
          TextDecorationStyle::Wavy => {
              let amplitude = size;
              let half_wave = (2.0 * size).max(1.0);
@@ -239,7 +246,7 @@ index fdb8079..d3e8bdf 100644
                  // A quad Bézier reaches half the control-point offset at its
                  // midpoint, so use `2 * amplitude` to hit the target peak.
                  let ctrl_y = if up {
-@@ -487,6 +565,7 @@ pub(crate) fn flush_line_decorations(
+@@ -487,6 +572,7 @@ pub(crate) fn flush_line_decorations(
          ),
          None => (transform, brush_override),
      };
@@ -247,7 +254,7 @@ index fdb8079..d3e8bdf 100644
      // Draw innermost boxes first so ancestors' decorations paint on top, matching the
      // per-run drawing order this replaced (`stack.iter().rev()`).
      for acc in deco_boxes.iter().rev() {
-@@ -587,6 +666,8 @@ pub(crate) fn flush_line_decorations(
+@@ -587,6 +673,8 @@ pub(crate) fn flush_line_decorations(
                  deco.style,
                  inset_start,
                  inset_end,
@@ -256,7 +263,7 @@ index fdb8079..d3e8bdf 100644
              );
          }
          if deco.line.contains(TextDecorationLine::OVERLINE) {
-@@ -623,6 +704,8 @@ pub(crate) fn flush_line_decorations(
+@@ -623,6 +711,8 @@ pub(crate) fn flush_line_decorations(
                  deco.style,
                  inset_start,
                  inset_end,
@@ -265,7 +272,7 @@ index fdb8079..d3e8bdf 100644
              );
          }
          if deco.line.contains(TextDecorationLine::LINE_THROUGH) {
-@@ -655,6 +738,8 @@ pub(crate) fn flush_line_decorations(
+@@ -655,6 +745,8 @@ pub(crate) fn flush_line_decorations(
                  deco.style,
                  inset_start,
                  inset_end,

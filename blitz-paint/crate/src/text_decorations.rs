@@ -309,8 +309,11 @@ fn decoration_size(
     .max(1.0) as f32
 }
 
-/// Waves, dots or dashes that cost one unit of the paint budget.
-const MARKS_PER_UNIT: f64 = 12.0;
+/// Waves that cost one unit of the paint budget.
+const WAVES_PER_UNIT: f64 = 12.0;
+/// Dots or dashes for one unit: each is a fill of its own, where a wave is
+/// two curves in a path.
+const FILLS_PER_UNIT: f64 = 2.0;
 /// No page is this large, and past it there is no room left in an `f64` to
 /// step by.
 const MOST_COORD: f64 = 1e16;
@@ -397,11 +400,15 @@ fn draw_decoration_line<S: PaintScene>(
     // The periods, counted from the line's start, that have a part to show.
     let first = ((lo - x) / period).floor();
     let count = ((hi - x) / period).ceil() - first;
+    let per_unit = match deco_style {
+        TextDecorationStyle::Wavy => WAVES_PER_UNIT,
+        _ => FILLS_PER_UNIT,
+    };
     let patterned = period > 0.0
         && size <= MOST_PATTERN_SIZE
         && options
             .budget
-            .take_if_there((count / MARKS_PER_UNIT) as usize);
+            .take_if_there((count / per_unit) as usize);
     let deco_style = match deco_style {
         TextDecorationStyle::Double => deco_style,
         _ if patterned => deco_style,
