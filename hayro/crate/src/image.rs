@@ -510,8 +510,11 @@ impl Renderer<'_> {
                                     sub_renderer.ctx.set_transform(transform);
                                     sub_renderer.draw_image(rgb_bytes, Some(stencil));
                                     sub_renderer.ctx.flush();
-                                    let mut resources = vello_cpu::Resources::default();
-                                    sub_renderer.ctx.render(&mut sub_pix, &mut resources);
+                                    crate::raster::rasterize(
+                                        sub_renderer.ctx,
+                                        &mut sub_pix,
+                                        Default::default(),
+                                    );
                                     sub_pix
                                 };
 

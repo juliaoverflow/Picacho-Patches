@@ -68,6 +68,7 @@ mod image;
 mod mask;
 mod paint;
 mod path;
+mod raster;
 mod tiling;
 
 type OutlineCache = FxHashMap<(u128, u32), Option<Rc<BezPath>>>;
@@ -294,9 +295,9 @@ pub fn render<'a>(
     ctx.flush();
 
     let mut pixmap = Pixmap::new(ctx.width(), ctx.height());
-    ctx.render_with(
+    raster::rasterize(
+        &ctx,
         &mut pixmap,
-        &mut vello_cpu::Resources::default(),
         vello_cpu::RasterizerSettings {
             target_init: vello_cpu::TargetInit::Clear(pixmap_settings.bg_color),
             ..Default::default()

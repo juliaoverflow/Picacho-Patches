@@ -71,7 +71,7 @@ impl Renderer<'_> {
 
         let mut pixmap = Pixmap::new(x.size, y.size);
         ctx.flush();
-        ctx.render(&mut pixmap, &mut vello_cpu::Resources::default());
+        crate::raster::rasterize(&ctx, &mut pixmap, Default::default());
 
         pixmap
     }

@@ -1,0 +1,81 @@
+A page's watch can be asked whether the page was given up on, without counting what it holds again.
+
+diff --git a/src/limits.rs b/src/limits.rs
+index 7759822..b6aa70b 100644
+--- a/src/limits.rs
++++ b/src/limits.rs
+@@ -20,7 +20,7 @@ pub const DEFAULT_MAX_IMAGE_PIXELS: u64 = 100_000_000;
+ 
+ #[cfg(feature = "std")]
+ std::thread_local! {
+-    static PAGE_WATCH: core::cell::Cell<Option<fn(usize) -> bool>> =
++    static PAGE_WATCH: core::cell::Cell<Option<fn(Option<usize>) -> bool>> =
+         const { core::cell::Cell::new(None) };
+ }
+ 
+@@ -28,9 +28,11 @@ std::thread_local! {
+ /// nothing). The function is given how many more bytes are about to be
+ /// taken (0: none) and says whether the page is over: it holds too much, or
+ /// is no longer wanted. Once it has said so, it should keep saying so until
+-/// the next page, as what was drawn is then incomplete.
++/// the next page, as what was drawn is then incomplete. Given `None`, it
++/// says only whether it has already said so or the page is no longer wanted:
++/// what the page holds isn't looked at again.
+ #[cfg(feature = "std")]
+-pub fn set_page_watch(watch: Option<fn(usize) -> bool>) {
++pub fn set_page_watch(watch: Option<fn(Option<usize>) -> bool>) {
+     PAGE_WATCH.set(watch);
+ }
+ 
+@@ -40,7 +42,7 @@ pub fn set_page_watch(watch: Option<fn(usize) -> bool>) {
+ pub fn page_over(more: usize) -> bool {
+     #[cfg(feature = "std")]
+     {
+-        PAGE_WATCH.get().is_some_and(|watch| watch(more))
++        PAGE_WATCH.get().is_some_and(|watch| watch(Some(more)))
+     }
+     #[cfg(not(feature = "std"))]
+     {
+@@ -49,6 +51,32 @@ pub fn page_over(more: usize) -> bool {
+     }
+ }
+ 
++/// Whether the page on this thread was already over or isn't wanted any
++/// more, without looking at what it holds: asked while it is rasterized,
++/// once it has been read whole.
++pub fn page_abandoned() -> bool {
++    #[cfg(feature = "std")]
++    {
++        PAGE_WATCH.get().is_some_and(|watch| watch(None))
++    }
++    #[cfg(not(feature = "std"))]
++    {
++        false
++    }
++}
++
++/// Whether this thread has a watch ([`set_page_watch`]).
++pub fn page_watched() -> bool {
++    #[cfg(feature = "std")]
++    {
++        PAGE_WATCH.get().is_some()
++    }
++    #[cfg(not(feature = "std"))]
++    {
++        false
++    }
++}
++
+ static MAX_DECODED_STREAM: AtomicUsize = AtomicUsize::new(DEFAULT_MAX_DECODED_STREAM);
+ static MAX_IMAGE_PIXELS: AtomicU64 = AtomicU64::new(DEFAULT_MAX_IMAGE_PIXELS);
+ 
+@@ -127,7 +155,8 @@ mod tests {
+     #[test]
+     fn a_page_is_watched_on_its_own_thread() {
+         assert!(!page_over(usize::MAX));
+-        set_page_watch(Some(|more| more > 10));
++        set_page_watch(Some(|more| more.is_some_and(|more| more > 10)));
++        assert!(page_watched() && !page_abandoned());
+         assert!(page_over(11) && !page_over(10));
+         std::thread::spawn(|| assert!(!page_over(11))).join().unwrap();
+         set_page_watch(None);
