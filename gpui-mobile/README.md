@@ -93,6 +93,13 @@ for hosts that make their own `Application` and call this function.
 
 Remove when upstream does so here too.
 
+### 0007 Whether the fonts are read
+
+`src/android/system_font_fallback.rs`: the wrapper around the text system
+passes `gpui` 0008's `poll_fallback` on.
+
+Remove with `gpui` 0008.
+
 ## Upgrading
 
 Change `commit` in `UPSTREAM`, then:

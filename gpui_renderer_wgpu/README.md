@@ -77,6 +77,13 @@ on a laptop), those are still loaded, and little is gained.
 
 Remove when GPUI's own renderer does the same.
 
+### 0005 Whether the fonts are read
+
+`CosmicTextSystem` answers `gpui` 0008's `poll_fallback` with that of
+`cosmic-text` 0002.
+
+Remove with `gpui` 0008.
+
 ## Upgrading
 
 ```sh

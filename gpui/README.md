@@ -185,6 +185,20 @@ below it, is passed over.
 
 Test: `lines_in_view_keep_their_places_and_decorations`.
 
+### 0008 Text laid out while fonts are read is laid out again
+
+`cosmic-text` 0002 (of this repository) reads which fonts have which
+characters on a thread, and text shaped meanwhile may lack glyphs.
+`PlatformTextSystem::poll_fallback` and `TextSystem::poll_fallback` say when
+that read is done and whether any text does.
+`add_fonts`, with no fonts, then forgets the lines laid out, and now the widths
+measured for truncation and wrapping too: those kept a box's width for a
+character, so a title was cut off mid-letter.
+
+Test: `measured_widths_are_forgotten_when_fonts_change`.
+
+Remove with `cosmic-text` 0002.
+
 ## Upgrading
 
 ```sh

@@ -305,6 +305,9 @@ impl TextSystem {
     pub fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
         self.platform_text_system.add_fonts(fonts)?;
         self.font_ids_by_font.write().clear();
+        // Widths measured with the fonts as they were. A wrapper in use keeps
+        // its font's entry.
+        self.wrapper_pool.lock().values_mut().for_each(Vec::clear);
         self.missing_glyph_reporter.reset();
         self.font_generation.fetch_add(1, Ordering::Release);
         Ok(())
@@ -375,6 +378,14 @@ impl TextSystem {
             }
         }
         self.platform_text_system.prewarm_fonts(&font_ids);
+    }
+
+    /// Whether what [`Self::prewarm_fonts`] started reading is done, without
+    /// waiting: `None` while it goes on. Then `Some(true)`, once, if text laid
+    /// out meanwhile lacks glyphs: [`Self::add_fonts`], with none, forgets it,
+    /// and a refresh of the windows lays it out again.
+    pub fn poll_fallback(&self) -> Option<bool> {
+        self.platform_text_system.poll_fallback()
     }
 
     /// Get the bounding box for the given font and font size.
@@ -1583,6 +1594,22 @@ mod line_wrapper_pool_tests {
         drop(text_system);
 
         assert!(weak_text_system.upgrade().is_none());
+    }
+
+    #[test]
+    fn measured_widths_are_forgotten_when_fonts_change() {
+        let text_system = Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new())));
+        let widths = || {
+            let pool = text_system.wrapper_pool.lock();
+            pool.values().map(Vec::len).sum::<usize>()
+        };
+        drop(text_system.line_wrapper(font(".ZedMono"), px(16.)));
+        let in_use = text_system.line_wrapper(font(".ZedMono"), px(12.));
+        assert_eq!(widths(), 1);
+
+        text_system.add_fonts(Vec::new()).unwrap();
+        assert_eq!(widths(), 0);
+        drop(in_use);
     }
 }
 

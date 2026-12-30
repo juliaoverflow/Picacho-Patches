@@ -1,0 +1,17 @@
+Android: poll_fallback reaches the text system.
+
+diff --git a/src/android/system_font_fallback.rs b/src/android/system_font_fallback.rs
+index f808e8e..ffb5e14 100644
+--- a/src/android/system_font_fallback.rs
++++ b/src/android/system_font_fallback.rs
+@@ -65,6 +65,10 @@ impl PlatformTextSystem for SystemFontFallback {
+         self.0.prewarm_fonts(font_ids)
+     }
+ 
++    fn poll_fallback(&self) -> Option<bool> {
++        self.0.poll_fallback()
++    }
++
+     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+         self.0.font_metrics(font_id)
+     }

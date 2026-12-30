@@ -212,6 +212,10 @@ impl PlatformTextSystem for CosmicTextSystem {
         self.0.write().prewarm_fonts(font_ids);
     }
 
+    fn poll_fallback(&self) -> Option<bool> {
+        self.0.write().font_system.poll_fallback()
+    }
+
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
         let metrics = self
             .0

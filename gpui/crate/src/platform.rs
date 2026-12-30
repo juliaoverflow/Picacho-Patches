@@ -1678,6 +1678,12 @@ pub trait PlatformTextSystem: Send + Sync {
     fn font_id(&self, descriptor: &Font) -> Result<FontId>;
     /// Prewarm any system font caches needed to shape text.
     fn prewarm_fonts(&self, _font_ids: &[FontId]) {}
+    /// Whether what `prewarm_fonts` started reading is done, without waiting:
+    /// `None` while it goes on. Then `Some(true)`, once, if text laid out
+    /// meanwhile lacks glyphs that laying it out again may find.
+    fn poll_fallback(&self) -> Option<bool> {
+        Some(false)
+    }
     /// Get metrics for a font.
     fn font_metrics(&self, font_id: FontId) -> FontMetrics;
     /// Get typographic bounds for a glyph.
