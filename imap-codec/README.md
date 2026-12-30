@@ -83,6 +83,16 @@ A response past a limit doesn't decode, as any other the grammar doesn't take.
 
 Remove when upstream bounds these lists.
 
+### 0010 Message room
+
+`clear_message` in `src/fragmentizer.rs`. The buffer of the message being
+read grows to the largest one (up to the client's response limit) and was
+only cleared for the next, so a connection that stays open kept that much
+memory: 20 MiB after one large download became 32 MiB held. Room over 64 KiB
+is let go of when the next message starts.
+
+Remove when upstream lets it go.
+
 ## Upgrading
 
 ```sh

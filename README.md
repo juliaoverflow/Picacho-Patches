@@ -26,7 +26,7 @@ patched here.
 | [hayro-interpret](hayro-interpret) 0.10.0 | Images over the pixel limit aren't decoded; a page can be held to a budget or given up on |
 | [hayro-syntax](hayro-syntax) 0.10.0 | Limits on decoded stream sizes and image pixels (and hayro-jbig2's memory limit), and a watch that ends a page that holds too much or is no longer wanted |
 | [hickory-net](hickory-net) 0.26.4 | DNS over QUIC: queries padded, DoQ's error codes, new sessions after an address change, silent servers left alone, connections about to idle out replaced; DNS over HTTPS with an IPv6 address or another port in the URI |
-| [imap-codec](imap-codec) 2.0.0-alpha.10 | Gmail FETCH items; OBJECTID's EMAILID, THREADID and STATUS MAILBOXID; PREVIEW and SAVEDATE; FETCH ANNOTATION; STATUS APPENDLIMIT; LIST-EXTENDED data after the name; UIDONLY's UIDFETCH; BINARY's origin; bounded lists |
+| [imap-codec](imap-codec) 2.0.0-alpha.10 | Gmail FETCH items; OBJECTID's EMAILID, THREADID and STATUS MAILBOXID; PREVIEW and SAVEDATE; FETCH ANNOTATION; STATUS APPENDLIMIT; LIST-EXTENDED data after the name; UIDONLY's UIDFETCH; BINARY's origin; bounded lists; a large message's room is let go of |
 | [imap-next](imap-next) 0.3.4 | Commands encoded by the caller; a literal refused with NO ends its command; each response's bytes as received |
 | [imap-types](imap-types) 2.0.0-alpha.8 | The types for imap-codec's patches: Gmail FETCH items, object ids, PREVIEW, SAVEDATE, ANNOTATION, STATUS APPENDLIMIT, BINARY's origin |
 | [mail-auth](mail-auth) 0.17.5 | Authentication-Results entries for methods the crate doesn't build (Picacho Server's `bimi`), also in ARC seals |

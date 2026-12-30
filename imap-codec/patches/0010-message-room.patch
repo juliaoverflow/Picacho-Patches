@@ -1,0 +1,74 @@
+The room a large message took isn't kept for the next
+
+diff --git a/src/fragmentizer.rs b/src/fragmentizer.rs
+index 27118ec..2b9fe14 100644
+--- a/src/fragmentizer.rs
++++ b/src/fragmentizer.rs
+@@ -128,7 +128,7 @@ impl Fragmentizer {
+                 // Start next message
+                 self.max_message_size_exceeded = false;
+                 self.message_poisoned = false;
+-                self.message_buffer.clear();
++                clear_message(&mut self.message_buffer);
+                 self.parser.insert(Parser::Line(LineParser::new(0)))
+             }
+         };
+@@ -221,7 +221,7 @@ impl Fragmentizer {
+     pub fn skip_message(&mut self) {
+         self.max_message_size_exceeded = false;
+         self.message_poisoned = false;
+-        self.message_buffer.clear();
++        clear_message(&mut self.message_buffer);
+         self.parser = Some(Parser::Line(LineParser::new(0)));
+     }
+ 
+@@ -614,6 +614,19 @@ fn parse_tag(message_bytes: &[u8]) -> Option<Tag> {
+     Tag::try_from(&message_bytes[..sp]).ok()
+ }
+ 
++/// The most room kept from one message to the next.
++const KEPT_CAPACITY: usize = 64 * 1024;
++
++/// Empties the buffer for the next message. A connection is kept open long
++/// after a large message, so the room that one took isn't kept with it.
++fn clear_message(message_buffer: &mut Vec<u8>) {
++    if message_buffer.capacity() > KEPT_CAPACITY {
++        *message_buffer = Vec::new();
++    } else {
++        message_buffer.clear();
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use alloc::collections::VecDeque;
+@@ -632,6 +645,29 @@ mod tests {
+         CommandCodec, ResponseCodec, decode::ResponseDecodeError, fragmentizer::DecodeMessageError,
+     };
+ 
++    #[test]
++    fn the_room_a_large_message_took_is_let_go_of() {
++        let mut large = b"* 1 FETCH (BODY[] {1048576}\r\n".to_vec();
++        large.resize(large.len() + 1048576, b'a');
++        large.extend_from_slice(b")\r\n");
++        for skipped in [false, true] {
++            let mut fragmentizer = Fragmentizer::without_max_message_size();
++            fragmentizer.enqueue_bytes(&large);
++            while !fragmentizer.is_message_complete() {
++                fragmentizer.progress().unwrap();
++            }
++            // Still there to be read, until the next one starts.
++            assert_eq!(fragmentizer.message_bytes(), large);
++            if skipped {
++                fragmentizer.skip_message();
++            }
++            fragmentizer.enqueue_bytes(b"A1 OK done\r\n");
++            fragmentizer.progress().unwrap();
++            assert_eq!(fragmentizer.message_bytes(), b"A1 OK done\r\n");
++            assert!(fragmentizer.message_buffer.capacity() <= super::KEPT_CAPACITY);
++        }
++    }
++
+     #[test]
+     fn fragmentizer_progress_nothing() {
+         let mut fragmentizer = Fragmentizer::without_max_message_size();
