@@ -50,6 +50,15 @@ Text shaped meanwhile doesn't wait for them.
 
 Remove with `cosmic-text` 0002.
 
+### 0003 Shaped words are kept
+
+cosmic-text shapes word by word; its `shape-run-cache` feature is turned on,
+so a word that comes back isn't shaped again (340 KB of text: 65 ms of
+shaping became 32 to 39). `ShapeRunCache::line_shaped` of `cosmic-text` 0003
+keeps it to the words of the last 16 KB of text.
+
+Remove when GPUI's own renderer does the same.
+
 ## Upgrading
 
 ```sh

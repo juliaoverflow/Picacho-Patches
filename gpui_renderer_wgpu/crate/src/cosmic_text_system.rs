@@ -744,6 +744,8 @@ impl CosmicTextSystemState {
             cosmic_text::Shaping::Advanced,
             4,
         );
+        // Words of text shaped a while ago are forgotten.
+        self.font_system.shape_run_cache.line_shaped(text.len());
         let mut layout_lines = Vec::with_capacity(1);
         line.layout_to_buffer(
             &mut self.scratch,

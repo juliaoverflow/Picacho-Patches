@@ -1,0 +1,27 @@
+Turns on cosmic-text's cache of shaped words, held to those of the last 16 KB of text (needs the cosmic-text patches of this repository).
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 6d39194..1aa7dfd 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -56,6 +56,7 @@ version = "1"
+ 
+ [dependencies.cosmic-text]
+ version = "0.19.0"
++features = ["shape-run-cache"]
+ 
+ [dependencies.etagere]
+ version = "0.2"
+diff --git a/src/cosmic_text_system.rs b/src/cosmic_text_system.rs
+index 2887b26..303dfbf 100644
+--- a/src/cosmic_text_system.rs
++++ b/src/cosmic_text_system.rs
+@@ -744,6 +744,8 @@ impl CosmicTextSystemState {
+             cosmic_text::Shaping::Advanced,
+             4,
+         );
++        // Words of text shaped a while ago are forgotten.
++        self.font_system.shape_run_cache.line_shaped(text.len());
+         let mut layout_lines = Vec::with_capacity(1);
+         line.layout_to_buffer(
+             &mut self.scratch,
