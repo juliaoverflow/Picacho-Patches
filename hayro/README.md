@@ -59,7 +59,9 @@ Before a fill, stroke, clip or glyph reaches it:
 - a pattern's tile of more than 64 million pixels, or one there is no room
   for, is left blank.
 
-The estimate is rough, from the path's segments and the tiles they cross.
+The estimate is rough, from the path's segments, the tiles they cross, and,
+for each dash and segment, what a round cap and the two ends of a wide line
+take, which go by its width.
 Glyph runs are asked about between glyphs.
 
 ### 0005 Bands

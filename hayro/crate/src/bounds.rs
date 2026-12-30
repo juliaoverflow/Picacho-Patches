@@ -17,11 +17,14 @@ const ASK_FROM: f64 = (8 << 20) as f64;
 const SEGMENT_BYTES: f64 = 64.0;
 const TILE_BYTES: f64 = 48.0;
 const DASH_BYTES: f64 = 512.0;
+/// The width, in pixels, past which the two ends of a segment or a dash are
+/// counted by the tiles they cross.
+const WIDE: f64 = 16.0;
 
 impl Renderer<'_> {
     /// Whether to fill `path` with the current transform.
     pub(crate) fn admits_fill(&self, path: &BezPath) -> bool {
-        let shape = Shape::of(path, *self.ctx.transform(), 0.0, self.viewport());
+        let shape = Shape::of(path, *self.ctx.transform(), 0.0, 0.0, self.viewport());
         !(shape.curved && shape.out_of_reach()) && affordable(shape.bytes)
     }
 
@@ -37,18 +40,26 @@ impl Renderer<'_> {
             dashes = None;
         }
         let stroke = self.ctx.stroke();
-        let round = stroke.join == Join::Round
-            || stroke.start_cap == Cap::Round
-            || stroke.end_cap == Cap::Round;
-        let half = stroke.width / 2.0 * scale_of(transform);
+        let round_caps = stroke.start_cap == Cap::Round || stroke.end_cap == Cap::Round;
+        let round = stroke.join == Join::Round || round_caps;
+        let scale = scale_of(transform);
+        let half = stroke.width / 2.0 * scale;
+        // A round cap is flattened by its size, and each dash has its own.
+        let caps = if round_caps && half > 1.0 {
+            4.0 * half.sqrt() * SEGMENT_BYTES
+        } else {
+            0.0
+        };
+        let per_pixel = dashes.map_or(0.0, |_| dashes_per_unit(stroke) / scale);
         let shape = Shape::of(
             path,
             transform,
             half.max(f64::MIN_POSITIVE),
+            per_pixel,
             self.viewport(),
         );
         !((shape.curved || round) && shape.out_of_reach())
-            && affordable(shape.bytes + dashes.unwrap_or(0.0) * DASH_BYTES)
+            && affordable(shape.bytes + dashes.unwrap_or(0.0) * (DASH_BYTES + caps))
     }
 
     /// The path to clip to: `path`, or its box where `path` itself would take
@@ -107,11 +118,18 @@ fn scale_of(transform: Affine) -> f64 {
     a.abs().max(b.abs()).max(c.abs()).max(d.abs())
 }
 
-/// How many dashes `stroke` cuts `path` into, about (`None`: not dashed).
-fn dash_count(path: &BezPath, stroke: &Stroke) -> Option<f64> {
+/// How many dashes and gaps `stroke` cuts a unit of length
+/// into (infinite or not a number: not dashed).
+fn dashes_per_unit(stroke: &Stroke) -> f64 {
     // As kurbo takes them: negative ones count as none.
     let period: f64 = stroke.dash_pattern.iter().map(|d| d.max(0.0)).sum();
-    if !(period > 0.0) {
+    stroke.dash_pattern.len() as f64 / period
+}
+
+/// How many dashes `stroke` cuts `path` into, about (`None`: not dashed).
+fn dash_count(path: &BezPath, stroke: &Stroke) -> Option<f64> {
+    let per_unit = dashes_per_unit(stroke);
+    if !per_unit.is_finite() {
         return None;
     }
     let mut length = 0.0;
@@ -137,7 +155,7 @@ fn dash_count(path: &BezPath, stroke: &Stroke) -> Option<f64> {
             }
         }
     }
-    Some(length / period * stroke.dash_pattern.len() as f64)
+    Some(length * per_unit)
 }
 
 /// A path as vello would see it, in pixels.
@@ -150,8 +168,9 @@ struct Shape {
 }
 
 impl Shape {
-    /// `half`: half the stroke's width in pixels, 0 for a fill.
-    fn of(path: &BezPath, transform: Affine, half: f64, viewport: Rect) -> Self {
+    /// `half`: half the stroke's width in pixels, 0 for a fill. `dashes`: how
+    /// many it is cut into each pixel.
+    fn of(path: &BezPath, transform: Affine, half: f64, dashes: f64, viewport: Rect) -> Self {
         let mut shape = Shape {
             curved: false,
             reach: half,
@@ -159,6 +178,11 @@ impl Shape {
         };
         let sides = if half > 0.0 { 2.0 } else { 1.0 };
         let joins = if half > 1.0 { 2.0 * half.sqrt() } else { 0.0 };
+        // The edges across a wide line's ends cross the page themselves.
+        let across = (2.0 * half - WIDE)
+            .max(0.0)
+            .min(viewport.width().max(viewport.height()));
+        let end_tiles = 2.0 * across / 4.0;
         let (mut start, mut last) = (Point::ZERO, Point::ZERO);
         for el in path.elements() {
             let (points, n, curve): ([Point; 3], usize, bool) = match transform * *el {
@@ -189,6 +213,10 @@ impl Shape {
                 0.0
             };
             shape.bytes += (segments * sides + joins) * SEGMENT_BYTES + tiles * sides * TILE_BYTES;
+            if tiles > 0.0 {
+                let pieces = 1.0 + length.min(visible.width() + visible.height()) * dashes;
+                shape.bytes += pieces * end_tiles * TILE_BYTES;
+            }
         }
         shape
     }
