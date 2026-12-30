@@ -70,3 +70,8 @@ are asked for too.
 `cargo test --lib`.
 
 Not yet offered upstream.
+
+### 0005 No Git LFS
+
+The release's `.gitattributes` keeps its test pictures and fonts in Git LFS.
+Here they are ordinary files, byte for byte.
