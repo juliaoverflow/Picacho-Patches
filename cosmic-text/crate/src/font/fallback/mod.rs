@@ -248,10 +248,7 @@ impl<'a> FontFallbackIter<'a> {
             // A cluster is only taken from a face that has all of it, so only
             // those are asked for. What draws nothing needn't be in it.
             let mut whole: Option<Vec<fontdb::ID>> = None;
-            for c in cluster
-                .chars()
-                .filter(|&c| !is_default_ignorable(c) && !c.is_whitespace())
-            {
+            for c in cluster.chars().filter(|&c| draws(c)) {
                 let Some(found) = self.faces_for(c) else {
                     // Not read yet: the preset families only.
                     self.useful = Some(HashSet::default());
@@ -276,6 +273,10 @@ impl<'a> FontFallbackIter<'a> {
     /// which the shaper can draw it from.
     fn faces_for(&mut self, c: char) -> Option<Vec<fontdb::ID>> {
         let mut found = self.font_system.faces_with(c)?.to_vec();
+        // The shaper draws a non-breaking hyphen from the plain one.
+        if c == '\u{2011}' {
+            found.extend_from_slice(&self.font_system.faces_with('\u{2010}')?);
+        }
         let mut parts = Vec::new();
         unicode_normalization::char::decompose_canonical(c, |part| parts.push(part));
         if parts != [c] {
@@ -578,6 +579,12 @@ fn keep_shared(faces: &mut Vec<fontdb::ID>, other: &[fontdb::ID]) {
     faces.retain(|id| other.contains(id));
 }
 
+/// Whether a face has to have `c`. The Ogham space is white space that is
+/// drawn, as a line.
+fn draws(c: char) -> bool {
+    !is_default_ignorable(c) && (!c.is_whitespace() || c == '\u{1680}')
+}
+
 /// Characters that draw nothing, which a font needn't have. The shaper doesn't
 /// hide the Hangul fillers (U+115F, U+1160, U+3164, U+FFA0), so those are
 /// looked for like any other.
@@ -602,7 +609,7 @@ fn is_default_ignorable(c: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_default_ignorable;
+    use super::{draws, is_default_ignorable};
 
     #[test]
     fn hangul_fillers_are_looked_for() {
@@ -610,5 +617,11 @@ mod tests {
         for c in ['\u{115f}', '\u{1160}', '\u{3164}', '\u{ffa0}'] {
             assert!(!is_default_ignorable(c), "{c:?}");
         }
+    }
+
+    #[test]
+    fn the_ogham_space_is_looked_for() {
+        assert!(draws('\u{1680}'));
+        assert!(!draws(' ') && !draws('\u{a0}'));
     }
 }

@@ -60,3 +60,13 @@ For the `shape-run-cache` feature, which GPUI's renderer turns on:
 `cargo test -q --features shape-run-cache --test shape_cache`.
 
 Not yet offered upstream.
+
+### 0004 The Ogham space and the non-breaking hyphen are found
+
+Of white space only U+1680 is drawn, as a line, so a face has to have it.
+U+2011 is drawn from U+2010 by the shaper, so faces that have that one alone
+are asked for too.
+
+`cargo test --lib`.
+
+Not yet offered upstream.
