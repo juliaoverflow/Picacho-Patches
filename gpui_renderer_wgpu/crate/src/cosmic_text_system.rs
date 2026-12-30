@@ -310,6 +310,10 @@ impl CosmicTextSystemState {
     }
 
     fn prewarm_fonts(&mut self, font_ids: &[FontId]) {
+        // So that shaping never stops to read which faces have a character.
+        #[cfg(not(target_family = "wasm"))]
+        self.font_system.prepare_fallback();
+
         for &font_id in font_ids {
             let Some(properties) = self.font_match_properties(font_id) else {
                 continue;

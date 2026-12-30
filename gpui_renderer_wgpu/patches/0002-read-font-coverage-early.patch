@@ -1,0 +1,17 @@
+prewarm_fonts has cosmic-text read which faces have which characters on a background thread (needs the cosmic-text patch of this repository).
+
+diff --git a/src/cosmic_text_system.rs b/src/cosmic_text_system.rs
+index cbd6475..2887b26 100644
+--- a/src/cosmic_text_system.rs
++++ b/src/cosmic_text_system.rs
+@@ -310,6 +310,10 @@ impl CosmicTextSystemState {
+     }
+ 
+     fn prewarm_fonts(&mut self, font_ids: &[FontId]) {
++        // So that shaping never stops to read which faces have a character.
++        #[cfg(not(target_family = "wasm"))]
++        self.font_system.prepare_fallback();
++
+         for &font_id in font_ids {
+             let Some(properties) = self.font_match_properties(font_id) else {
+                 continue;

@@ -42,6 +42,14 @@ its rounded rectangle.
 
 Remove with `gpui` 0001.
 
+### 0002 Which faces have which characters is read early
+
+`prewarm_fonts` calls `FontSystem::prepare_fallback` of `cosmic-text` 0002
+(of this repository), which reads the character maps on a background thread.
+Text shaped meanwhile doesn't wait for them.
+
+Remove with `cosmic-text` 0002.
+
 ## Upgrading
 
 ```sh
