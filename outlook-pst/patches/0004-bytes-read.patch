@@ -1,0 +1,32 @@
+The bytes a thread has read from data trees, for an application that holds a whole walk of a file to a total.
+
+diff --git a/src/limits.rs b/src/limits.rs
+index c3e266a..2e1edc9 100644
+--- a/src/limits.rs
++++ b/src/limits.rs
+@@ -57,6 +57,17 @@ pub fn set_max_table_rows(rows: usize) {
+     MAX_TABLE_ROWS.store(rows, Ordering::Relaxed);
+ }
+ 
++std::thread_local! {
++    static BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
++}
++
++/// The bytes this thread has read from data trees. The limits above are for
++/// one tree or object: an application that reads many objects of one file
++/// can hold them to a total by the difference.
++pub fn bytes_read() -> u64 {
++    BYTES_READ.get()
++}
++
+ pub(crate) fn exceeded(what: &str) -> io::Error {
+     io::Error::new(io::ErrorKind::InvalidData, format!("{what} past its limit"))
+ }
+@@ -88,6 +99,7 @@ impl Budget {
+             .bytes
+             .checked_sub(bytes)
+             .ok_or_else(|| exceeded("A data tree"))?;
++        BYTES_READ.set(BYTES_READ.get().saturating_add(bytes));
+         Ok(())
+     }
+ }
