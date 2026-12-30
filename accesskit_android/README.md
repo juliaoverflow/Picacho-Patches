@@ -22,7 +22,8 @@ in a function Java called, which aborts the process. Events are now left out
 while `AccessibilityManager.isEnabled()` is false, and an exception or a
 missing parent view when sending one is cleared and passed over.
 
-Remove when upstream no longer unwraps the answer.
+Remove with accesskit_android 0.10.0 or later, which no longer unwraps the
+answer: this needs gpui-mobile to take it.
 
 ## Upgrading
 
