@@ -1,18 +1,16 @@
 use alloc::vec::Vec;
 
-use abnf_core::streaming::sp;
 use imap_types::flag::{Flag, FlagFetch, FlagNameAttribute, FlagPerm};
 use nom::{
     branch::alt,
     bytes::streaming::tag,
     character::streaming::char,
     combinator::{map, opt, recognize, value},
-    multi::separated_list1,
     sequence::{delimited, preceded, tuple},
 };
 
 use crate::{
-    core::{MAX_NAMES, atom, bounded_list1},
+    core::{MAX_ENTRIES_OF_ANSWER, MAX_NAMES, atom, bounded_list1},
     decode::IMAPResult,
 };
 
@@ -90,8 +88,10 @@ pub(crate) fn flag_perm(input: &[u8]) -> IMAPResult<&[u8], FlagPerm> {
 /// TODO(#155): ABNF enforces that sflag is not used more than once.
 ///             We could parse any flag and check for multiple occurrences of sflag later.
 pub(crate) fn mbx_list_flags(input: &[u8]) -> IMAPResult<&[u8], Vec<FlagNameAttribute>> {
-    let (remaining, flags) =
-        separated_list1(sp, map(preceded(char('\\'), atom), FlagNameAttribute::from))(input)?;
+    let (remaining, flags) = bounded_list1(
+        MAX_ENTRIES_OF_ANSWER,
+        map(preceded(char('\\'), atom), FlagNameAttribute::from),
+    )(input)?;
 
     // TODO(#155): Do we really want to enforce this?
     // let sflag_count = flags

@@ -21,7 +21,7 @@ use nom::{
 };
 
 use crate::{
-    core::{astring, nstring, number},
+    core::{MAX_ENTRIES_OF_ANSWER, astring, bounded_list1, nstring, number},
     decode::{IMAPErrorKind, IMAPParseError, IMAPResult},
     encode::{EncodeContext, EncodeIntoContext, utils::join_serializable},
     extensions::binary::literal8,
@@ -57,7 +57,11 @@ pub(crate) fn setmetadata(input: &[u8]) -> IMAPResult<&[u8], CommandBody> {
 /// ```
 pub(crate) fn entry_values(input: &[u8]) -> IMAPResult<&[u8], Vec1<EntryValue>> {
     map(
-        delimited(tag("("), separated_list1(sp, entry_value), tag(")")),
+        delimited(
+            tag("("),
+            bounded_list1(MAX_ENTRIES_OF_ANSWER, entry_value),
+            tag(")"),
+        ),
         Vec1::unvalidated,
     )(input)
 }
@@ -214,7 +218,10 @@ pub(crate) fn metadata_resp(input: &[u8]) -> IMAPResult<&[u8], Data> {
 /// entry-list = entry *(SP entry)
 /// ```
 pub(crate) fn entry_list(input: &[u8]) -> IMAPResult<&[u8], Vec1<Entry>> {
-    map(separated_list1(sp, entry), Vec1::unvalidated)(input)
+    map(
+        bounded_list1(MAX_ENTRIES_OF_ANSWER, entry),
+        Vec1::unvalidated,
+    )(input)
 }
 
 impl EncodeIntoContext for MetadataResponse<'_> {

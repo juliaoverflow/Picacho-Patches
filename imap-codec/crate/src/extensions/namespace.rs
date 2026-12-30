@@ -15,12 +15,14 @@ use nom::{
     bytes::streaming::tag_no_case,
     character::streaming::char,
     combinator::{map, value},
-    multi::{many_m_n, many0, separated_list1},
+    multi::many_m_n,
     sequence::{delimited, preceded, tuple},
 };
 
 use crate::{
-    core::{MAX_ENTRIES_OF_ANSWER, nil, quoted_char, string},
+    core::{
+        MAX_ENTRIES_OF_ANSWER, MAX_EXTENSIONS_OF_NAMESPACE, bounded_list1, nil, quoted_char, string,
+    },
     decode::IMAPResult,
     encode::{EncodeContext, EncodeIntoContext},
 };
@@ -91,7 +93,7 @@ fn namespace_descr(input: &[u8]) -> IMAPResult<&[u8], Namespace> {
                     map(delimited(dquote, quoted_char, dquote), Some),
                     value(None, nil),
                 )),
-                many0(namespace_response_extension),
+                many_m_n(0, MAX_EXTENSIONS_OF_NAMESPACE, namespace_response_extension),
             )),
             char(')'),
         ),
@@ -112,12 +114,16 @@ fn namespace_response_extension(input: &[u8]) -> IMAPResult<&[u8], NamespaceResp
             preceded(sp, string),
             preceded(
                 sp,
-                delimited(char('('), separated_list1(sp, string), char(')')),
+                delimited(
+                    char('('),
+                    bounded_list1(MAX_EXTENSIONS_OF_NAMESPACE, string),
+                    char(')'),
+                ),
             ),
         )),
         |(key, values)| NamespaceResponseExtension {
             key,
-            // We can use `unvalidated` because we know the vector has at least one element due to the `separated_list1` call above.
+            // We can use `unvalidated` because we know the vector has at least one element due to the `bounded_list1` call above.
             values: Vec1::unvalidated(values),
         },
     )(input)

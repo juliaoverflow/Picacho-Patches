@@ -18,7 +18,6 @@ use nom::{
     branch::alt,
     bytes::streaming::{tag, tag_no_case, take_until, take_while},
     combinator::{map, map_res, opt, value},
-    multi::separated_list1,
     sequence::{delimited, preceded, terminated, tuple},
 };
 
@@ -27,7 +26,9 @@ use crate::extensions::id::id_response;
 #[cfg(feature = "ext_metadata")]
 use crate::extensions::metadata::metadata_code;
 use crate::{
-    core::{MAX_NAMES, atom, bounded_list1, charset, nz_number, tag_imap, text},
+    core::{
+        MAX_ENTRIES_OF_ANSWER, MAX_NAMES, atom, bounded_list1, charset, nz_number, tag_imap, text,
+    },
     decode::IMAPResult,
     extensions::{
         enable::enable_data,
@@ -157,7 +158,7 @@ pub(crate) fn resp_text_code(input: &[u8]) -> IMAPResult<&[u8], Code> {
                 tag_no_case(b"BADCHARSET"),
                 opt(delimited(
                     tag(b" ("),
-                    separated_list1(sp, charset),
+                    bounded_list1(MAX_ENTRIES_OF_ANSWER, charset),
                     tag(b")"),
                 )),
             ),

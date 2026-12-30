@@ -725,4 +725,55 @@ mod tests {
             assert!(!decodes(MAX_ENTRIES_OF_ANSWER + 1), "{open}");
         }
     }
+
+    #[cfg(all(feature = "ext_metadata", feature = "ext_namespace"))]
+    #[test]
+    fn test_lists_of_answers_are_bounded() {
+        use crate::{ResponseCodec, core::MAX_ENTRIES_OF_ANSWER, decode::Decoder};
+
+        const MOST: usize = MAX_ENTRIES_OF_ANSWER;
+        // `open`, `count` of `item` with `sp` between them, `close`; and
+        // what a response read as that list shows.
+        for (most, open, item, sp, close, read) in [
+            (
+                MOST,
+                "* METADATA a (",
+                "/shared/a NIL",
+                " ",
+                ")",
+                "Metadata",
+            ),
+            (MOST, "* METADATA a ", "/shared/a", " ", "", "Metadata"),
+            (MOST, "* OK [BADCHARSET (", "a", " ", ")] ok", "BadCharset"),
+            (MOST, "* ENABLED ", "a", " ", "", "Enabled"),
+            (MOST, "* LIST (", "\\a", " ", ") \"/\" a", "List"),
+            (MOST, "* QUOTA a (", "STORAGE 1 2", " ", ")", "Quota"),
+            (
+                16,
+                "* NAMESPACE ((\"\" NIL \"x\" (",
+                "\"v\"",
+                " ",
+                "))) NIL NIL",
+                "Namespace",
+            ),
+            (
+                16,
+                "* NAMESPACE ((\"\" NIL",
+                " \"x\" (\"v\")",
+                "",
+                ")) NIL NIL",
+                "Namespace",
+            ),
+        ] {
+            let decodes = |count: usize| {
+                let items = vec![item; count].join(sp);
+                let line = format!("{open}{items}{close}\r\n");
+                ResponseCodec::default()
+                    .decode(line.as_bytes())
+                    .is_ok_and(|(_, response)| format!("{response:?}").contains(read))
+            };
+            assert!(decodes(most.min(100)) && decodes(most), "{open}");
+            assert!(!decodes(most + 1), "{open}");
+        }
+    }
 }

@@ -328,6 +328,9 @@ pub(crate) const MAX_NAMES: usize = 10_000;
 
 /// The most namespaces, quota roots or ID fields in one answer.
 pub(crate) const MAX_ENTRIES_OF_ANSWER: usize = 1_000;
+/// The most extensions of one namespace, and values of one extension: each of
+/// a thousand namespaces may have them, so they are few.
+pub(crate) const MAX_EXTENSIONS_OF_NAMESPACE: usize = 16;
 /// The most threads in a THREAD answer: a mailbox has no more messages.
 pub(crate) const MAX_THREADS: usize = 1_000_000;
 

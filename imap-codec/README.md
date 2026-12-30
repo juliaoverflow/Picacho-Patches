@@ -93,6 +93,16 @@ is let go of when the next message starts.
 
 Remove when upstream lets it go.
 
+### 0011 Bounded lists, the rest
+
+The lists 0009 left without a limit: METADATA's entries and values, BADCHARSET,
+ENABLED, LIST's flags and QUOTA's resources now hold at most 1,000 items, and a
+NAMESPACE entry at most 16 extensions of 16 values (each of 1,000 namespaces may
+have them). A 31 MB answer of one of them took up to 940 MB. A response past a
+limit doesn't decode as that response; a response code is then read as text.
+
+Remove when upstream bounds these lists.
+
 ## Upgrading
 
 ```sh

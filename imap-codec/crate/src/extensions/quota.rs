@@ -15,12 +15,12 @@ use nom::multi::many1;
 use nom::{
     bytes::streaming::{tag, tag_no_case},
     combinator::map,
-    multi::{many_m_n, separated_list0, separated_list1},
+    multi::{many_m_n, separated_list0},
     sequence::{delimited, preceded, tuple},
 };
 
 use crate::{
-    core::{MAX_ENTRIES_OF_ANSWER, astring, atom, number64},
+    core::{MAX_ENTRIES_OF_ANSWER, astring, atom, bounded_list1, number64},
     decode::IMAPResult,
     encode::{EncodeContext, EncodeIntoContext},
     mailbox::mailbox,
@@ -107,7 +107,11 @@ pub(crate) fn quota_response(input: &[u8]) -> IMAPResult<&[u8], Data> {
     let mut parser = tuple((
         tag_no_case("QUOTA "),
         quota_root_name,
-        delimited(tag(" ("), separated_list1(sp, quota_resource), tag(")")),
+        delimited(
+            tag(" ("),
+            bounded_list1(MAX_ENTRIES_OF_ANSWER, quota_resource),
+            tag(")"),
+        ),
     ));
 
     let (remaining, (_, root, quotas)) = parser(input)?;
@@ -116,7 +120,7 @@ pub(crate) fn quota_response(input: &[u8]) -> IMAPResult<&[u8], Data> {
         remaining,
         Data::Quota {
             root,
-            // Safety: Safe because we use `separated_list1` above.
+            // Safety: Safe because we use `bounded_list1` above.
             quotas: Vec1::try_from(quotas).unwrap(),
         },
     ))

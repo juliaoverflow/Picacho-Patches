@@ -13,12 +13,12 @@ use imap_types::{command::CommandBody, extensions::enable::CapabilityEnable, res
 use nom::{
     bytes::streaming::tag_no_case,
     combinator::map,
-    multi::{many0, many1},
+    multi::many_m_n,
     sequence::{preceded, tuple},
 };
 
 use crate::{
-    core::atom,
+    core::{MAX_ENTRIES_OF_ANSWER, atom},
     decode::IMAPResult,
     encode::{EncodeContext, EncodeIntoContext},
 };
@@ -37,7 +37,7 @@ use crate::{
 pub(crate) fn enable(input: &[u8]) -> IMAPResult<&[u8], CommandBody> {
     let mut parser = tuple((
         tag_no_case("ENABLE"),
-        many1(preceded(sp, capability_enable)),
+        many_m_n(1, MAX_ENTRIES_OF_ANSWER, preceded(sp, capability_enable)),
     ));
 
     let (remaining, (_, capabilities)) = parser(input)?;
@@ -58,7 +58,7 @@ pub(crate) fn capability_enable(input: &[u8]) -> IMAPResult<&[u8], CapabilityEna
 pub(crate) fn enable_data(input: &[u8]) -> IMAPResult<&[u8], Data> {
     let mut parser = preceded(
         tag_no_case(b"ENABLED"),
-        many0(preceded(sp, capability_enable)),
+        many_m_n(0, MAX_ENTRIES_OF_ANSWER, preceded(sp, capability_enable)),
     );
 
     let (remaining, capabilities) = parser(input)?;
