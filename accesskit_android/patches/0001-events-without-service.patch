@@ -1,0 +1,84 @@
+Events nobody hears don't end the app
+
+diff --git a/src/event.rs b/src/event.rs
+index aaaabd5..c172712 100644
+--- a/src/event.rs
++++ b/src/event.rs
+@@ -50,18 +50,50 @@ fn new_event<'local>(
+ }
+ 
+ fn send_completed_event(env: &mut JNIEnv, host: &JObject, event: JObject) {
++    // Android throws if the last accessibility service went off since the
++    // event was queued, and a view off its window has no parent. An event
++    // nobody hears is no loss, but a panic here ends the app: Java called
++    // this, so it can't unwind.
++    if request_send(env, host, &event).is_err() {
++        clear_exception(env);
++    }
++}
++
++fn request_send(env: &mut JNIEnv, host: &JObject, event: &JObject) -> jni::errors::Result<()> {
+     let parent = env
+-        .call_method(host, "getParent", "()Landroid/view/ViewParent;", &[])
+-        .unwrap()
+-        .l()
+-        .unwrap();
++        .call_method(host, "getParent", "()Landroid/view/ViewParent;", &[])?
++        .l()?;
+     env.call_method(
+         &parent,
+         "requestSendAccessibilityEvent",
+         "(Landroid/view/View;Landroid/view/accessibility/AccessibilityEvent;)Z",
+-        &[host.into(), (&event).into()],
+-    )
+-    .unwrap();
++        &[host.into(), event.into()],
++    )?;
++    Ok(())
++}
++
++/// Whether any accessibility service or tool is there to get events.
++fn accessibility_enabled(env: &mut JNIEnv, host: &JObject) -> jni::errors::Result<bool> {
++    let context = env
++        .call_method(host, "getContext", "()Landroid/content/Context;", &[])?
++        .l()?;
++    // Context.ACCESSIBILITY_SERVICE
++    let name = env.new_string("accessibility")?;
++    let manager = env
++        .call_method(
++            &context,
++            "getSystemService",
++            "(Ljava/lang/String;)Ljava/lang/Object;",
++            &[(&name).into()],
++        )?
++        .l()?;
++    env.call_method(&manager, "isEnabled", "()Z", &[])?.z()
++}
++
++fn clear_exception(env: &mut JNIEnv) {
++    if env.exception_check().unwrap_or(false) {
++        let _ = env.exception_clear();
++    }
+ }
+ 
+ fn send_simple_event(env: &mut JNIEnv, host: &JObject, virtual_view_id: jint, event_type: jint) {
+@@ -344,7 +376,19 @@ impl QueuedEvents {
+     /// any locks required by the host view's implementations of Android
+     /// framework callbacks.
+     pub fn raise(self, env: &mut JNIEnv, host: &JObject) {
++        if self.0.is_empty() {
++            return;
++        }
++        // With no service on, the events are left out: see
++        // `send_completed_event` for one that goes off after this.
++        let heard = accessibility_enabled(env, host).unwrap_or_else(|_| {
++            clear_exception(env);
++            true
++        });
+         for event in self.0 {
++            if !heard && !matches!(event, QueuedEvent::InvalidateHost) {
++                continue;
++            }
+             match event {
+                 QueuedEvent::Simple {
+                     virtual_view_id,
