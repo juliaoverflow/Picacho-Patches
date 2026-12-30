@@ -135,6 +135,15 @@ to `ListItemLayout`. Needs that patch.
 
 Remove with blitz-dom's 0015.
 
+### 0009 Shared marker layouts
+
+`stroke_text` in `src/text/parley.rs` and `draw_marker` in `src/render.rs`:
+blitz-dom's 0016 gives alike list items one marker layout, whose brush names
+the first of them. A marker's runs are painted as its own item. Needs that
+patch.
+
+Remove with blitz-dom's 0016.
+
 ## Upgrading
 
 ```sh

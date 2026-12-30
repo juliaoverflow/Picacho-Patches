@@ -508,7 +508,13 @@ fn collect_layout_children_with_wrap(
         } else {
             (0, false)
         };
-        collect_list_item_children(doc, &mut index, reversed, container_node_id);
+        collect_list_item_children(
+            doc,
+            &mut Default::default(),
+            &mut index,
+            reversed,
+            container_node_id,
+        );
     }
 
     // Skip further construction if the node has no children or psuedo-children

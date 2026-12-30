@@ -205,6 +205,16 @@ Picacho's `display/html/generated_text_tests.rs` checks this.
 
 Remove when upstream bounds generated text.
 
+### 0016 Shared marker layouts
+
+`collect_list_item_children` in `src/layout/list.rs`. Every list item with an
+outside marker kept a text layout of its own, which cost a long list much
+memory. Neighbours whose
+markers have the same text, shaping and inherited text style share one. Needs
+blitz-paint's 0009, which looks styles up on each item's own node.
+
+Remove when upstream lays markers out only as painted, or shares them.
+
 ## Upgrading
 
 ```sh

@@ -1041,7 +1041,9 @@ pub enum Marker {
 #[derive(Clone)]
 pub enum ListItemLayoutPosition {
     Inside,
-    Outside(Box<parley::Layout<TextBrush>>),
+    /// Picacho patch: shared by items whose markers are alike, so its brush
+    /// names the first of them.
+    Outside(std::sync::Arc<parley::Layout<TextBrush>>),
 }
 
 impl std::fmt::Debug for ListItemLayout {

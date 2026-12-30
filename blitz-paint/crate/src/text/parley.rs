@@ -290,6 +290,9 @@ pub(crate) struct TextPaintOptions<'a> {
     pub scale: f64,
     pub brush_override: Option<Color>,
     pub hint: bool,
+    /// Picacho patch: the node every run is painted as, for a list marker's
+    /// layout, which items share.
+    pub runs_of: Option<NodeId>,
 }
 
 pub(crate) fn stroke_text<'a>(
@@ -305,6 +308,7 @@ pub(crate) fn stroke_text<'a>(
         scale,
         brush_override,
         hint,
+        runs_of,
         ..
     } = options;
     let DrawTextContext {
@@ -356,7 +360,8 @@ pub(crate) fn stroke_text<'a>(
             // (inline root -> run node), keep the shared prefix already on the stack,
             // pop the rest, and resolve styles only for the newly-descended nodes.
             path_scratch.clear();
-            let mut walk_id = Some(style.brush.id);
+            let run_node_id = runs_of.unwrap_or(style.brush.id);
+            let mut walk_id = Some(run_node_id);
             while let Some(node_id) = walk_id {
                 path_scratch.push(node_id);
                 if node_id == inline_root_id {
@@ -408,7 +413,6 @@ pub(crate) fn stroke_text<'a>(
                 font_size,
                 css_font_size,
             };
-            let run_node_id = style.brush.id;
             let run_x0 = glyph_run.offset() as f64;
             let run_x1 = run_x0 + glyph_run.advance() as f64;
 

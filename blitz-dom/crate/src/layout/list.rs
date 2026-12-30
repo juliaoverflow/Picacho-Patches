@@ -1,8 +1,11 @@
+use std::sync::Arc;
+
 use blitz_traits::node_id::NodeId;
 use markup5ever::local_name;
 use parley::FontFamily;
 use parley_web::{CaseTransform, InlineBuilder};
 use style::computed_values::list_style_type::T as ListStyleType;
+use style::properties::ComputedValues;
 use style::{
     computed_values::list_style_position::T as ListStylePosition, counter_style::CounterStyle,
 };
@@ -12,13 +15,29 @@ use crate::{
     BaseDocument,
     layout::generated::GeneratedLetters,
     node::{ListItemLayout, ListItemLayoutPosition, Marker},
-    text::parley::stylo_to_parley,
+    text::parley::{TextBrush, stylo_to_parley},
 };
 
 pub(super) const BULLET_FONT_FAMILY: &str = "Bullet, monospace, sans-serif";
 
+/// Picacho patch: the layout of the last marker made, which the next item
+/// shares if its marker would be laid out and painted alike. Each was kept for
+/// every item, at several kilobytes.
+#[derive(Default)]
+pub(super) struct LastMarker(Option<MadeMarker>);
+
+struct MadeMarker {
+    text: Marker,
+    /// What the layout was made with, its node aside.
+    shaped: parley::TextStyle<'static, 'static, TextBrush>,
+    /// The item's computed style, for what is painted but not laid out.
+    painted: style::servo_arc::Arc<ComputedValues>,
+    layout: Arc<parley::Layout<TextBrush>>,
+}
+
 pub(super) fn collect_list_item_children(
     doc: &mut BaseDocument,
+    last: &mut LastMarker,
     index: &mut usize,
     reversed: bool,
     node_id: NodeId,
@@ -34,11 +53,11 @@ pub(super) fn collect_list_item_children(
         {
             doc.generated_letters.give_back(old.generated_letters);
         }
-        if let Some(layout) = node_list_item_child(doc, child, *index) {
+        if let Some(layout) = node_list_item_child(doc, last, child, *index) {
             let node = &mut doc.nodes[child];
             node.element_data_mut().unwrap().list_item_data = Some(Box::new(layout));
             *index += 1;
-            collect_list_item_children(doc, index, reversed, child);
+            collect_list_item_children(doc, last, index, reversed, child);
         }
     }
 }
@@ -46,6 +65,7 @@ pub(super) fn collect_list_item_children(
 // Return a child node which is of display: list-item
 fn node_list_item_child(
     doc: &mut BaseDocument,
+    last: &mut LastMarker,
     child_id: NodeId,
     index: usize,
 ) -> Option<ListItemLayout> {
@@ -98,32 +118,53 @@ fn node_list_item_child(
                 parley_style.font_family = font_family;
             }
 
-            let mut font_ctx = doc.font_ctx.lock().unwrap();
-            let runs = doc
-                .layout_ctx
-                .style_run_builder(&mut font_ctx, doc.viewport.scale(), true);
-            let mut builder = InlineBuilder::new(
-                runs,
-                &mut doc.inline_scratch,
-                parley_style,
-                CaseTransform::NONE,
-                String::new(),
-            );
-            let marker_id = child_id.as_u64();
-            match &marker {
-                Marker::Char(char) => {
-                    let mut buf = [0u8; 4];
-                    builder.push_generated_text(marker_id, char.encode_utf8(&mut buf));
+            let mut shaped = parley_style.clone();
+            shaped.brush = TextBrush::default();
+            let alike = last.0.as_ref().filter(|made| {
+                made.text == marker
+                    && made.shaped == shaped
+                    && made.painted.get_inherited_text() == styles.get_inherited_text()
+            });
+            let layout = match alike {
+                Some(made) => made.layout.clone(),
+                None => {
+                    let mut font_ctx = doc.font_ctx.lock().unwrap();
+                    let runs =
+                        doc.layout_ctx
+                            .style_run_builder(&mut font_ctx, doc.viewport.scale(), true);
+                    let mut builder = InlineBuilder::new(
+                        runs,
+                        &mut doc.inline_scratch,
+                        parley_style,
+                        CaseTransform::NONE,
+                        String::new(),
+                    );
+                    let marker_id = child_id.as_u64();
+                    match &marker {
+                        Marker::Char(char) => {
+                            let mut buf = [0u8; 4];
+                            builder.push_generated_text(marker_id, char.encode_utf8(&mut buf));
+                        }
+                        Marker::String(str) => builder.push_generated_text(marker_id, str),
+                    };
+
+                    let mut layout = parley::Layout::new();
+                    builder.build_into(&mut layout);
+                    let width = layout.calculate_content_widths().max;
+                    layout.break_all_lines(Some(width));
+
+                    let layout = Arc::new(layout);
+                    last.0 = Some(MadeMarker {
+                        text: marker.clone(),
+                        shaped,
+                        painted: (*styles).clone(),
+                        layout: layout.clone(),
+                    });
+                    layout
                 }
-                Marker::String(str) => builder.push_generated_text(marker_id, str),
             };
 
-            let mut layout = parley::Layout::new();
-            builder.build_into(&mut layout);
-            let width = layout.calculate_content_widths().max;
-            layout.break_all_lines(Some(width));
-
-            ListItemLayoutPosition::Outside(Box::new(layout))
+            ListItemLayoutPosition::Outside(layout)
         }
     };
 
