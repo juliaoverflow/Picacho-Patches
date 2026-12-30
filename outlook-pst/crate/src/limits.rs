@@ -57,6 +57,10 @@ pub fn set_max_table_rows(rows: usize) {
     MAX_TABLE_ROWS.store(rows, Ordering::Relaxed);
 }
 
+/// The most members one list of texts or binaries may have: each takes far
+/// more memory than the four bytes the file spends on an empty one.
+pub const MAX_LIST_VALUES: usize = 1_000_000;
+
 std::thread_local! {
     static BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }

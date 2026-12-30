@@ -609,7 +609,7 @@ impl PropertyValueReadWrite for PropertyValue {
 
             PropertyType::MultipleString8 => {
                 // ulCount
-                let count = f.read_u32::<LittleEndian>()? as usize;
+                let count = read_count(f)?;
 
                 // rgulDataOffsets
                 let mut offsets = Vec::new();
@@ -657,7 +657,7 @@ impl PropertyValueReadWrite for PropertyValue {
 
             PropertyType::MultipleUnicode => {
                 // ulCount
-                let count = f.read_u32::<LittleEndian>()? as usize;
+                let count = read_count(f)?;
 
                 // rgulDataOffsets
                 let mut offsets = Vec::new();
@@ -735,7 +735,7 @@ impl PropertyValueReadWrite for PropertyValue {
 
             PropertyType::MultipleBinary => {
                 // ulCount
-                let count = f.read_u32::<LittleEndian>()? as usize;
+                let count = read_count(f)?;
 
                 // rgulDataOffsets
                 let mut offsets = Vec::new();
@@ -960,6 +960,29 @@ impl PropertyValueReadWrite for PropertyValue {
 
 /// The `size` bytes a value says come next, allocated as they are read: a
 /// file can say any size.
+impl Taken {
+    /// `value`, the memory of its members counted too.
+    pub(crate) fn members(&self, value: PropertyValue) -> io::Result<PropertyValue> {
+        let members = match &value {
+            PropertyValue::MultipleString8(v) => v.len(),
+            PropertyValue::MultipleUnicode(v) => v.len(),
+            PropertyValue::MultipleBinary(v) => v.len(),
+            _ => 0,
+        };
+        self.add(members as u64 * std::mem::size_of::<BinaryValue>() as u64)?;
+        Ok(value)
+    }
+}
+
+/// The number of members a list of texts or binaries says it has.
+fn read_count(f: &mut dyn Read) -> io::Result<usize> {
+    let count = f.read_u32::<LittleEndian>()? as usize;
+    if count > crate::limits::MAX_LIST_VALUES {
+        return Err(crate::limits::exceeded("A list's members"));
+    }
+    Ok(count)
+}
+
 fn read_sized(f: &mut dyn Read, size: usize) -> io::Result<Vec<u8>> {
     let mut buffer = Vec::new();
     Read::take(f, size as u64).read_to_end(&mut buffer)?;
@@ -1057,7 +1080,8 @@ where
                 let data = self.tree.heap().find_entry(heap_id)?;
                 self.taken.add(data.len() as u64)?;
                 let mut cursor = Cursor::new(data);
-                PropertyValueReadWrite::read(&mut cursor, value.prop_type())
+                self.taken
+                    .members(PropertyValueReadWrite::read(&mut cursor, value.prop_type())?)
             }
             PropertyValueRecord::Node(sub_node_id) => {
                 let sub_node =
@@ -1085,7 +1109,8 @@ where
                 let _ = result?;
                 self.taken.add(data.len() as u64)?;
                 let mut cursor = Cursor::new(data);
-                PropertyValueReadWrite::read(&mut cursor, value.prop_type())
+                self.taken
+                    .members(PropertyValueReadWrite::read(&mut cursor, value.prop_type())?)
             }
             small => small
                 .small_value(value.prop_type())

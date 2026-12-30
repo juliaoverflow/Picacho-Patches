@@ -1,0 +1,161 @@
+A list of texts or binaries has a bounded number of members, which count against the object's budget.
+
+diff --git a/src/limits.rs b/src/limits.rs
+index 2e1edc9..4721d90 100644
+--- a/src/limits.rs
++++ b/src/limits.rs
+@@ -57,6 +57,10 @@ pub fn set_max_table_rows(rows: usize) {
+     MAX_TABLE_ROWS.store(rows, Ordering::Relaxed);
+ }
+ 
++/// The most members one list of texts or binaries may have: each takes far
++/// more memory than the four bytes the file spends on an empty one.
++pub const MAX_LIST_VALUES: usize = 1_000_000;
++
+ std::thread_local! {
+     static BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+ }
+diff --git a/src/ltp/prop_context.rs b/src/ltp/prop_context.rs
+index fcd1d47..2ac312c 100644
+--- a/src/ltp/prop_context.rs
++++ b/src/ltp/prop_context.rs
+@@ -609,7 +609,7 @@ impl PropertyValueReadWrite for PropertyValue {
+ 
+             PropertyType::MultipleString8 => {
+                 // ulCount
+-                let count = f.read_u32::<LittleEndian>()? as usize;
++                let count = read_count(f)?;
+ 
+                 // rgulDataOffsets
+                 let mut offsets = Vec::new();
+@@ -657,7 +657,7 @@ impl PropertyValueReadWrite for PropertyValue {
+ 
+             PropertyType::MultipleUnicode => {
+                 // ulCount
+-                let count = f.read_u32::<LittleEndian>()? as usize;
++                let count = read_count(f)?;
+ 
+                 // rgulDataOffsets
+                 let mut offsets = Vec::new();
+@@ -735,7 +735,7 @@ impl PropertyValueReadWrite for PropertyValue {
+ 
+             PropertyType::MultipleBinary => {
+                 // ulCount
+-                let count = f.read_u32::<LittleEndian>()? as usize;
++                let count = read_count(f)?;
+ 
+                 // rgulDataOffsets
+                 let mut offsets = Vec::new();
+@@ -960,6 +960,29 @@ impl PropertyValueReadWrite for PropertyValue {
+ 
+ /// The `size` bytes a value says come next, allocated as they are read: a
+ /// file can say any size.
++impl Taken {
++    /// `value`, the memory of its members counted too.
++    pub(crate) fn members(&self, value: PropertyValue) -> io::Result<PropertyValue> {
++        let members = match &value {
++            PropertyValue::MultipleString8(v) => v.len(),
++            PropertyValue::MultipleUnicode(v) => v.len(),
++            PropertyValue::MultipleBinary(v) => v.len(),
++            _ => 0,
++        };
++        self.add(members as u64 * std::mem::size_of::<BinaryValue>() as u64)?;
++        Ok(value)
++    }
++}
++
++/// The number of members a list of texts or binaries says it has.
++fn read_count(f: &mut dyn Read) -> io::Result<usize> {
++    let count = f.read_u32::<LittleEndian>()? as usize;
++    if count > crate::limits::MAX_LIST_VALUES {
++        return Err(crate::limits::exceeded("A list's members"));
++    }
++    Ok(count)
++}
++
+ fn read_sized(f: &mut dyn Read, size: usize) -> io::Result<Vec<u8>> {
+     let mut buffer = Vec::new();
+     Read::take(f, size as u64).read_to_end(&mut buffer)?;
+@@ -1057,7 +1080,8 @@ where
+                 let data = self.tree.heap().find_entry(heap_id)?;
+                 self.taken.add(data.len() as u64)?;
+                 let mut cursor = Cursor::new(data);
+-                PropertyValueReadWrite::read(&mut cursor, value.prop_type())
++                self.taken
++                    .members(PropertyValueReadWrite::read(&mut cursor, value.prop_type())?)
+             }
+             PropertyValueRecord::Node(sub_node_id) => {
+                 let sub_node =
+@@ -1085,7 +1109,8 @@ where
+                 let _ = result?;
+                 self.taken.add(data.len() as u64)?;
+                 let mut cursor = Cursor::new(data);
+-                PropertyValueReadWrite::read(&mut cursor, value.prop_type())
++                self.taken
++                    .members(PropertyValueReadWrite::read(&mut cursor, value.prop_type())?)
+             }
+             small => small
+                 .small_value(value.prop_type())
+diff --git a/src/ltp/table_context.rs b/src/ltp/table_context.rs
+index d3627b4..7639b60 100644
+--- a/src/ltp/table_context.rs
++++ b/src/ltp/table_context.rs
+@@ -1009,7 +1009,8 @@ where
+                 let data = self.heap.find_entry(*heap_id)?;
+                 self.taken.add(data.len() as u64)?;
+                 let mut cursor = Cursor::new(data);
+-                PropertyValueReadWrite::read(&mut cursor, prop_type)
++                self.taken
++                    .members(PropertyValueReadWrite::read(&mut cursor, prop_type)?)
+             }
+             TableRowColumnValue::Node(sub_node_id) => {
+                 let mut file = self
+@@ -1053,7 +1054,10 @@ where
+                         r.take(self.taken.left().saturating_add(1))
+                             .read_to_end(&mut data)?;
+                         self.taken.add(data.len() as u64)?;
+-                        PropertyValueReadWrite::read(&mut Cursor::new(data), prop_type)
++                        self.taken.members(PropertyValueReadWrite::read(
++                            &mut Cursor::new(data),
++                            prop_type,
++                        )?)
+                     });
+                 block_cache.insert(block.block().block(), data_tree);
+                 result
+diff --git a/tests/limits.rs b/tests/limits.rs
+index e84c1aa..de79578 100644
+--- a/tests/limits.rs
++++ b/tests/limits.rs
+@@ -409,7 +409,31 @@ fn a_list_said_to_have_billions_of_texts() {
+     let mut p = Pst::new();
+     store(&mut p, vec![(0x3003, 0x101F, Value::Heap(vec![0xFF; 4]))], 0);
+     folder(&mut p, 1);
+-    refused("count", p.write(false), "UnexpectedEof");
++    refused("count", p.write(false), "A list's members past its limit");
++}
++
++#[test]
++fn a_list_of_empty_texts_counts_against_the_object() {
++    let mut p = Pst::new();
++    // 100,000 texts, each the offset of the list's end: 400 KB of offsets,
++    // and far more once each is a `Vec` of its own.
++    let count = 100_000_u32;
++    let end = (4 * (count + 1)).to_le_bytes();
++    let mut first = count.to_le_bytes().to_vec();
++    first.extend(end.repeat(2_043));
++    let first = p.data(&first);
++    let full = p.data(&end.repeat(2_044));
++    let rest = (count as usize + 1) - 2_044;
++    let last = p.data(&end.repeat(rest % 2_044));
++    let mut blocks = vec![first];
++    blocks.extend(vec![full; rest / 2_044]);
++    blocks.push(last);
++    let tree = p.tree(1, &blocks);
++    let node = 0x1F + hid(6);
++    let sub = p.sub_nodes(&[(node, tree)]);
++    store(&mut p, vec![(0x3003, 0x101F, Value::Number(node))], sub);
++    folder(&mut p, 1);
++    refused("texts", p.write(false), "An object's values past its limit");
+ }
+ 
+ #[test]

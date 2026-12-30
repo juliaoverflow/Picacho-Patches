@@ -1009,7 +1009,8 @@ where
                 let data = self.heap.find_entry(*heap_id)?;
                 self.taken.add(data.len() as u64)?;
                 let mut cursor = Cursor::new(data);
-                PropertyValueReadWrite::read(&mut cursor, prop_type)
+                self.taken
+                    .members(PropertyValueReadWrite::read(&mut cursor, prop_type)?)
             }
             TableRowColumnValue::Node(sub_node_id) => {
                 let mut file = self
@@ -1053,7 +1054,10 @@ where
                         r.take(self.taken.left().saturating_add(1))
                             .read_to_end(&mut data)?;
                         self.taken.add(data.len() as u64)?;
-                        PropertyValueReadWrite::read(&mut Cursor::new(data), prop_type)
+                        self.taken.members(PropertyValueReadWrite::read(
+                            &mut Cursor::new(data),
+                            prop_type,
+                        )?)
                     });
                 block_cache.insert(block.block().block(), data_tree);
                 result

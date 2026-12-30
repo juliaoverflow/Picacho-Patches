@@ -31,6 +31,10 @@ list "of 4,294,967,295 members" reserved 68 GB.
 - Nothing is allocated from a count or size in the file before the data is
   read: offsets and values of lists, the named property map's strings.
 
+These limits are for one tree, one object and one table, and start again
+with each. An application that reads many of them holds the total itself:
+`limits::bytes_read` (0004) says what a thread has read.
+
 Not covered: the writing side of the crate, which Picacho doesn't use.
 
 ### 0002 A list of GUIDs
@@ -53,6 +57,19 @@ From `outlook-pst-ost` 1.2.0 (MIT):
 Not taken from it: the 4 KiB layout of Outlook 2013 and later OST files
 (undocumented in MS-PST), which would let those caches of Exchange mailboxes
 be imported.
+
+### 0004 Bytes read
+
+`limits::bytes_read`: the bytes this thread has read from data trees. Picacho
+holds its walk of a file's folders to a total with it, as a file can name one
+large table or property in thousands of folders.
+
+### 0005 Members of a list
+
+A list of texts or binaries has at most `limits::MAX_LIST_VALUES` (a million)
+members, and each counts against its object's `max_object_bytes`: the file
+spends four bytes on an empty one, which takes eight times that and more in
+memory, so 250 MB of offsets became 2.3 GB.
 
 ## Tests
 

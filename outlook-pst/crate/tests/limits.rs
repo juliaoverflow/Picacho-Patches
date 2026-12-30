@@ -409,7 +409,31 @@ fn a_list_said_to_have_billions_of_texts() {
     let mut p = Pst::new();
     store(&mut p, vec![(0x3003, 0x101F, Value::Heap(vec![0xFF; 4]))], 0);
     folder(&mut p, 1);
-    refused("count", p.write(false), "UnexpectedEof");
+    refused("count", p.write(false), "A list's members past its limit");
+}
+
+#[test]
+fn a_list_of_empty_texts_counts_against_the_object() {
+    let mut p = Pst::new();
+    // 100,000 texts, each the offset of the list's end: 400 KB of offsets,
+    // and far more once each is a `Vec` of its own.
+    let count = 100_000_u32;
+    let end = (4 * (count + 1)).to_le_bytes();
+    let mut first = count.to_le_bytes().to_vec();
+    first.extend(end.repeat(2_043));
+    let first = p.data(&first);
+    let full = p.data(&end.repeat(2_044));
+    let rest = (count as usize + 1) - 2_044;
+    let last = p.data(&end.repeat(rest % 2_044));
+    let mut blocks = vec![first];
+    blocks.extend(vec![full; rest / 2_044]);
+    blocks.push(last);
+    let tree = p.tree(1, &blocks);
+    let node = 0x1F + hid(6);
+    let sub = p.sub_nodes(&[(node, tree)]);
+    store(&mut p, vec![(0x3003, 0x101F, Value::Number(node))], sub);
+    folder(&mut p, 1);
+    refused("texts", p.write(false), "An object's values past its limit");
 }
 
 #[test]
