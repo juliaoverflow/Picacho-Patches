@@ -369,7 +369,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             None,
             None,
             // Picacho patch: inside a layer `crate::is_image_layer` recognizes.
-            |scene| render_svg_image(scene, tree, transform),
+            |scene| render_svg_image(scene, tree, transform, &self.budget),
         );
     }
 
@@ -916,6 +916,7 @@ pub(crate) fn render_svg_image(
     scene: &mut impl PaintScene,
     tree: &anyrender_svg::usvg::Tree,
     transform: Affine,
+    budget: &Budget,
 ) {
     let size = tree.size();
     let clip = Rect::new(0.0, 0.0, size.width() as f64, size.height() as f64);
@@ -928,7 +929,8 @@ pub(crate) fn render_svg_image(
         None,
         None,
     );
-    anyrender_svg::render_svg_tree(scene, tree, transform);
+    let mut held = crate::svg_dashes::Dashes::new(scene, budget);
+    anyrender_svg::render_svg_tree(&mut held, tree, transform);
     scene.pop_layer();
 }
 

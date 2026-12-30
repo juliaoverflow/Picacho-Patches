@@ -15,6 +15,8 @@ mod render;
 mod sizing;
 #[cfg(feature = "svg")]
 mod svg_budget;
+#[cfg(feature = "svg")]
+mod svg_dashes;
 mod text;
 mod text_decorations;
 

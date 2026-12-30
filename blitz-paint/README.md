@@ -170,6 +170,18 @@ Picacho's `display/html/svg_budget_tests.rs` checks this.
 
 Remove when upstream bounds what one scene may record.
 
+### 0012 Dashes in SVG pictures
+
+`src/svg_dashes.rs`, round the scene `render_svg_image` draws into. A stroke is
+cut into all its dashes before anything is cut to what is painted, so small
+messages could take gigabytes. A stroke that comes to more than 20,000 dashes, or to none that can be counted, is drawn
+solid; the others take a unit of 0004's budget for four dashes, and are solid
+once it is short. Patterns' strokes go the same way. Needs 0004.
+
+Picacho's `display/html/svg_budget_tests.rs` checks this.
+
+Remove when anyrender_svg or kurbo bounds dashes.
+
 ## Upgrading
 
 ```sh
