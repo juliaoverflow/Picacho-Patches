@@ -1,0 +1,120 @@
+Reshaping at a line's edge is bounded
+
+diff --git a/src/shape/reshape.rs b/src/shape/reshape.rs
+index ac5e850..c8464c1 100644
+--- a/src/shape/reshape.rs
++++ b/src/shape/reshape.rs
+@@ -276,6 +276,25 @@ impl ReshapedLine {
+     }
+ }
+ 
++/// How many shaped clusters [`SpliceMode::Fast`] looks through for a cluster that is safe to break
++/// before. Past them it splices where it is (see [`is_forced_splice`]).
++///
++/// In a word of joining or kerning letters no cluster inside the word is safe, so without a bound
++/// each line of a very long word reshapes the whole word, in time that grows with the square of its
++/// length. Text in real languages has a safe cluster far sooner.
++const SPLICE_WINDOW: usize = 256;
++
++/// Whether to splice before `cluster`, `distance` clusters from the line's edge, though it is not
++/// safe to. The fragment is shaped with the text around it as context, so letters still join;
++/// a ligature or a kerning pair across the splice may be shaped differently.
++fn is_forced_splice(cluster: ShapedCluster, distance: usize) -> bool {
++    distance >= SPLICE_WINDOW
++        && cluster.is_grapheme_start()
++        // Not inside a ligature, whose glyphs belong to the cluster before. A font can leave
++        // clusters without glyphs anywhere, though, so this is only asked for so long.
++        && (cluster.glyph_len() > 0 || distance >= 2 * SPLICE_WINDOW)
++}
++
+ /// How to determine the boundary at which to splice a reshaped line edge to the line's source
+ /// glyphs.
+ ///
+@@ -406,7 +425,8 @@ struct CachedFragment {
+ /// # Exactness
+ ///
+ /// A line created by [`Self::line`] splices reshaped fragments to the source glyphs at the nearest
+-/// cluster that is marked [`ShapedCluster::is_safe_to_break_before`]. These reshaped fragments tend
++/// cluster that is marked [`ShapedCluster::is_safe_to_break_before`], or, where there is none within
++/// a few hundred clusters, at a grapheme boundary there. These reshaped fragments tend
+ /// to be short, and the result almost always matches [`Self::make_exact`]. However, this method of
+ /// splicing is based only on the source text, and a change within the reshaped clusters could
+ /// technically require reshaping past the splice point. For example, Fira Code gives the hyphen in
+@@ -732,7 +752,16 @@ impl Reshaper {
+             return Some(line_start);
+         }
+ 
++        let edge = splice_cluster;
+         while !can_splice_before(splice_cluster, splice) {
++            if splice == SpliceMode::Fast
++                && is_forced_splice(
++                    shaped.shaped_clusters()[splice_cluster],
++                    splice_cluster - edge,
++                )
++            {
++                break;
++            }
+             splice_cluster += 1;
+         }
+ 
+@@ -888,7 +917,16 @@ impl Reshaper {
+             return Some(line_end);
+         }
+ 
++        let edge = splice_cluster;
+         while !can_splice_before(splice_cluster, splice) {
++            if splice == SpliceMode::Fast
++                && is_forced_splice(
++                    shaped.shaped_clusters()[splice_cluster],
++                    edge - splice_cluster,
++                )
++            {
++                break;
++            }
+             splice_cluster -= 1;
+         }
+ 
+@@ -1282,7 +1320,7 @@ impl<'a> Edit<'a> {
+ mod tests {
+     use alloc::vec::Vec;
+ 
+-    use super::{Edit, Range, ReshapedLine, ReshapedText, Reshaper};
++    use super::{Edit, Range, ReshapedLine, ReshapedText, Reshaper, SPLICE_WINDOW};
+     use crate::{Glyph, ShapedSlice, ShapedText, shape::shaped_text::tests::*};
+ 
+     type Cluster = (Range<u32>, f32, Vec<Glyph>);
+@@ -1331,6 +1369,34 @@ mod tests {
+         result
+     }
+ 
++    /// A line edge inside a long joined word reshapes a bounded part of it, and the letters come
++    /// out as they do shaped in one piece.
++    #[test]
++    fn a_long_joined_word_is_reshaped_in_part() {
++        let text = "س".repeat(4000);
++        let shaped =
++            shape_with_font_selector(&text, SingleFont(font_instance(NOTO_KUFI_ARABIC)), false);
++        let mut reshaper = Reshaper::default();
++        let (p, q) = (2000, 2100);
++        let start = reshaper.measure_start(&text, &shaped, p, None).0;
++        let end = reshaper.measure_end(&text, &shaped, q, None);
++        let fragments = [start.start_fragment, end.end_fragment];
++        for fragment in fragments {
++            let (from, to) = fragment.unwrap().chars;
++            assert!(((to - from) as usize) <= SPLICE_WINDOW + 1, "{from}..{to}");
++        }
++
++        for (p, q) in [(p, q), (p, p + 1000), (3000, 4000)] {
++            let whole = reshape_whole(&text, &shaped, p..q, [None; 2]);
++            let start = reshaper.measure_start(&text, &shaped, p, None).0;
++            let end = reshaper.measure_end(&text, &shaped, q, None);
++            let line = reshaper.line(&text, &shaped, &start, &end);
++            let mut out = ReshapedText::new();
++            let pushed = reshaper.push_line(&text, &shaped, &line, &mut out);
++            assert_eq!(line_clusters(&shaped, &out, pushed), whole, "{p}..{q}");
++        }
++    }
++
+     #[test]
+     fn reshaped_lines() {
+         // The following font selector attempts to shape 'س' with Roboto to split the Arabic text
