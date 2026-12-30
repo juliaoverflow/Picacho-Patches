@@ -59,6 +59,24 @@ keeps it to the words of the last 16 KB of text.
 
 Remove when GPUI's own renderer does the same.
 
+### 0004 Vulkan alone where it has a graphics card
+
+The first window made one wgpu instance with Vulkan and OpenGL, which starts
+every vendor's EGL library (Mesa's gallium with LLVM, NVIDIA's) though OpenGL
+is only the way out where Vulkan fails: 44 ms and some 100 MiB of peak memory
+at each start on a computer with one Intel card.
+
+Now a Vulkan instance is made first, and a discrete or integrated card of it
+that can draw the window is taken (`vulkan_card` in `src/wgpu_renderer.rs`).
+Without one (no Vulkan, software or virtual devices only), and with
+`GPUI_DEVICE_ID` set, all backends are asked as before. Recovery after a lost
+device asks all backends.
+
+With a second card whose Vulkan driver brings EGL and Mesa with it (NVIDIA's
+on a laptop), those are still loaded, and little is gained.
+
+Remove when GPUI's own renderer does the same.
+
 ## Upgrading
 
 ```sh

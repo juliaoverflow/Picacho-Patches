@@ -316,6 +316,28 @@ impl WgpuRenderer {
             raw_window_handle: window_handle.as_raw(),
         };
 
+        // With a graphics card that Vulkan can draw this window with, OpenGL's
+        // drivers are neither loaded nor started.
+        let asks_for_a_device = std::env::var_os("GPUI_DEVICE_ID").is_some();
+        if gpu_context.borrow().is_none()
+            && !asks_for_a_device
+            && let Some((context, surface)) =
+                vulkan_card(window, window_handle.as_raw(), &config, compositor_gpu)
+        {
+            let mut ctx_ref = gpu_context.borrow_mut();
+            let context = ctx_ref.insert(context);
+            let atlas = Arc::new(WgpuAtlas::from_context(context));
+            return Self::new_internal(
+                Some(Rc::clone(&gpu_context)),
+                context,
+                surface,
+                config,
+                true,
+                compositor_gpu,
+                atlas,
+            );
+        }
+
         // Use the existing context's instance if available, otherwise create a new one.
         // The surface must be created with the same instance that will be used for
         // adapter selection, otherwise wgpu will panic.
@@ -2932,6 +2954,36 @@ trait FrameQueries {
 
 fn instance_range(range: Range<usize>) -> Range<u32> {
     range.start as u32..range.end as u32
+}
+
+/// A context on a Vulkan instance alone, and `window`'s surface on it, where
+/// that finds a graphics card for it. `None` where all backends have to be
+/// asked: without Vulkan, or with only a software or virtual device.
+///
+/// OpenGL's adapters report no device id, and Vulkan's come first where two are
+/// of one type: the same adapter as with all backends.
+#[cfg(not(target_family = "wasm"))]
+fn vulkan_card<W>(
+    window: &W,
+    raw_window_handle: raw_window_handle::RawWindowHandle,
+    config: &WgpuSurfaceConfig,
+    compositor_gpu: Option<CompositorGpuHint>,
+) -> Option<(WgpuContext, wgpu::Surface<'static>)>
+where
+    W: HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
+{
+    let instance = WgpuContext::instance_of(wgpu::Backends::VULKAN, Some(Box::new(window.clone())));
+    let surface = create_surface(&instance, raw_window_handle)
+        .inspect_err(|error| log::info!("no surface by Vulkan alone: {error:#}"))
+        .ok()?;
+    let context = WgpuContext::new_rejecting_software(instance, &surface, config, compositor_gpu)
+        .inspect_err(|error| log::info!("no graphics card by Vulkan alone: {error:#}"))
+        .ok()?;
+    let card = matches!(
+        context.adapter.get_info().device_type,
+        wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu
+    );
+    card.then_some((context, surface))
 }
 
 #[cfg(not(target_family = "wasm"))]
