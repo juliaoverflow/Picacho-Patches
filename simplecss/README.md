@@ -21,6 +21,12 @@ SVG's style sheets and `style` attributes with it.
 - A sheet's rules hold at most 2^20 declarations together: each selector of a
   list gets a copy of all of them.
 
+### 0002 Selectors
+
+- The selector tokenizer loops where it called itself, so its stack doesn't
+  grow with the sheet.
+- A selector whose parts hold more than 256 conditions together is skipped.
+
 Remove when simplecss does the same.
 
 ## Upgrading

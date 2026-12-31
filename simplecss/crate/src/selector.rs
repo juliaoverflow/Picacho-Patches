@@ -240,14 +240,22 @@ fn match_selector<E: Element>(selector: &SimpleSelector<'_>, element: &E) -> boo
 }
 
 const MOST_COMPONENTS: usize = 64;
+/// The most conditions the parts of a selector hold together: each is tried on
+/// each element, and counted again for each sheet read after it.
+const MOST_SUBSELECTORS: usize = 256;
 
 pub(crate) fn parse(text: &str) -> (Option<Selector<'_>>, usize) {
     let mut components: Vec<Component<'_>> = Vec::new();
     let mut combinator = Combinator::None;
 
     let mut tokenizer = SelectorTokenizer::from(text);
+    let mut subselectors = 0;
     for token in &mut tokenizer {
         let mut add_sub = |sub| {
+            subselectors += 1;
+            if subselectors > MOST_SUBSELECTORS {
+                return;
+            }
             if combinator == Combinator::None && !components.is_empty() {
                 if let Some(ref mut component) = components.last_mut() {
                     component.selector.subselectors.push(sub);
@@ -343,7 +351,10 @@ pub(crate) fn parse(text: &str) -> (Option<Selector<'_>>, usize) {
     }
 
     // Matching goes one call deeper for each part.
-    if components.is_empty() || components.len() > MOST_COMPONENTS {
+    if components.is_empty()
+        || components.len() > MOST_COMPONENTS
+        || subselectors > MOST_SUBSELECTORS
+    {
         (None, tokenizer.stream.pos())
     } else if components[0].combinator != Combinator::None {
         debug_assert_eq!(
@@ -468,13 +479,32 @@ impl<'a> Iterator for SelectorTokenizer<'a> {
     type Item = Result<SelectorToken<'a>, Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        // What makes no token is gone past here, in a loop: the stack stays
+        // as deep whatever the sheet holds.
+        loop {
+            match self.token() {
+                Step::Token(token) => return token,
+                Step::Nothing => {}
+            }
+        }
+    }
+}
+
+/// What one look at the text gives.
+enum Step<'a> {
+    Token(Option<Result<SelectorToken<'a>, Error>>),
+    Nothing,
+}
+
+impl<'a> SelectorTokenizer<'a> {
+    fn token(&mut self) -> Step<'a> {
         if self.finished || self.stream.at_end() {
             if self.after_combinator {
                 self.after_combinator = false;
-                return Some(Err(Error::SelectorMissing));
+                return Step::Token(Some(Err(Error::SelectorMissing)));
             }
 
-            return None;
+            return Step::Token(None);
         }
 
         macro_rules! try2 {
@@ -483,17 +513,17 @@ impl<'a> Iterator for SelectorTokenizer<'a> {
                     Ok(v) => v,
                     Err(e) => {
                         self.finished = true;
-                        return Some(Err(e));
+                        return Step::Token(Some(Err(e)));
                     }
                 }
             };
         }
 
-        match self.stream.curr_byte_unchecked() {
+        Step::Token(match self.stream.curr_byte_unchecked() {
             b'*' => {
                 if !self.after_combinator {
                     self.finished = true;
-                    return Some(Err(Error::UnexpectedSelector));
+                    return Step::Token(Some(Err(Error::UnexpectedSelector)));
                 }
 
                 self.after_combinator = false;
@@ -538,7 +568,7 @@ impl<'a> Iterator for SelectorTokenizer<'a> {
                     }
                     _ => {
                         self.finished = true;
-                        return Some(Err(Error::InvalidAttributeSelector));
+                        return Step::Token(Some(Err(Error::InvalidAttributeSelector)));
                     }
                 };
 
@@ -558,7 +588,7 @@ impl<'a> Iterator for SelectorTokenizer<'a> {
 
                     if lang.is_empty() {
                         self.finished = true;
-                        return Some(Err(Error::InvalidLanguagePseudoClass));
+                        return Step::Token(Some(Err(Error::InvalidLanguagePseudoClass)));
                     }
 
                     Some(Ok(SelectorToken::LangPseudoClass(lang)))
@@ -570,7 +600,7 @@ impl<'a> Iterator for SelectorTokenizer<'a> {
                 if self.after_combinator {
                     self.after_combinator = false;
                     self.finished = true;
-                    return Some(Err(Error::UnexpectedCombinator));
+                    return Step::Token(Some(Err(Error::UnexpectedCombinator)));
                 }
 
                 self.stream.advance(1);
@@ -581,7 +611,7 @@ impl<'a> Iterator for SelectorTokenizer<'a> {
                 if self.after_combinator {
                     self.after_combinator = false;
                     self.finished = true;
-                    return Some(Err(Error::UnexpectedCombinator));
+                    return Step::Token(Some(Err(Error::UnexpectedCombinator)));
                 }
 
                 self.stream.advance(1);
@@ -592,7 +622,7 @@ impl<'a> Iterator for SelectorTokenizer<'a> {
                 self.stream.skip_spaces();
 
                 if self.after_combinator {
-                    return self.next();
+                    return Step::Nothing;
                 }
 
                 while self.stream.curr_byte() == Ok(b'/') {
@@ -601,12 +631,12 @@ impl<'a> Iterator for SelectorTokenizer<'a> {
                 }
 
                 match self.stream.curr_byte() {
-                    Ok(b'>') | Ok(b'+') | Ok(b',') | Ok(b'{') | Err(_) => self.next(),
+                    Ok(b'>') | Ok(b'+') | Ok(b',') | Ok(b'{') | Err(_) => return Step::Nothing,
                     _ => {
                         if self.after_combinator {
                             self.after_combinator = false;
                             self.finished = true;
-                            return Some(Err(Error::UnexpectedSelector));
+                            return Step::Token(Some(Err(Error::UnexpectedSelector)));
                         }
 
                         self.after_combinator = true;
@@ -621,23 +651,24 @@ impl<'a> Iterator for SelectorTokenizer<'a> {
                     self.finished = true;
                 }
 
-                self.next()
+                return Step::Nothing;
             }
             b',' | b'{' => {
                 self.finished = true;
-                self.next()
+                return Step::Nothing;
             }
             _ => {
                 let ident = try2!(self.stream.consume_ident());
 
                 if !self.after_combinator {
                     self.finished = true;
-                    return Some(Err(Error::UnexpectedSelector));
+                    return Step::Token(Some(Err(Error::UnexpectedSelector)));
                 }
 
                 self.after_combinator = false;
                 Some(Ok(SelectorToken::TypeSelector(ident)))
             }
-        }
+        })
     }
 }
+
