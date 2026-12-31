@@ -12,6 +12,8 @@ use std::cell::Cell;
 use std::{cell::RefCell, collections::HashMap, collections::hash_map::Entry};
 
 #[cfg(feature = "svg")]
+use crate::svg_budget::{Cost, FREE_UNITS, cost, scale_step};
+#[cfg(feature = "svg")]
 use anyrender_svg::usvg;
 use kurbo::{Affine, Rect};
 use style::values::computed::Gradient as StyloGradient;
@@ -26,10 +28,13 @@ const TEXT_CLIP_UNITS: usize = 2;
 
 pub(crate) struct Budget(
     Cell<usize>,
-    /// The SVG pictures drawn so far, each with what drawing it again takes,
-    /// once that was counted.
+    /// The SVG pictures drawn so far, each with what drawing it again takes
+    /// at each scale step it was counted for.
     #[cfg(feature = "svg")]
-    RefCell<HashMap<usize, Option<usize>>>,
+    RefCell<HashMap<usize, Vec<(i32, Cost)>>>,
+    /// What is left of [`FREE_UNITS`] for first drawings.
+    #[cfg(feature = "svg")]
+    Cell<usize>,
 );
 
 impl Default for Budget {
@@ -38,6 +43,8 @@ impl Default for Budget {
             Cell::new(LIMIT),
             #[cfg(feature = "svg")]
             Default::default(),
+            #[cfg(feature = "svg")]
+            Cell::new(FREE_UNITS),
         )
     }
 }
@@ -63,20 +70,35 @@ impl Budget {
         }
     }
 
-    /// Whether `tree` may be drawn. Its first drawing always is, so a large
-    /// picture alone is shown; each one after that is paid for.
+    /// Whether `tree` may be drawn through `transform`. Its first drawing
+    /// takes from an allowance of its own, so a large picture is shown
+    /// whatever else the paint holds; each one after that is paid for.
     #[cfg(feature = "svg")]
-    pub(crate) fn take_svg(&self, tree: &usvg::Tree) -> bool {
-        let units = match self.1.borrow_mut().entry(std::ptr::from_ref(tree).addr()) {
+    pub(crate) fn take_svg(&self, tree: &usvg::Tree, transform: Affine) -> bool {
+        let step = scale_step(transform);
+        match self.1.borrow_mut().entry(std::ptr::from_ref(tree).addr()) {
             Entry::Vacant(first) => {
-                first.insert(None);
-                return true;
+                first.insert(Vec::new());
+                let free = self.2.get();
+                let units = cost(tree, step, free + 1).units(transform);
+                let left = free.checked_sub(units);
+                // Halved when one doesn't fit, so that not many such are counted.
+                self.2.set(left.unwrap_or(free / 2));
+                left.is_some()
             }
-            Entry::Occupied(mut drawn) => *drawn
-                .get_mut()
-                .get_or_insert_with(|| crate::svg_budget::units(tree, LIMIT + 1)),
-        };
-        self.take_if_there(units)
+            Entry::Occupied(mut drawn) => {
+                let counted = drawn.get_mut();
+                let cost = match counted.iter().find(|(at, _)| *at == step) {
+                    Some(&(_, cost)) => cost,
+                    None => {
+                        let cost = cost(tree, step, LIMIT + 1);
+                        counted.push((step, cost));
+                        cost
+                    }
+                };
+                self.take_if_there(cost.units(transform))
+            }
+        }
     }
 
     pub(crate) fn spent(&self) -> bool {

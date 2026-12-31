@@ -350,7 +350,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         // picture again is paid for.
         let size = tree.size();
         let drawn = Rect::new(0.0, 0.0, size.width() as f64, size.height() as f64);
-        if off_screen(drawn, transform, self.shown()) || !self.budget.take_svg(tree) {
+        if off_screen(drawn, transform, self.shown()) || !self.budget.take_svg(tree, transform) {
             return;
         }
         // `1.0 - EPSILON` stops the layer from being demoted to a non-isolating clip layer.

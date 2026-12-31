@@ -182,6 +182,21 @@ Picacho's `display/html/svg_budget_tests.rs` checks this.
 
 Remove when anyrender_svg or kurbo bounds dashes.
 
+### 0013 What SVG pictures record
+
+`src/svg_budget.rs` and `Budget::take_svg`. anyrender_svg draws an SVG's clip
+paths, masks and patterns anew for everything that names them, and what a shape
+or a layer keeps grows with the length of its edges, so small messages could
+take gigabytes at a picture's first drawing. The first drawings of a paint now
+come out of one allowance of a million shapes; a picture that doesn't fit is
+left out, and what is left of the allowance halved. A shape counts once more
+for each 64 pixels of edge, at the size it is drawn, in first drawings and in
+those 0004's budget pays for. Needs 0010.
+
+Picacho's `display/html/svg_budget_tests.rs` checks this.
+
+Remove when anyrender_svg bounds what one SVG records.
+
 ## Upgrading
 
 ```sh
