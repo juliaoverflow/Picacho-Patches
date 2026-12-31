@@ -61,7 +61,13 @@ struct Depths {
     peak: Cell<u32>,
 }
 
+/// Steps along the tree that make one unit of work: each takes a few
+/// nanoseconds, and there is one for every level above an element for every
+/// property it inherits.
+const STEPS_PER_UNIT: u32 = 8;
+
 thread_local! {
+    static STEPS: Cell<u32> = const { Cell::new(0) };
     static CURRENT: RefCell<Option<Arc<Budget>>> = const { RefCell::new(None) };
     static DEPTHS: Depths = Depths::default();
 }
@@ -149,6 +155,17 @@ pub fn work(units: u64) -> bool {
     with(true, |b| b.take(&b.work, units, b.limits.work))
 }
 
+/// Charges one step up, down or along the tree.
+pub(crate) fn step() {
+    let steps = STEPS.get() + 1;
+    if steps < STEPS_PER_UNIT {
+        STEPS.set(steps);
+    } else {
+        STEPS.set(0);
+        work(1);
+    }
+}
+
 /// Charges the pixels of a raster picture. `false` once the budget is spent.
 pub fn pictures(pixels: u64) -> bool {
     with(true, |b| b.take(&b.pictures, pixels, b.limits.pictures))
@@ -176,6 +193,8 @@ impl Drop for Held {
     }
 }
 
+const PIXMAP_COST: u64 = 1024;
+
 /// Counts a pixmap about to be made: its pixels as drawn, and as held until the
 /// returned guard is dropped. `None` if the budget doesn't allow it.
 pub fn pixmap(width: u32, height: u32) -> Option<Held> {
@@ -183,7 +202,9 @@ pub fn pixmap(width: u32, height: u32) -> Option<Held> {
     let Some(budget) = CURRENT.with(|c| c.borrow().clone()) else {
         return Some(Held(None));
     };
-    if !budget.take(&budget.pixels, size, budget.limits.pixels) {
+    // Making one costs something however small it is.
+    let drawn = size.saturating_add(PIXMAP_COST);
+    if !budget.take(&budget.pixels, drawn, budget.limits.pixels) {
         return None;
     }
     let held = budget.held.fetch_add(size, Ordering::Relaxed);

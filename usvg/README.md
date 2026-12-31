@@ -24,7 +24,8 @@ counted, and nothing changes.
 
 Charged: each element made or copied, with its attributes and declarations;
 each value parsed, each time; each rule tried on an element and each step the
-matching takes; each step up, down or along the tree; each node converted, each
+matching takes; each step up, down or along the tree
+(eight of them a unit); each node converted, each
 path segment, marker, filter primitive, gradient stop and copy of a paint
 server; each letter, span and chunk of text and each look for a fallback font;
 the pixels of each raster picture referred to. Nesting, of elements and of the

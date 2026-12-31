@@ -2,10 +2,10 @@ Reading an SVG is charged to a budget the caller enters
 
 diff --git b/src/budget.rs b/src/budget.rs
 new file mode 100644
-index 0000000..d02590d
+index 0000000..2301023
 --- /dev/null
 +++ b/src/budget.rs
-@@ -0,0 +1,273 @@
+@@ -0,0 +1,294 @@
 +// SPDX-License-Identifier: Apache-2.0 OR MIT
 +
 +//! How much reading and drawing an SVG may take.
@@ -69,7 +69,13 @@ index 0000000..d02590d
 +    peak: Cell<u32>,
 +}
 +
++/// Steps along the tree that make one unit of work: each takes a few
++/// nanoseconds, and there is one for every level above an element for every
++/// property it inherits.
++const STEPS_PER_UNIT: u32 = 8;
++
 +thread_local! {
++    static STEPS: Cell<u32> = const { Cell::new(0) };
 +    static CURRENT: RefCell<Option<Arc<Budget>>> = const { RefCell::new(None) };
 +    static DEPTHS: Depths = Depths::default();
 +}
@@ -157,6 +163,17 @@ index 0000000..d02590d
 +    with(true, |b| b.take(&b.work, units, b.limits.work))
 +}
 +
++/// Charges one step up, down or along the tree.
++pub(crate) fn step() {
++    let steps = STEPS.get() + 1;
++    if steps < STEPS_PER_UNIT {
++        STEPS.set(steps);
++    } else {
++        STEPS.set(0);
++        work(1);
++    }
++}
++
 +/// Charges the pixels of a raster picture. `false` once the budget is spent.
 +pub fn pictures(pixels: u64) -> bool {
 +    with(true, |b| b.take(&b.pictures, pixels, b.limits.pictures))
@@ -184,6 +201,8 @@ index 0000000..d02590d
 +    }
 +}
 +
++const PIXMAP_COST: u64 = 1024;
++
 +/// Counts a pixmap about to be made: its pixels as drawn, and as held until the
 +/// returned guard is dropped. `None` if the budget doesn't allow it.
 +pub fn pixmap(width: u32, height: u32) -> Option<Held> {
@@ -191,7 +210,9 @@ index 0000000..d02590d
 +    let Some(budget) = CURRENT.with(|c| c.borrow().clone()) else {
 +        return Some(Held(None));
 +    };
-+    if !budget.take(&budget.pixels, size, budget.limits.pixels) {
++    // Making one costs something however small it is.
++    let drawn = size.saturating_add(PIXMAP_COST);
++    if !budget.take(&budget.pixels, drawn, budget.limits.pixels) {
 +        return None;
 +    }
 +    let held = budget.held.fetch_add(size, Ordering::Relaxed);
@@ -830,7 +851,7 @@ index 01909aa..10aeb20 100644
      // `A negative value is an error`
      if list.iter().any(|n| n.is_sign_negative()) {
 diff --git a/src/parser/svgtree/mod.rs b/src/parser/svgtree/mod.rs
-index 2c8463b..cd65aee 100644
+index 2c8463b..47b2d08 100644
 --- a/src/parser/svgtree/mod.rs
 +++ b/src/parser/svgtree/mod.rs
 @@ -293,6 +293,7 @@ impl<'a, 'input: 'a> SvgNode<'a, 'input> {
@@ -853,7 +874,7 @@ index 2c8463b..cd65aee 100644
  
      #[inline]
      fn next(&mut self) -> Option<Self::Item> {
-+        crate::budget::work(1);
++        crate::budget::step();
          let node = self.0.take();
          self.0 = node.as_ref().and_then(SvgNode::parent);
          node
@@ -861,7 +882,7 @@ index 2c8463b..cd65aee 100644
      type Item = SvgNode<'a, 'input>;
  
      fn next(&mut self) -> Option<Self::Item> {
-+        crate::budget::work(1);
++        crate::budget::step();
          let node = self.front.take();
          if self.front == self.back {
              self.back = None;
@@ -869,7 +890,7 @@ index 2c8463b..cd65aee 100644
      type Item = Edge<'a, 'input>;
  
      fn next(&mut self) -> Option<Self::Item> {
-+        crate::budget::work(1);
++        crate::budget::step();
          match self.edge {
              Some(Edge::Open(node)) => {
                  self.edge = Some(match node.first_child() {

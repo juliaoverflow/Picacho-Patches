@@ -537,7 +537,7 @@ impl<'a, 'input: 'a> Iterator for Ancestors<'a, 'input> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        crate::budget::work(1);
+        crate::budget::step();
         let node = self.0.take();
         self.0 = node.as_ref().and_then(SvgNode::parent);
         node
@@ -555,7 +555,7 @@ impl<'a, 'input: 'a> Iterator for Children<'a, 'input> {
     type Item = SvgNode<'a, 'input>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        crate::budget::work(1);
+        crate::budget::step();
         let node = self.front.take();
         if self.front == self.back {
             self.back = None;
@@ -582,7 +582,7 @@ impl<'a, 'input: 'a> Iterator for Traverse<'a, 'input> {
     type Item = Edge<'a, 'input>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        crate::budget::work(1);
+        crate::budget::step();
         match self.edge {
             Some(Edge::Open(node)) => {
                 self.edge = Some(match node.first_child() {
