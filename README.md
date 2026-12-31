@@ -44,6 +44,8 @@ patched here.
 | [schannel](schannel) 0.1.31 | The negotiated protocol and cipher suite, for native-tls |
 | [simplecss](simplecss) 0.2.2 | Parsing takes time in proportion to the text; selectors and declaration copies bounded |
 | [stylo_derive](stylo_derive) 0.26.0 | ToCss explicit error type |
+| [svgtypes](svgtypes) 0.16.2 | A path's arc is cut into a bounded number of curves |
+| [tiny-skia](tiny-skia) 0.12.0 | A limit on how far filling a path may go; spans held to their row |
 | [usvg](usvg) 0.51.0 | A budget for what reading and drawing an SVG take; a font fallback that reads each face once |
 | [wasm_thread](wasm_thread) 0.3.3 | No `eval` (strict content security policies) |
 | [webauthn-authenticator-rs](webauthn-authenticator-rs) 0.6.3 | The `hmac-secret` extension on makeCredential and getAssertion, also through Windows' WebAuthn API; cancellable Windows Hello operations |
