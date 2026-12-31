@@ -1,0 +1,17 @@
+The subset tag of an embedded font is a hash of the font and its glyphs, not of the glyphs alone: two fonts of one PostScript name no longer share a BaseFont name.
+
+diff --git a/src/text/cid.rs b/src/text/cid.rs
+index 2c52127..91c9548 100644
+--- a/src/text/cid.rs
++++ b/src/text/cid.rs
+@@ -253,7 +253,9 @@ impl CIDFont {
+             FilterStreamBuilder::new_from_binary_data(data).finish(&sc.serialize_settings())
+         };
+ 
+-        let base_font = base_font_name(&self.font, &self.glyph_remapper);
++        // Picacho patch: the tag says which font, not only which glyphs, as two
++        // fonts of one name may be in a document.
++        let base_font = base_font_name(&self.font, &(&self.font, &self.glyph_remapper));
+         let base_font_type0 = if is_cff {
+             format!("{base_font}-{IDENTITY_H}")
+         } else {
