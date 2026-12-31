@@ -236,6 +236,18 @@ no longer holds.
 
 Remove when upstream looks places up without searching.
 
+### 0019 Nested numbering, lists from before one
+
+`src/layout/list.rs`. Each container numbered the items in it and in its
+items, and each item did so again for its own, at a marker's layout each time.
+An item that is a container of its own is now only counted, once. A marker's
+number is signed, so `<ol start="0">`, a negative start and the largest one no
+longer overflow; letters before `a` are numbers, as in CSS.
+
+Picacho's `display/html/long_text_tests.rs` checks this.
+
+Remove when upstream numbers each item once.
+
 ## Upgrading
 
 ```sh

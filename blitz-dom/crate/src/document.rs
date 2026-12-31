@@ -333,6 +333,9 @@ pub struct BaseDocument {
     pub(crate) inline_scratch: InlineBuilderScratch,
     /// Picacho patch: see [`GeneratedLetters`].
     pub(crate) generated_letters: crate::layout::generated::GeneratedLetters,
+    /// Picacho patch: how many items are numbered through each list item's,
+    /// while the boxes are built.
+    pub(crate) list_item_counts: std::collections::HashMap<NodeId, usize>,
 
     /// The real (non-anonymous) node which is currently hovered (if any).
     /// This is never a layout-generated (anonymous) node, so it remains valid
@@ -623,6 +626,7 @@ impl BaseDocument {
             layout_ctx: parley::LayoutContext::new(),
             inline_scratch: InlineBuilderScratch::default(),
             generated_letters: Default::default(),
+            list_item_counts: Default::default(),
 
             hover_node_id: None,
             drag_target_node_id: None,

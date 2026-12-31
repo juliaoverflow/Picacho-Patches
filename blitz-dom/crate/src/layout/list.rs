@@ -38,7 +38,7 @@ struct MadeMarker {
 pub(super) fn collect_list_item_children(
     doc: &mut BaseDocument,
     last: &mut LastMarker,
-    index: &mut usize,
+    index: &mut isize,
     reversed: bool,
     node_id: NodeId,
 ) {
@@ -56,10 +56,57 @@ pub(super) fn collect_list_item_children(
         if let Some(layout) = node_list_item_child(doc, last, child, *index) {
             let node = &mut doc.nodes[child];
             node.element_data_mut().unwrap().list_item_data = Some(Box::new(layout));
-            *index += 1;
-            collect_list_item_children(doc, last, index, reversed, child);
+            *index = index.saturating_add(1);
+            // Picacho patch: an item that is a container of its own numbers
+            // the items in it afresh, so here they are only counted. Going
+            // into each cost levels times items.
+            if is_inline_flow(doc, child) {
+                collect_list_item_children(doc, last, index, reversed, child);
+            } else {
+                *index = index.saturating_add_unsigned(items_in(doc, child));
+            }
         }
     }
+}
+
+fn is_inline_flow(doc: &BaseDocument, node_id: NodeId) -> bool {
+    doc.nodes[node_id]
+        .primary_styles()
+        .is_some_and(|style| style.get_box().display.is_inline_flow())
+}
+
+/// Whether a node takes a number: `display: list-item`, not a list itself, and
+/// with a marker.
+fn is_item(doc: &BaseDocument, node_id: NodeId) -> bool {
+    let node = &doc.nodes[node_id];
+    let Some(styles) = node.primary_styles() else {
+        return false;
+    };
+    let is_list = node.element_data().is_some_and(|element_data| {
+        matches!(
+            element_data.name.local,
+            local_name!("ol") | local_name!("ul"),
+        )
+    });
+    styles.get_box().display.is_list_item()
+        && !is_list
+        && !matches!(styles.get_list_style_type().0, CounterStyle::None)
+}
+
+/// How many items are numbered through `node_id`'s: its own, theirs, and so
+/// on. Each node's is kept while the boxes are built.
+fn items_in(doc: &mut BaseDocument, node_id: NodeId) -> usize {
+    if let Some(&count) = doc.list_item_counts.get(&node_id) {
+        return count;
+    }
+    let mut count = 0usize;
+    for child in doc.nodes[node_id].children.clone() {
+        if is_item(doc, child) {
+            count = count.saturating_add(1 + items_in(doc, child));
+        }
+    }
+    doc.list_item_counts.insert(node_id, count);
+    count
 }
 
 // Return a child node which is of display: list-item
@@ -67,32 +114,15 @@ fn node_list_item_child(
     doc: &mut BaseDocument,
     last: &mut LastMarker,
     child_id: NodeId,
-    index: usize,
+    index: isize,
 ) -> Option<ListItemLayout> {
-    let node = &doc.nodes[child_id];
-
-    // We only care about elements with display: list-item (li's have this automatically)
-    if !node
-        .primary_styles()
-        .is_some_and(|style| style.get_box().display.is_list_item())
-    {
+    // We only care about elements with display: list-item (li's have this
+    // automatically), and break on container elements when already in a list
+    if !is_item(doc, child_id) {
         return None;
     }
 
-    //Break on container elements when already in a list
-    if node
-        .element_data()
-        .map(|element_data| {
-            matches!(
-                element_data.name.local,
-                local_name!("ol") | local_name!("ul"),
-            )
-        })
-        .unwrap_or(false)
-    {
-        return None;
-    };
-
+    let node = &doc.nodes[child_id];
     let styles = node.primary_styles().unwrap();
     let list_style_type = styles.get_list_style_type();
     let list_style_position = styles.clone_list_style_position();
@@ -179,24 +209,30 @@ fn node_list_item_child(
 // Determine the marker to render for a given list style type
 fn marker_for_style(
     list_style_type: &ListStyleType,
-    index: usize,
+    index: isize,
     letters: &mut GeneratedLetters,
 ) -> Option<Marker> {
+    let ordinal = index.saturating_add(1);
     Some(match &list_style_type.0 {
         CounterStyle::None => return None,
         CounterStyle::Name(name) => match &*name.0 {
+            // Letters begin at 1; CSS has numbers for what is before that.
+            "lower-alpha" | "upper-alpha" if index < 0 => Marker::String(format!("{ordinal}. ")),
             "lower-alpha" => {
                 let mut marker = String::new();
-                build_alpha_marker(index, &mut marker);
+                build_alpha_marker(index as usize, &mut marker);
                 Marker::String(format!("{marker}. "))
             }
             "upper-alpha" => {
                 let mut marker = String::new();
-                build_alpha_marker(index, &mut marker);
+                build_alpha_marker(index as usize, &mut marker);
                 Marker::String(format!("{}. ", marker.to_ascii_uppercase()))
             }
-            "decimal" => Marker::String(format!("{}. ", index + 1)),
-            "cjk-decimal" => Marker::String(cjk_decimal_marker(index + 1)),
+            "decimal" => Marker::String(format!("{ordinal}. ")),
+            "cjk-decimal" => Marker::String(match usize::try_from(ordinal) {
+                Ok(ordinal) => cjk_decimal_marker(ordinal),
+                Err(_) => format!("{ordinal}. "),
+            }),
             "disc" => Marker::Char('•'),
             "circle" => Marker::Char('◦'),
             "square" => Marker::Char('▪'),
@@ -215,7 +251,7 @@ fn marker_for_style(
                 Marker::Char('•')
             } else {
                 // Cycle through symbols based on index: 1st, 2nd, 1st, 2nd, etc.
-                let idx = if len > 1 { index % len } else { 0 };
+                let idx = index.rem_euclid(len as isize) as usize;
                 // Symbol is String or Ident variant, extract the string value
                 let sym = &syms[idx];
                 let symbol: &str = match sym {
@@ -295,6 +331,28 @@ mod tests {
         let result_2 = marker_for_style(&list_style("decimal"), 1, &mut Default::default());
         assert_eq!(result_1, Some(Marker::String("1. ".to_string())));
         assert_eq!(result_2, Some(Marker::String("2. ".to_string())));
+    }
+
+    #[test]
+    fn test_marker_before_one() {
+        let marker =
+            |style, index| marker_for_style(&list_style(style), index, &mut Default::default());
+        assert_eq!(
+            marker("decimal", -1),
+            Some(Marker::String("0. ".to_string()))
+        );
+        assert_eq!(
+            marker("lower-alpha", -1),
+            Some(Marker::String("0. ".to_string()))
+        );
+        assert_eq!(
+            marker("cjk-decimal", -3),
+            Some(Marker::String("-2. ".to_string()))
+        );
+        assert_eq!(
+            marker("decimal", isize::MAX),
+            Some(Marker::String(format!("{}. ", isize::MAX)))
+        );
     }
 
     #[test]
