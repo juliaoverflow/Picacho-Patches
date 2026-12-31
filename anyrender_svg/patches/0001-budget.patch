@@ -35,19 +35,22 @@ index 8561ee2..cc74f21 100644
  /// in sequence) into a single [`anyrender::Filter`] graph.
  ///
 diff --git a/src/render.rs b/src/render.rs
-index 523f02a..ea6c4f7 100644
+index 523f02a..bb0d350 100644
 --- a/src/render.rs
 +++ b/src/render.rs
-@@ -6,7 +6,7 @@ use anyrender::{AntiAliasing, MaskMode, PaintScene};
+@@ -6,7 +6,10 @@ use anyrender::{AntiAliasing, MaskMode, PaintScene};
  use kurbo::{Affine, BezPath, Rect};
  use peniko::{BlendMode, Color, Fill};
  use std::sync::Arc;
 -use usvg::{Node, Path};
 +use usvg::{Node, Path, budget};
++
++/// What a layer costs a renderer, beyond its command: in units of `usvg::budget`.
++const LAYER: u64 = 128;
  
  /// `transform` maps the user space of `group`'s children into the scene.
  ///
-@@ -23,6 +23,11 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node, Affine)>
+@@ -23,6 +26,11 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node, Affine)>
      patterns: &mut util::PatternCache,
  ) {
      for node in group.children() {
@@ -59,7 +62,18 @@ index 523f02a..ea6c4f7 100644
          match node {
              usvg::Node::Group(g) => {
                  let alpha = g.opacity().get();
-@@ -95,7 +100,7 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node, Affine)>
+@@ -40,6 +48,10 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node, Affine)>
+                     || !is_fully_opaque
+                     || g.mask().is_some();
+ 
++                if needs_layer && !budget::work(LAYER) {
++                    return;
++                }
++
+                 // The canvas space bounds of the group's layer, when it is clipped by a mask
+                 let mut layer_bounds = None;
+                 let did_push_layer = if let Some((path, fill, path_transform)) = clip_shape {
+@@ -95,7 +107,7 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node, Affine)>
                  // Groups whose filters cannot be expressed as an `anyrender::Filter`
                  // are reported to the error handler and rendered unfiltered.
                  let mut did_push_filter_layer = false;
@@ -68,7 +82,7 @@ index 523f02a..ea6c4f7 100644
                      let converted = filter::to_anyrender_filter(g.filters());
                      match (converted, g.filters_bounding_box()) {
                          (Some(converted), Some(region)) => {
-@@ -138,6 +143,11 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node, Affine)>
+@@ -138,6 +150,11 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node, Affine)>
                  if !path.is_visible() {
                      continue;
                  }
@@ -80,7 +94,7 @@ index 523f02a..ea6c4f7 100644
                  let local_path = util::to_bez_path(path);
  
                  match path.paint_order() {
-@@ -194,6 +204,15 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node, Affine)>
+@@ -194,6 +211,15 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node, Affine)>
                      | usvg::ImageKind::WEBP(_) => {
                          #[cfg(feature = "image")]
                          {
@@ -96,7 +110,7 @@ index 523f02a..ea6c4f7 100644
                              let Ok(decoded_image) = util::decode_raw_raster_image(img.kind())
                              else {
                                  error_handler(scene, node, transform);
-@@ -253,6 +272,9 @@ fn find_clip_shape(
+@@ -253,6 +279,9 @@ fn find_clip_shape(
  ) -> Result<Option<(&usvg::Path, Affine)>, NotSingleShape> {
      let mut shape = None;
      for node in group.children() {
@@ -106,7 +120,17 @@ index 523f02a..ea6c4f7 100644
          let found = match node {
              usvg::Node::Path(path) => path.is_visible().then_some((path.as_ref(), transform)),
              usvg::Node::Group(g) if g.clip_path().is_some() => return Err(NotSingleShape),
-@@ -318,9 +340,12 @@ fn fill_clip_group<S: PaintScene>(
+@@ -294,6 +323,9 @@ fn apply_clip_mask<S: PaintScene>(
+     transform: Affine,
+     bounds: Rect,
+ ) {
++    if !budget::work(LAYER) {
++        return;
++    }
+     scene.push_mask_layer(Fill::NonZero, MaskMode::Alpha, Affine::IDENTITY, &bounds);
+     fill_clip_group(
+         scene,
+@@ -318,9 +350,12 @@ fn fill_clip_group<S: PaintScene>(
      bounds: Rect,
  ) {
      for node in group.children() {
@@ -120,6 +144,16 @@ index 523f02a..ea6c4f7 100644
                      continue;
                  }
                  scene.fill(
+@@ -377,6 +412,9 @@ fn apply_mask<S: PaintScene, F: FnMut(&mut S, &usvg::Node, Affine)>(
+         usvg::MaskType::Alpha => MaskMode::Alpha,
+         usvg::MaskType::Luminance => MaskMode::Luminance,
+     };
++    if !budget::work(LAYER) {
++        return;
++    }
+     // Content outside of the mask's rect is masked out
+     let rect = util::to_rect(mask.rect());
+     scene.push_mask_layer(Fill::NonZero, mode, transform, &rect);
 diff --git a/src/util.rs b/src/util.rs
 index a0ba1cd..7f8ad2f 100644
 --- a/src/util.rs

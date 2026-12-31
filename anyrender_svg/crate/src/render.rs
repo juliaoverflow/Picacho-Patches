@@ -8,6 +8,9 @@ use peniko::{BlendMode, Color, Fill};
 use std::sync::Arc;
 use usvg::{Node, Path, budget};
 
+/// What a layer costs a renderer, beyond its command: in units of `usvg::budget`.
+const LAYER: u64 = 128;
+
 /// `transform` maps the user space of `group`'s children into the scene.
 ///
 /// Transforms are composed from each node's relative transform (like resvg does) rather
@@ -44,6 +47,10 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node, Affine)>
                     || blend_mode != BlendMode::default()
                     || !is_fully_opaque
                     || g.mask().is_some();
+
+                if needs_layer && !budget::work(LAYER) {
+                    return;
+                }
 
                 // The canvas space bounds of the group's layer, when it is clipped by a mask
                 let mut layer_bounds = None;
@@ -316,6 +323,9 @@ fn apply_clip_mask<S: PaintScene>(
     transform: Affine,
     bounds: Rect,
 ) {
+    if !budget::work(LAYER) {
+        return;
+    }
     scene.push_mask_layer(Fill::NonZero, MaskMode::Alpha, Affine::IDENTITY, &bounds);
     fill_clip_group(
         scene,
@@ -402,6 +412,9 @@ fn apply_mask<S: PaintScene, F: FnMut(&mut S, &usvg::Node, Affine)>(
         usvg::MaskType::Alpha => MaskMode::Alpha,
         usvg::MaskType::Luminance => MaskMode::Luminance,
     };
+    if !budget::work(LAYER) {
+        return;
+    }
     // Content outside of the mask's rect is masked out
     let rect = util::to_rect(mask.rect());
     scene.push_mask_layer(Fill::NonZero, mode, transform, &rect);
