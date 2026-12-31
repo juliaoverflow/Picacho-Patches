@@ -10,6 +10,9 @@ use usvg::{Node, Path, budget};
 
 /// What a layer costs a renderer, beyond its command: in units of `usvg::budget`.
 const LAYER: u64 = 128;
+/// A segment of a stroked path: the renderer keeps its outline, several times
+/// what it keeps of a filled one.
+const STROKED_SEGMENT: u64 = 96;
 
 /// `transform` maps the user space of `group`'s children into the scene.
 ///
@@ -155,8 +158,11 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node, Affine)>
                     continue;
                 }
                 // A copy of the path for its fill and one for its stroke.
-                let paints = u64::from(path.fill().is_some()) + u64::from(path.stroke().is_some());
-                if !budget::work((24 + 6 * path.data().len() as u64) * paints) {
+                let fills = u64::from(path.fill().is_some());
+                let strokes = u64::from(path.stroke().is_some());
+                let segments = path.data().len() as u64;
+                let copied = 24 * (fills + strokes) + 6 * segments * fills;
+                if !budget::work(copied + STROKED_SEGMENT * segments * strokes) {
                     return;
                 }
                 let local_path = util::to_bez_path(path);

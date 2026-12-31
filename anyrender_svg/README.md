@@ -26,6 +26,10 @@ Remove when anyrender_svg bounds what one SVG records.
 
 The path that clips a layer and a picture's data are charged too.
 
+### 0003 Stroked segments
+
+A segment of a stroked path costs what the renderer keeps of its outline.
+
 ## Upgrading
 
 ```sh
