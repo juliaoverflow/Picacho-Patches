@@ -248,6 +248,18 @@ Picacho's `display/html/long_text_tests.rs` checks this.
 
 Remove when upstream numbers each item once.
 
+### 0020 Reversed lists
+
+`src/layout/construct.rs`, `src/layout/list.rs`. `<ol reversed>` was read as
+`reversed="true"` alone, so the usual form counted up; and a `start` was taken
+for the last item's number. The attribute now counts by being there, and the
+numbers go down from `start`, or from the number of the list's items. Needs
+0019.
+
+Picacho's `display/html/generated_text_tests.rs` checks this.
+
+Remove when upstream numbers reversed lists as HTML says.
+
 ## Upgrading
 
 ```sh

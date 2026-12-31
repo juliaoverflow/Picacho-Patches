@@ -30,8 +30,11 @@ use crate::{
 };
 
 use super::{
-    damage::ALL_DAMAGE, generated::GeneratedLetters, list::collect_list_item_children,
-    replaced::is_inline_box_element, table::build_table_context,
+    damage::ALL_DAMAGE,
+    generated::GeneratedLetters,
+    list::{collect_list_item_children, items_in},
+    replaced::is_inline_box_element,
+    table::build_table_context,
 };
 
 const DUMMY_NAME: QualName = qual_name!("div", html);
@@ -498,15 +501,23 @@ fn collect_layout_children_with_wrap(
         }
 
         //Only ol tags have start and reversed attributes
-        let (mut index, reversed) = if tag_name == "ol" {
+        let (start, reversed) = if tag_name == "ol" {
             (
-                el.attr_parsed(local_name!("start"))
-                    .map(|start: isize| start.saturating_sub(1))
-                    .unwrap_or(0),
-                el.attr_parsed(local_name!("reversed")).unwrap_or(false),
+                el.attr_parsed::<isize>(local_name!("start")),
+                // Picacho patch: a boolean attribute, there or not.
+                el.has_attr(local_name!("reversed")),
             )
         } else {
-            (0, false)
+            (None, false)
+        };
+        // Picacho patch: a reversed list without a start counts down from
+        // the number of its items.
+        let mut index = match start {
+            Some(start) => start.saturating_sub(1),
+            None if reversed => isize::try_from(items_in(doc, container_node_id))
+                .unwrap_or(isize::MAX)
+                .saturating_sub(1),
+            None => 0,
         };
         collect_list_item_children(
             doc,

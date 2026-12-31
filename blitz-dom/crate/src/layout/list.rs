@@ -42,11 +42,8 @@ pub(super) fn collect_list_item_children(
     reversed: bool,
     node_id: NodeId,
 ) {
-    let mut children = doc.nodes[node_id].children.clone();
-    if reversed {
-        children.reverse();
-    }
-    for child in children.into_iter() {
+    let step = if reversed { -1 } else { 1 };
+    for child in doc.nodes[node_id].children.clone() {
         // What the marker being replaced held is free again.
         if let Some(element_data) = doc.nodes[child].element_data_mut()
             && let Some(old) = element_data.list_item_data.take()
@@ -56,14 +53,15 @@ pub(super) fn collect_list_item_children(
         if let Some(layout) = node_list_item_child(doc, last, child, *index) {
             let node = &mut doc.nodes[child];
             node.element_data_mut().unwrap().list_item_data = Some(Box::new(layout));
-            *index = index.saturating_add(1);
+            *index = index.saturating_add(step);
             // Picacho patch: an item that is a container of its own numbers
             // the items in it afresh, so here they are only counted. Going
             // into each cost levels times items.
             if is_inline_flow(doc, child) {
                 collect_list_item_children(doc, last, index, reversed, child);
             } else {
-                *index = index.saturating_add_unsigned(items_in(doc, child));
+                let within = isize::try_from(items_in(doc, child)).unwrap_or(isize::MAX);
+                *index = index.saturating_add(within.saturating_mul(step));
             }
         }
     }
@@ -95,7 +93,7 @@ fn is_item(doc: &BaseDocument, node_id: NodeId) -> bool {
 
 /// How many items are numbered through `node_id`'s: its own, theirs, and so
 /// on. Each node's is kept while the boxes are built.
-fn items_in(doc: &mut BaseDocument, node_id: NodeId) -> usize {
+pub(super) fn items_in(doc: &mut BaseDocument, node_id: NodeId) -> usize {
     if let Some(&count) = doc.list_item_counts.get(&node_id) {
         return count;
     }
