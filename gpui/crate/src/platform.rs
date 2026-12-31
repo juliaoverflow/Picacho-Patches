@@ -3596,6 +3596,16 @@ pub struct Image {
     pub id: u64,
 }
 
+/// Runs a decoder on a file from anywhere: one that panics ends in an error
+/// like any other. The panic would end the background task, and with it the
+/// thread that awaits its result.
+pub(crate) fn contain_decoder_panic<T, E: From<anyhow::Error>>(
+    decode: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("the image decoder panicked").into()))
+}
+
 pub(crate) fn decode_static_image(
     bytes: &[u8],
     format: image::ImageFormat,
@@ -3638,8 +3648,11 @@ fn decode_animated_frames<'a>(
                 }
                 frames.push(frame);
             }
+            // A decoder may give the same error each time it is asked, without
+            // end. What came before is shown.
             Err(err) => {
-                log::debug!("Skipping {format_name} frame due to decode error: {err}");
+                log::debug!("{format_name} stops at a frame that can't be decoded: {err}");
+                break;
             }
         }
     }
@@ -3756,6 +3769,10 @@ impl Image {
 
     /// Convert the clipboard image to an `ImageData` object.
     pub fn to_image_data(&self, svg_renderer: SvgRenderer) -> Result<Arc<RenderImage>> {
+        contain_decoder_panic(|| self.decode(svg_renderer))
+    }
+
+    fn decode(&self, svg_renderer: SvgRenderer) -> Result<Arc<RenderImage>> {
         let frames = match self.format {
             ImageFormat::Gif => decode_gif_image(&self.bytes)?,
             ImageFormat::Png => decode_static_image(&self.bytes, image::ImageFormat::Png)?,

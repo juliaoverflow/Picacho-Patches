@@ -235,3 +235,20 @@ scripts/vendor.sh rebuild gpui <version>
 
 Keep it in step with `gpui_renderer_wgpu` and `gpui_platform_windows`, then update the version above and in
 Picacho's `Cargo.toml`.
+
+### 0011 Decoders that fail
+
+A picture from anywhere reaches `image`'s decoders and the SVG renderer on a
+background thread. A panic there ended the task, and then the window's
+thread, which awaits it.
+
+`src/platform.rs`: `contain_decoder_panic` turns it into an error like any
+other; `Image::to_image_data` runs in it, and so does `ImageAssetLoader`
+(`src/elements/img.rs`). Without unwinding (`panic = "abort"`) it changes
+nothing.
+
+An animation also stops at its first frame that can't be decoded and shows
+those before it, as browsers do, instead of asking for the next one: a
+decoder may give the same error without end.
+
+Remove when upstream does both.
