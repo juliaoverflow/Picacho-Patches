@@ -1,0 +1,13 @@
+Clipping a curve doesn't panic where its cut falls on an end
+
+diff --git a/src/edge_clipper.rs b/src/edge_clipper.rs
+index 09e5be2..dd5aea7 100644
+--- a/src/edge_clipper.rs
++++ b/src/edge_clipper.rs
+@@ -565,5 +565,5 @@ fn mono_cubic_closest_t(src: &[f32; 4], mut x: f32) -> NormalizedF32Exclusive {
+         }
+     }
+ 
+-    NormalizedF32Exclusive::new(best_t).unwrap()
++    NormalizedF32Exclusive::new_bounded(best_t)
+ }

@@ -1,0 +1,93 @@
+Curves and sizes that took more than their price, and two panics
+
+diff --git a/src/budget.rs b/src/budget.rs
+index 80f2ac8..ae1c908 100644
+--- a/src/budget.rs
++++ b/src/budget.rs
+@@ -193,6 +193,12 @@ pub const MOST_PIECES: u64 = 1 << 18;
+ /// its tolerance any more, and it cuts a curve into pieces without end.
+ const LONGEST_CURVE: f64 = (1 << 20) as f64;
+ 
++/// How far from the origin of its path, in pixels, a point can still be told
++/// from its neighbours as finely as the stroker asks.
++const FARTHEST: f64 = (1 << 19) as f64;
++/// The most pieces one curve farther than that was seen cut into, about.
++const MOST_FAR_PIECES: u64 = 1 << 14;
++
+ /// Into how many pieces stroking or dashing `path`, `width` wide and drawn
+ /// with `transform`, cuts its curves, beyond the few a curve of an ordinary
+ /// size makes. They grow with the square root of the size on the canvas,
+@@ -213,7 +219,18 @@ pub fn curve_pieces(path: &tiny_skia_path::Path, width: f32, transform: tiny_ski
+             return u64::MAX;
+         }
+         // A cast of what isn't a number is zero.
+-        ((length * scale).sqrt() as u64).saturating_sub(8)
++        let fitting = ((length * scale).sqrt() as u64).saturating_sub(8);
++        // Far from the origin the steps of an `f32` are wider than the
++        // tolerance, and the curve is cut down to them.
++        let far = points
++            .iter()
++            .map(|p| f64::from(p.x.abs().max(p.y.abs())))
++            .fold(f64::from(width), f64::max);
++        if far * scale > FARTHEST {
++            fitting.max(((length / (far * f64::from(f32::EPSILON))) as u64).min(MOST_FAR_PIECES))
++        } else {
++            fitting
++        }
+     };
+     let mut total: u64 = 0;
+     let mut last = tiny_skia_path::Point::zero();
+diff --git a/src/parser/image.rs b/src/parser/image.rs
+index 546e0b2..df02ed4 100644
+--- a/src/parser/image.rs
++++ b/src/parser/image.rs
+@@ -385,10 +385,15 @@ fn fit_view_box(size: Size, rect: NonZeroRect, aspect: AspectRatio) -> Size {
+     let s = rect.size();
+ 
+     if aspect.align == svgtypes::Align::None {
+-        s
+-    } else if aspect.slice {
+-        size.expand_to(s)
+-    } else {
+-        size.scale_to(s)
++        return s;
+     }
++    // As `Size::expand_to` and `Size::scale_to`, which panic on a side that overflows.
++    let width = s.height() * size.width() / size.height();
++    let by_width = if aspect.slice { width <= s.width() } else { width >= s.width() };
++    let fitted = if by_width {
++        Size::from_wh(s.width(), s.width() * size.height() / size.width())
++    } else {
++        Size::from_wh(width, s.height())
++    };
++    fitted.unwrap_or(s)
+ }
+diff --git a/src/parser/shapes.rs b/src/parser/shapes.rs
+index 4d0af4b..ed8b887 100644
+--- a/src/parser/shapes.rs
++++ b/src/parser/shapes.rs
+@@ -148,7 +148,8 @@ pub(crate) fn measuring(curve: &kurbo::CubicBez, accuracy: f64) -> Option<f64> {
+     let polygon = (curve.p1 - curve.p0).hypot()
+         + (curve.p2 - curve.p1).hypot()
+         + (curve.p3 - curve.p2).hypot();
+-    Some(accuracy.max(polygon * 1e-6))
++    // Never zero, which a curve without length can't meet either.
++    Some(accuracy.max(polygon * 1e-6).max(f64::MIN_POSITIVE))
+ }
+ 
+ fn convert_rect(node: SvgNode, state: &converter::State) -> Option<Arc<Path>> {
+diff --git a/src/text/layout.rs b/src/text/layout.rs
+index c81d455..f6eb093 100644
+--- a/src/text/layout.rs
++++ b/src/text/layout.rs
+@@ -1016,7 +1016,9 @@ fn process_chunk(
+                 // If the new font represents the same cluster with fewer glyphs
+                 // then remove remaining glyphs.
+                 for _ in 1..new_glyph.cluster_len {
+-                    glyphs.remove(idx + 1);
++                    if idx + 1 < glyphs.len() {
++                        glyphs.remove(idx + 1);
++                    }
+                 }
+             } else if prev_cluster_len > new_glyph.cluster_len {
+                 // If the new font represents the same cluster with more glyphs

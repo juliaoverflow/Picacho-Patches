@@ -565,5 +565,5 @@ fn mono_cubic_closest_t(src: &[f32; 4], mut x: f32) -> NormalizedF32Exclusive {
         }
     }
 
-    NormalizedF32Exclusive::new(best_t).unwrap()
+    NormalizedF32Exclusive::new_bounded(best_t)
 }

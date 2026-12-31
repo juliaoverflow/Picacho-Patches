@@ -193,6 +193,12 @@ pub const MOST_PIECES: u64 = 1 << 18;
 /// its tolerance any more, and it cuts a curve into pieces without end.
 const LONGEST_CURVE: f64 = (1 << 20) as f64;
 
+/// How far from the origin of its path, in pixels, a point can still be told
+/// from its neighbours as finely as the stroker asks.
+const FARTHEST: f64 = (1 << 19) as f64;
+/// The most pieces one curve farther than that was seen cut into, about.
+const MOST_FAR_PIECES: u64 = 1 << 14;
+
 /// Into how many pieces stroking or dashing `path`, `width` wide and drawn
 /// with `transform`, cuts its curves, beyond the few a curve of an ordinary
 /// size makes. They grow with the square root of the size on the canvas,
@@ -213,7 +219,18 @@ pub fn curve_pieces(path: &tiny_skia_path::Path, width: f32, transform: tiny_ski
             return u64::MAX;
         }
         // A cast of what isn't a number is zero.
-        ((length * scale).sqrt() as u64).saturating_sub(8)
+        let fitting = ((length * scale).sqrt() as u64).saturating_sub(8);
+        // Far from the origin the steps of an `f32` are wider than the
+        // tolerance, and the curve is cut down to them.
+        let far = points
+            .iter()
+            .map(|p| f64::from(p.x.abs().max(p.y.abs())))
+            .fold(f64::from(width), f64::max);
+        if far * scale > FARTHEST {
+            fitting.max(((length / (far * f64::from(f32::EPSILON))) as u64).min(MOST_FAR_PIECES))
+        } else {
+            fitting
+        }
     };
     let mut total: u64 = 0;
     let mut last = tiny_skia_path::Point::zero();

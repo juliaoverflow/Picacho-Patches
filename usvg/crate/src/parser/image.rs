@@ -385,10 +385,15 @@ fn fit_view_box(size: Size, rect: NonZeroRect, aspect: AspectRatio) -> Size {
     let s = rect.size();
 
     if aspect.align == svgtypes::Align::None {
-        s
-    } else if aspect.slice {
-        size.expand_to(s)
-    } else {
-        size.scale_to(s)
+        return s;
     }
+    // As `Size::expand_to` and `Size::scale_to`, which panic on a side that overflows.
+    let width = s.height() * size.width() / size.height();
+    let by_width = if aspect.slice { width <= s.width() } else { width >= s.width() };
+    let fitted = if by_width {
+        Size::from_wh(s.width(), s.width() * size.height() / size.width())
+    } else {
+        Size::from_wh(width, s.height())
+    };
+    fitted.unwrap_or(s)
 }

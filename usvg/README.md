@@ -71,6 +71,14 @@ pieces stroking a path cuts it.
 - The faces of one file of fonts share one copy of it.
 - A debug assertion on a text decoration without letters is gone.
 
+### 0005 Far and empty curves, and two panics
+
+- Measuring a curve without length ends at once.
+- A curve far from the origin of its path is counted by the pieces the
+  stroker's `f32` cuts it into.
+- A picture's box too large to fit its ratio into is kept, not a panic.
+- Fewer letters from a second font at the end of a text don't panic.
+
 ## Upgrading
 
 ```sh

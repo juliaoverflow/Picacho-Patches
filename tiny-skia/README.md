@@ -30,6 +30,12 @@ Remove when tiny-skia does both.
 
 Remove when tiny-skia does these.
 
+### 0003 Clipping a curve
+
+- A curve cut at one of its ends is clipped, not a panic.
+
+Remove when tiny-skia does this.
+
 ## Upgrading
 
 ```sh

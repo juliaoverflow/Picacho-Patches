@@ -148,7 +148,8 @@ pub(crate) fn measuring(curve: &kurbo::CubicBez, accuracy: f64) -> Option<f64> {
     let polygon = (curve.p1 - curve.p0).hypot()
         + (curve.p2 - curve.p1).hypot()
         + (curve.p3 - curve.p2).hypot();
-    Some(accuracy.max(polygon * 1e-6))
+    // Never zero, which a curve without length can't meet either.
+    Some(accuracy.max(polygon * 1e-6).max(f64::MIN_POSITIVE))
 }
 
 fn convert_rect(node: SvgNode, state: &converter::State) -> Option<Arc<Path>> {
