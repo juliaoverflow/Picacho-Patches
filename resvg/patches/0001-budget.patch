@@ -1,0 +1,461 @@
+Drawing is charged to the usvg budget entered
+
+diff --git a/src/clip.rs b/src/clip.rs
+index 1c50ae6..69cb6b9 100644
+--- a/src/clip.rs
++++ b/src/clip.rs
+@@ -8,6 +8,21 @@ pub fn apply(
+     transform: tiny_skia::Transform,
+     pixmap: &mut tiny_skia::Pixmap,
+ ) {
++    // The clip's canvas and the mask made of it. A clip that isn't paid for
++    // leaves the render incomplete, which the budget says.
++    let Some(_held) = usvg::budget::pixmap(pixmap.width(), pixmap.height()) else {
++        return;
++    };
++    let Some(_mask_held) = usvg::budget::pixmap(pixmap.width(), pixmap.height()) else {
++        return;
++    };
++
++    // Filled, turned into a mask, inverted and applied.
++    let area = u64::from(pixmap.width()) * u64::from(pixmap.height());
++    if !usvg::budget::pixels(area.saturating_mul(8)) {
++        return;
++    }
++
+     let mut clip_pixmap = tiny_skia::Pixmap::new(pixmap.width(), pixmap.height()).unwrap();
+     clip_pixmap.fill(tiny_skia::Color::BLACK);
+ 
+@@ -34,6 +49,10 @@ fn draw_children(
+     pixmap: &mut tiny_skia::PixmapMut,
+ ) {
+     for child in parent.children() {
++        if !usvg::budget::work(1) {
++            return;
++        }
++
+         match child {
+             usvg::Node::Path(path) => {
+                 if !path.is_visible() {
+@@ -74,6 +93,7 @@ fn clip_group(
+     transform: tiny_skia::Transform,
+     pixmap: &mut tiny_skia::PixmapMut,
+ ) -> Option<()> {
++    let _held = usvg::budget::pixmap(pixmap.width(), pixmap.height())?;
+     let mut clip_pixmap = tiny_skia::Pixmap::new(pixmap.width(), pixmap.height()).unwrap();
+ 
+     draw_children(
+diff --git b/src/cost.rs b/src/cost.rs
+new file mode 100644
+index 0000000..fe39260
+--- /dev/null
++++ b/src/cost.rs
+@@ -0,0 +1,190 @@
++// SPDX-License-Identifier: Apache-2.0 OR MIT
++
++//! What drawing costs, charged to the entered `usvg::budget::Budget` before it
++//! is done. Without a budget these cost a test and do nothing.
++//!
++//! The unit is a pixel filled with a plain color; other work is weighted
++//! against it.
++
++use usvg::budget;
++
++/// The pixels of `bounds`, drawn with `transform`, that lie on a canvas of
++/// `width` by `height`, after `outset` more on each side.
++fn covered(
++    bounds: tiny_skia::Rect,
++    transform: tiny_skia::Transform,
++    outset: f32,
++    width: u32,
++    height: u32,
++) -> u64 {
++    let Some(rect) = bounds.transform(transform) else {
++        // Not known where it lands: all of the canvas.
++        return u64::from(width) * u64::from(height);
++    };
++    let side = |low: f32, high: f32, most: u32| {
++        let low = (low - outset).clamp(0.0, most as f32);
++        let high = (high + outset).clamp(0.0, most as f32);
++        // A line has no height of its own and still covers a row.
++        ((high - low).ceil() as u64 + 1).min(u64::from(most))
++    };
++    // Each row costs its setting up, however narrow.
++    side(rect.left(), rect.right(), width).max(16) * side(rect.top(), rect.bottom(), height)
++}
++
++/// The lengths of a path's control polygons on the canvas, and in its own
++/// units: no curve is longer than its polygon. A segment counts for no more
++/// than the canvas is wide and high on the canvas.
++fn lengths(
++    path: &tiny_skia::Path,
++    transform: tiny_skia::Transform,
++    width: u32,
++    height: u32,
++) -> (f64, f64) {
++    use tiny_skia::PathSegment;
++
++    let most = f64::from(width) + f64::from(height);
++    let (mut shown, mut own) = (0.0, 0.0);
++    let mut last = tiny_skia::Point::zero();
++    let mut start = last;
++    let mut step = |from: tiny_skia::Point, to: tiny_skia::Point| {
++        let dx = f64::from(to.x) - f64::from(from.x);
++        let dy = f64::from(to.y) - f64::from(from.y);
++        own += dx.hypot(dy);
++        let x = dx * f64::from(transform.sx) + dy * f64::from(transform.kx);
++        let y = dx * f64::from(transform.ky) + dy * f64::from(transform.sy);
++        let length = x.hypot(y);
++        shown += if length < most { length } else { most };
++    };
++    for segment in path.segments() {
++        match segment {
++            PathSegment::MoveTo(p) => {
++                start = p;
++                last = p;
++            }
++            PathSegment::LineTo(p) => {
++                step(last, p);
++                last = p;
++            }
++            PathSegment::QuadTo(a, p) => {
++                step(last, a);
++                step(a, p);
++                last = p;
++            }
++            PathSegment::CubicTo(a, b, p) => {
++                step(last, a);
++                step(a, b);
++                step(b, p);
++                last = p;
++            }
++            PathSegment::Close => {
++                step(last, start);
++                last = start;
++            }
++        }
++    }
++    (shown, own)
++}
++
++fn paint_weight(paint: &usvg::Paint) -> u64 {
++    match paint {
++        usvg::Paint::Color(_) => 1,
++        usvg::Paint::LinearGradient(g) => 8 + g.stops().len() as u64 / 64,
++        usvg::Paint::RadialGradient(g) => 10 + g.stops().len() as u64 / 64,
++        usvg::Paint::Pattern(_) => 8,
++    }
++}
++
++/// Charges a fill: the pixels of its box, and its edges.
++pub(crate) fn fill(
++    path: &usvg::Path,
++    paint: &usvg::Paint,
++    transform: tiny_skia::Transform,
++    width: u32,
++    height: u32,
++) -> bool {
++    if !budget::active() {
++        return true;
++    }
++    let data = path.data();
++    if !budget::work(1 + data.len() as u64 / 4) {
++        return false;
++    }
++    let area = covered(data.bounds(), transform, 1.0, width, height);
++    let (shown, _) = lengths(data, transform, width, height);
++    budget::pixels(
++        (area * paint_weight(paint))
++            .saturating_add(32 * data.len() as u64)
++            .saturating_add(16 * shown as u64),
++    )
++}
++
++/// Charges a stroke: the pixels of its box, its edges and its dashes.
++pub(crate) fn stroke(
++    path: &usvg::Path,
++    stroke: &usvg::Stroke,
++    transform: tiny_skia::Transform,
++    width: u32,
++    height: u32,
++) -> bool {
++    if !budget::active() {
++        return true;
++    }
++    let data = path.data();
++    if !budget::work(1 + data.len() as u64 / 2) {
++        return false;
++    }
++    let (sx, sy) = transform.get_scale();
++    // How far joins and caps reach past the path.
++    let reach = stroke.width().get() / 2.0 * stroke.miterlimit().get().max(1.5);
++    let outset = 1.0 + reach * sx.abs().max(sy.abs());
++    let area = covered(data.bounds(), transform, outset, width, height);
++    let (shown, own) = lengths(data, transform, width, height);
++    let dashes = stroke.dasharray().map_or(0.0, |dashes| {
++        let period: f64 = dashes.iter().map(|d| f64::from(*d)).sum();
++        own / period * dashes.len() as f64 / 2.0
++    });
++    budget::pixels(
++        (area * paint_weight(stroke.paint()))
++            .saturating_add(64 * data.len() as u64)
++            .saturating_add(16 * shown as u64)
++            .saturating_add((dashes.min(1e18) as u64).saturating_mul(128)),
++    )
++}
++
++/// Charges drawing something of `bounds` over the canvas, `weight` a pixel.
++pub(crate) fn draw(
++    bounds: tiny_skia::Rect,
++    transform: tiny_skia::Transform,
++    weight: u64,
++    width: u32,
++    height: u32,
++) -> bool {
++    !budget::active()
++        || budget::pixels(covered(bounds, transform, 1.0, width, height).saturating_mul(weight))
++}
++
++/// Charges a filter's steps on `pixels` pixels, each by what its kernel does
++/// for a pixel.
++pub(crate) fn filter(filter: &usvg::filter::Filter, pixels: u64) -> bool {
++    use usvg::filtra_types::Primitive;
++
++    if !budget::active() {
++        return true;
++    }
++    let mut each: u64 = 4;
++    for node in filter.nodes() {
++        let weight = match &node.primitive {
++            Primitive::ConvolveMatrix(c) => 4 + 2 * c.kernel.len() as u64,
++            Primitive::Merge(_) => 2 + 2 * node.inputs.len() as u64,
++            Primitive::Turbulence(t) => 16 * u64::from(t.num_octaves.clamp(1, 9) as u32),
++            Primitive::GaussianBlur(_) | Primitive::Morphology(_) => 16,
++            Primitive::DropShadow(_) => 24,
++            Primitive::DiffuseLighting(_) | Primitive::SpecularLighting(_) => 16,
++            Primitive::DisplacementMap(_) => 8,
++            _ => 4,
++        };
++        // A step may also convert between color spaces.
++        each = each.saturating_add(weight + 2);
++    }
++    budget::work(filter.nodes().len() as u64) && budget::pixels(pixels.saturating_mul(each))
++}
+diff --git a/src/filter.rs b/src/filter.rs
+index 686c699..d4c657e 100644
+--- a/src/filter.rs
++++ b/src/filter.rs
+@@ -13,6 +13,22 @@ pub fn apply(
+     let transform = filtra::Transform::new(sx, sy, ts.tx, ts.ty);
+ 
+     let (width, height) = (source.width(), source.height());
++    let area = u64::from(width) * u64::from(height);
++    if !crate::cost::filter(filter, area) {
++        return;
++    }
++    // The images between its steps.
++    let _held = if usvg::budget::active() {
++        let plan = filtra::Plan::new(filter, transform, width, height);
++        let rows = plan.buffer_count() as u64 * u64::from(height);
++        let rows = u32::try_from(rows).unwrap_or(u32::MAX);
++        let Some(held) = usvg::budget::pixmap(width, rows) else {
++            return;
++        };
++        Some(held)
++    } else {
++        None
++    };
+     let pixmap = cpu::PixmapMut::from_data(source.data_mut(), width, height);
+     let mut pool = cpu::BufferPool::new(0);
+     filtra::apply(
+diff --git a/src/image.rs b/src/image.rs
+index 8058e7b..53f0503 100644
+--- a/src/image.rs
++++ b/src/image.rs
+@@ -10,6 +10,20 @@ pub fn render(
+         return;
+     }
+ 
++    if !matches!(image.kind(), usvg::ImageKind::SVG(_)) && usvg::budget::active() {
++        // Decoded anew each time it is drawn, then sampled over its box.
++        let size = image.size();
++        let pixels = (size.width() as u64).saturating_mul(size.height() as u64);
++        let rect = size.to_rect(0.0, 0.0);
++        let (width, height) = (pixmap.width(), pixmap.height());
++        if !usvg::budget::pictures(pixels)
++            || !usvg::budget::pixels(pixels.saturating_mul(4))
++            || rect.is_some_and(|rect| !crate::cost::draw(rect, transform, 12, width, height))
++        {
++            return;
++        }
++    }
++
+     render_inner(image.kind(), transform, image.rendering_mode(), pixmap);
+ }
+ 
+@@ -39,6 +53,12 @@ fn render_vector(
+     transform: tiny_skia::Transform,
+     pixmap: &mut tiny_skia::PixmapMut,
+ ) -> Option<()> {
++    // A canvas as large as the target, whatever the picture covers, laid on it.
++    let _held = usvg::budget::pixmap(pixmap.width(), pixmap.height())?;
++    let area = u64::from(pixmap.width()) * u64::from(pixmap.height());
++    if !usvg::budget::pixels(area.saturating_mul(3)) {
++        return None;
++    }
+     let mut sub_pixmap = tiny_skia::Pixmap::new(pixmap.width(), pixmap.height()).unwrap();
+     crate::render(tree, transform, &mut sub_pixmap.as_mut());
+     pixmap.draw_pixmap(
+diff --git a/src/lib.rs b/src/lib.rs
+index eb99b64..0d90667 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -18,6 +18,7 @@ pub use tiny_skia;
+ pub use usvg;
+ 
+ mod clip;
++mod cost;
+ mod filter;
+ mod geom;
+ mod image;
+diff --git a/src/mask.rs b/src/mask.rs
+index d540073..43596d8 100644
+--- a/src/mask.rs
++++ b/src/mask.rs
+@@ -16,6 +16,18 @@ pub fn apply(
+         return;
+     }
+ 
++    // The mask's canvas, the mask of its rect and the mask made of the canvas.
++    let held = [(); 3].map(|()| usvg::budget::pixmap(pixmap.width(), pixmap.height()));
++    if held.iter().any(Option::is_none) {
++        return;
++    }
++
++    // Converted, turned into a mask and applied, pixel by pixel.
++    let area = u64::from(pixmap.width()) * u64::from(pixmap.height());
++    if !usvg::budget::pixels(area.saturating_mul(10)) {
++        return;
++    }
++
+     let mut mask_pixmap = tiny_skia::Pixmap::new(pixmap.width(), pixmap.height()).unwrap();
+ 
+     {
+diff --git a/src/path.rs b/src/path.rs
+index 327f1f5..7eead75 100644
+--- a/src/path.rs
++++ b/src/path.rs
+@@ -42,7 +42,13 @@ pub fn fill_path(
+         usvg::FillRule::EvenOdd => tiny_skia::FillRule::EvenOdd,
+     };
+ 
++    let (width, height) = (pixmap.width(), pixmap.height());
++    if !crate::cost::fill(path, fill.paint(), transform, width, height) {
++        return None;
++    }
++
+     let pattern_pixmap;
++    let _pattern_held;
+     let mut paint = tiny_skia::Paint::default();
+     match fill.paint() {
+         usvg::Paint::Color(c) => {
+@@ -55,8 +61,9 @@ pub fn fill_path(
+             paint.shader = convert_radial_gradient(rg, fill.opacity())?;
+         }
+         usvg::Paint::Pattern(pattern) => {
+-            let (patt_pix, patt_ts) = render_pattern_pixmap(pattern, ctx, transform)?;
++            let (patt_pix, patt_ts, held) = render_pattern_pixmap(pattern, ctx, transform)?;
+ 
++            _pattern_held = held;
+             pattern_pixmap = patt_pix;
+             paint.shader = tiny_skia::Pattern::new(
+                 pattern_pixmap.as_ref(),
+@@ -82,7 +89,13 @@ fn stroke_path(
+     pixmap: &mut tiny_skia::PixmapMut,
+ ) -> Option<()> {
+     let stroke = path.stroke()?;
++    let (width, height) = (pixmap.width(), pixmap.height());
++    if !crate::cost::stroke(path, stroke, transform, width, height) {
++        return None;
++    }
++
+     let pattern_pixmap;
++    let _pattern_held;
+     let mut paint = tiny_skia::Paint::default();
+     match stroke.paint() {
+         usvg::Paint::Color(c) => {
+@@ -95,8 +108,9 @@ fn stroke_path(
+             paint.shader = convert_radial_gradient(rg, stroke.opacity())?;
+         }
+         usvg::Paint::Pattern(pattern) => {
+-            let (patt_pix, patt_ts) = render_pattern_pixmap(pattern, ctx, transform)?;
++            let (patt_pix, patt_ts, held) = render_pattern_pixmap(pattern, ctx, transform)?;
+ 
++            _pattern_held = held;
+             pattern_pixmap = patt_pix;
+             paint.shader = tiny_skia::Pattern::new(
+                 pattern_pixmap.as_ref(),
+@@ -260,7 +274,7 @@ fn render_pattern_pixmap(
+     pattern: &usvg::Pattern,
+     ctx: &Context,
+     transform: tiny_skia::Transform,
+-) -> Option<(tiny_skia::Pixmap, tiny_skia::Transform)> {
++) -> Option<(tiny_skia::Pixmap, tiny_skia::Transform, usvg::budget::Held)> {
+     let (sx, sy) = {
+         let ts2 = transform.pre_concat(pattern.transform());
+         ts2.get_scale()
+@@ -271,6 +285,7 @@ fn render_pattern_pixmap(
+         (rect.width() * sx).round() as u32,
+         (rect.height() * sy).round() as u32,
+     )?;
++    let held = usvg::budget::pixmap(img_size.width(), img_size.height())?;
+     let mut pixmap = tiny_skia::Pixmap::new(img_size.width(), img_size.height())?;
+ 
+     let sx = img_size.width() as f32 / rect.width();
+@@ -287,5 +302,5 @@ fn render_pattern_pixmap(
+     ts = ts.pre_translate(rect.x(), rect.y());
+     ts = ts.pre_scale(1.0 / sx, 1.0 / sy);
+ 
+-    Some((pixmap, ts))
++    Some((pixmap, ts, held))
+ }
+diff --git a/src/render.rs b/src/render.rs
+index df68e4c..fb28e70 100644
+--- a/src/render.rs
++++ b/src/render.rs
+@@ -26,6 +26,10 @@ pub fn render_node(
+     transform: tiny_skia::Transform,
+     pixmap: &mut tiny_skia::PixmapMut,
+ ) {
++    if !usvg::budget::work(1) {
++        return;
++    }
++
+     match node {
+         usvg::Node::Group(group) => {
+             render_group(group, ctx, transform, pixmap);
+@@ -95,6 +99,16 @@ fn render_group(
+         anti_alias: true,
+         ..tiny_skia::Paint::default()
+     };
++    // Laid on the target: its pixels once more.
++    let weight = if group.blend_mode() == usvg::BlendMode::Normal {
++        10
++    } else {
++        24
++    };
++    if !crate::cost::draw(ibbox.to_rect(), rest, weight, pixmap.width(), pixmap.height()) {
++        return None;
++    }
++
+     let path = tiny_skia::PathBuilder::from_rect(ibbox.to_rect());
+     pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, rest, None);
+ 
+@@ -157,6 +171,7 @@ fn render_layer(
+         needed_bbox: tiny_skia::IntRect::from_xywh(0, 0, ibbox.width(), ibbox.height())?,
+     };
+ 
++    let _held = usvg::budget::pixmap(ibbox.width(), ibbox.height())?;
+     let mut sub_pixmap = tiny_skia::Pixmap::new(ibbox.width(), ibbox.height())
+         .log_none(|| log::warn!("Failed to allocate a group layer for: {:?}.", ibbox))?;
+ 
