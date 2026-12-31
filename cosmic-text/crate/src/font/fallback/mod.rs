@@ -6,6 +6,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::{mem, ops::Range};
 use fontdb::Family;
+use unicode_normalization::UnicodeNormalization;
 use unicode_script::Script;
 
 use crate::{BuildHasher, Font, FontMatchKey, FontSystem, HashMap, HashSet, ShapeBuffer};
@@ -245,24 +246,32 @@ impl<'a> FontFallbackIter<'a> {
             {
                 continue;
             }
-            // A cluster is only taken from a face that has all of it, so only
-            // those are asked for. What draws nothing needn't be in it.
-            let mut whole: Option<Vec<fontdb::ID>> = None;
-            for c in cluster.chars().filter(|&c| draws(c)) {
-                let Some(found) = self.faces_for(c) else {
-                    // Not read yet: the preset families only.
-                    self.useful = Some(HashSet::default());
-                    return true;
-                };
-                match &mut whole {
-                    None => whole = Some(found),
-                    Some(whole) => keep_shared(whole, &found),
+            // The shaper also draws a letter and its marks, or a syllable's
+            // letters, from a face that has only the composed character.
+            let composed: String = cluster.nfc().collect();
+            for form in [Some(cluster), (composed != cluster).then_some(&composed)]
+                .into_iter()
+                .flatten()
+            {
+                // A cluster is only taken from a face that has all of it, so
+                // only those are asked for. What draws nothing needn't be in it.
+                let mut whole: Option<Vec<fontdb::ID>> = None;
+                for c in form.chars().filter(|&c| draws(c)) {
+                    let Some(found) = self.faces_for(c) else {
+                        // Not read yet: the preset families only.
+                        self.useful = Some(HashSet::default());
+                        return true;
+                    };
+                    match &mut whole {
+                        None => whole = Some(found),
+                        Some(whole) => keep_shared(whole, &found),
+                    }
+                    if whole.as_ref().is_some_and(Vec::is_empty) {
+                        break;
+                    }
                 }
-                if whole.as_ref().is_some_and(Vec::is_empty) {
-                    break;
-                }
+                faces.extend(whole.unwrap_or_default());
             }
-            faces.extend(whole.unwrap_or_default());
         }
         let any = !faces.is_empty();
         self.useful = Some(faces);

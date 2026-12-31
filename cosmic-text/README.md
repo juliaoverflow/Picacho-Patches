@@ -75,3 +75,20 @@ Not yet offered upstream.
 
 The release's `.gitattributes` keeps its test pictures and fonts in Git LFS.
 Here they are ordinary files, byte for byte.
+
+### 0006 Text in separate letters finds fonts with whole characters
+
+0002 asked only faces that have each character of a cluster, or the parts of
+one. The shaper also goes the other way: it draws 한 from ᄒ + ᅡ + ᆫ, and が
+from か + U+3099, with a face that has only the whole character. Fonts such as
+Nanum Gothic and IBM Plex Sans KR have the syllables and none of the letters,
+so Korean text as macOS writes file names became boxes. The cluster's
+composed form (NFC) is now asked for too.
+
+Tests in `tests/missing_characters.rs`, with `fonts/ComposedCJK.otf`: a few
+glyphs of Noto Sans CJK (OFL, `fonts/ComposedCJK-LICENSE`), without the
+letters they are of.
+
+`cargo test -q --test missing_characters`.
+
+Not yet offered upstream.

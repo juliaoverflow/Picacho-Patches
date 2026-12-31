@@ -22,6 +22,8 @@ const FIRA: &str = "fonts/FiraMono-Medium.ttf";
 const ARABIC: &str = "fonts/NotoSansArabic.ttf";
 const HEBREW: &str = "fonts/NotoSansHebrew.ttf";
 const INTER: &str = "fonts/Inter-Regular.ttf";
+/// Hangul syllables and kana whole, none of the letters and marks they are of.
+const COMPOSED: &str = "fonts/ComposedCJK.otf";
 
 /// A private use character none of the fonts here has.
 const NOWHERE: char = '\u{10fffd}';
@@ -85,6 +87,33 @@ fn a_cluster_no_face_has_all_of_tries_no_other_face() {
     let mut font_system = font_system(&[INTER, FIRA, ARABIC, HEBREW]);
     // Hebrew letters with an Arabic vowel sign.
     let glyphs = shape(&mut font_system, "\u{5d0}\u{64e} \u{5d1}\u{64e}");
+    assert!(glyphs.iter().any(|g| g.2 == 0));
+    assert_eq!(tried(&font_system), 1);
+}
+
+#[test]
+fn text_in_separate_letters_is_drawn_from_whole_characters() {
+    let mut font_system = font_system(&[INTER, COMPOSED]);
+    // 한국어 and が, in letters and marks as macOS writes file names.
+    let text = "\u{1112}\u{1161}\u{11ab}\u{1100}\u{116e}\u{11a8}\u{110b}\u{1165} \u{304b}\u{3099}";
+    let glyphs = shape(&mut font_system, text);
+    assert_eq!(glyphs.len(), 5);
+    for (start, face, id) in glyphs {
+        assert_ne!(id, 0, "at {start}");
+        if text[start..].chars().next() != Some(' ') {
+            assert_eq!(family(&font_system, face), "Composed CJK Test");
+        }
+    }
+}
+
+#[test]
+fn separate_letters_no_face_has_try_no_other_face() {
+    let mut font_system = font_system(&[INTER, COMPOSED, HEBREW]);
+    // 뷁 in letters, and き with a voicing mark: neither is in any font here.
+    let glyphs = shape(
+        &mut font_system,
+        "\u{1107}\u{1170}\u{11b0} \u{304d}\u{3099}",
+    );
     assert!(glyphs.iter().any(|g| g.2 == 0));
     assert_eq!(tried(&font_system), 1);
 }

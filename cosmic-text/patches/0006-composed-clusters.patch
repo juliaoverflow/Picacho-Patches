@@ -1,0 +1,277 @@
+Faces with the composed character are asked for a cluster too
+
+diff --git b/fonts/ComposedCJK-LICENSE b/fonts/ComposedCJK-LICENSE
+new file mode 100644
+index 0000000..15288f0
+--- /dev/null
++++ b/fonts/ComposedCJK-LICENSE
+@@ -0,0 +1,93 @@
++Copyright 2014-2021 Adobe (http://www.adobe.com/). ComposedCJK.otf is a few glyphs of Noto Sans CJK.
++
++This Font Software is licensed under the SIL Open Font License, Version 1.1.
++This license is copied below, and is also available with a FAQ at:
++http://scripts.sil.org/OFL
++
++
++-----------------------------------------------------------
++SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007
++-----------------------------------------------------------
++
++PREAMBLE
++The goals of the Open Font License (OFL) are to stimulate worldwide
++development of collaborative font projects, to support the font creation
++efforts of academic and linguistic communities, and to provide a free and
++open framework in which fonts may be shared and improved in partnership
++with others.
++
++The OFL allows the licensed fonts to be used, studied, modified and
++redistributed freely as long as they are not sold by themselves. The
++fonts, including any derivative works, can be bundled, embedded, 
++redistributed and/or sold with any software provided that any reserved
++names are not used by derivative works. The fonts and derivatives,
++however, cannot be released under any other type of license. The
++requirement for fonts to remain under this license does not apply
++to any document created using the fonts or their derivatives.
++
++DEFINITIONS
++"Font Software" refers to the set of files released by the Copyright
++Holder(s) under this license and clearly marked as such. This may
++include source files, build scripts and documentation.
++
++"Reserved Font Name" refers to any names specified as such after the
++copyright statement(s).
++
++"Original Version" refers to the collection of Font Software components as
++distributed by the Copyright Holder(s).
++
++"Modified Version" refers to any derivative made by adding to, deleting,
++or substituting -- in part or in whole -- any of the components of the
++Original Version, by changing formats or by porting the Font Software to a
++new environment.
++
++"Author" refers to any designer, engineer, programmer, technical
++writer or other person who contributed to the Font Software.
++
++PERMISSION & CONDITIONS
++Permission is hereby granted, free of charge, to any person obtaining
++a copy of the Font Software, to use, study, copy, merge, embed, modify,
++redistribute, and sell modified and unmodified copies of the Font
++Software, subject to the following conditions:
++
++1) Neither the Font Software nor any of its individual components,
++in Original or Modified Versions, may be sold by itself.
++
++2) Original or Modified Versions of the Font Software may be bundled,
++redistributed and/or sold with any software, provided that each copy
++contains the above copyright notice and this license. These can be
++included either as stand-alone text files, human-readable headers or
++in the appropriate machine-readable metadata fields within text or
++binary files as long as those fields can be easily viewed by the user.
++
++3) No Modified Version of the Font Software may use the Reserved Font
++Name(s) unless explicit written permission is granted by the corresponding
++Copyright Holder. This restriction only applies to the primary font name as
++presented to the users.
++
++4) The name(s) of the Copyright Holder(s) or the Author(s) of the Font
++Software shall not be used to promote, endorse or advertise any
++Modified Version, except to acknowledge the contribution(s) of the
++Copyright Holder(s) and the Author(s) or with their explicit written
++permission.
++
++5) The Font Software, modified or unmodified, in part or in whole,
++must be distributed entirely under this license, and must not be
++distributed under any other license. The requirement for fonts to
++remain under this license does not apply to any document created
++using the Font Software.
++
++TERMINATION
++This license becomes null and void if any of the above conditions are
++not met.
++
++DISCLAIMER
++THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
++MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT
++OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE
++COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
++INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
++DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
++OTHER DEALINGS IN THE FONT SOFTWARE.
+diff --git b/fonts/ComposedCJK.otf b/fonts/ComposedCJK.otf
+new file mode 100644
+index 0000000000000000000000000000000000000000..62c5e83a47183db962dc030a16295a25f14feb13
+GIT binary patch
+literal 3996
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/src/font/fallback/mod.rs b/src/font/fallback/mod.rs
+index 9515849..edd41ce 100644
+--- a/src/font/fallback/mod.rs
++++ b/src/font/fallback/mod.rs
+@@ -6,6 +6,7 @@ use alloc::sync::Arc;
+ use alloc::vec::Vec;
+ use core::{mem, ops::Range};
+ use fontdb::Family;
++use unicode_normalization::UnicodeNormalization;
+ use unicode_script::Script;
+ 
+ use crate::{BuildHasher, Font, FontMatchKey, FontSystem, HashMap, HashSet, ShapeBuffer};
+@@ -245,24 +246,32 @@ impl<'a> FontFallbackIter<'a> {
+             {
+                 continue;
+             }
+-            // A cluster is only taken from a face that has all of it, so only
+-            // those are asked for. What draws nothing needn't be in it.
+-            let mut whole: Option<Vec<fontdb::ID>> = None;
+-            for c in cluster.chars().filter(|&c| draws(c)) {
+-                let Some(found) = self.faces_for(c) else {
+-                    // Not read yet: the preset families only.
+-                    self.useful = Some(HashSet::default());
+-                    return true;
+-                };
+-                match &mut whole {
+-                    None => whole = Some(found),
+-                    Some(whole) => keep_shared(whole, &found),
+-                }
+-                if whole.as_ref().is_some_and(Vec::is_empty) {
+-                    break;
++            // The shaper also draws a letter and its marks, or a syllable's
++            // letters, from a face that has only the composed character.
++            let composed: String = cluster.nfc().collect();
++            for form in [Some(cluster), (composed != cluster).then_some(&composed)]
++                .into_iter()
++                .flatten()
++            {
++                // A cluster is only taken from a face that has all of it, so
++                // only those are asked for. What draws nothing needn't be in it.
++                let mut whole: Option<Vec<fontdb::ID>> = None;
++                for c in form.chars().filter(|&c| draws(c)) {
++                    let Some(found) = self.faces_for(c) else {
++                        // Not read yet: the preset families only.
++                        self.useful = Some(HashSet::default());
++                        return true;
++                    };
++                    match &mut whole {
++                        None => whole = Some(found),
++                        Some(whole) => keep_shared(whole, &found),
++                    }
++                    if whole.as_ref().is_some_and(Vec::is_empty) {
++                        break;
++                    }
+                 }
++                faces.extend(whole.unwrap_or_default());
+             }
+-            faces.extend(whole.unwrap_or_default());
+         }
+         let any = !faces.is_empty();
+         self.useful = Some(faces);
+diff --git a/tests/missing_characters.rs b/tests/missing_characters.rs
+index 394ae10..5e852a5 100644
+--- a/tests/missing_characters.rs
++++ b/tests/missing_characters.rs
+@@ -22,6 +22,8 @@ const FIRA: &str = "fonts/FiraMono-Medium.ttf";
+ const ARABIC: &str = "fonts/NotoSansArabic.ttf";
+ const HEBREW: &str = "fonts/NotoSansHebrew.ttf";
+ const INTER: &str = "fonts/Inter-Regular.ttf";
++/// Hangul syllables and kana whole, none of the letters and marks they are of.
++const COMPOSED: &str = "fonts/ComposedCJK.otf";
+ 
+ /// A private use character none of the fonts here has.
+ const NOWHERE: char = '\u{10fffd}';
+@@ -89,6 +91,33 @@ fn a_cluster_no_face_has_all_of_tries_no_other_face() {
+     assert_eq!(tried(&font_system), 1);
+ }
+ 
++#[test]
++fn text_in_separate_letters_is_drawn_from_whole_characters() {
++    let mut font_system = font_system(&[INTER, COMPOSED]);
++    // 한국어 and が, in letters and marks as macOS writes file names.
++    let text = "\u{1112}\u{1161}\u{11ab}\u{1100}\u{116e}\u{11a8}\u{110b}\u{1165} \u{304b}\u{3099}";
++    let glyphs = shape(&mut font_system, text);
++    assert_eq!(glyphs.len(), 5);
++    for (start, face, id) in glyphs {
++        assert_ne!(id, 0, "at {start}");
++        if text[start..].chars().next() != Some(' ') {
++            assert_eq!(family(&font_system, face), "Composed CJK Test");
++        }
++    }
++}
++
++#[test]
++fn separate_letters_no_face_has_try_no_other_face() {
++    let mut font_system = font_system(&[INTER, COMPOSED, HEBREW]);
++    // 뷁 in letters, and き with a voicing mark: neither is in any font here.
++    let glyphs = shape(
++        &mut font_system,
++        "\u{1107}\u{1170}\u{11b0} \u{304d}\u{3099}",
++    );
++    assert!(glyphs.iter().any(|g| g.2 == 0));
++    assert_eq!(tried(&font_system), 1);
++}
++
+ #[test]
+ fn glyphs_taken_over_keep_their_order() {
+     let mut font_system = font_system(&[INTER, ARABIC, HEBREW]);
