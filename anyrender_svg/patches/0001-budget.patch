@@ -1,0 +1,154 @@
+Recording a scene is charged to the usvg budget entered
+
+diff --git a/src/filter.rs b/src/filter.rs
+index 8561ee2..cc74f21 100644
+--- a/src/filter.rs
++++ b/src/filter.rs
+@@ -40,6 +40,29 @@ use peniko::{Color, Mix};
+ use std::sync::Arc;
+ use usvg::filtra_types::{self as svg, Input, Primitive};
+ 
++/// What converting `filters` makes, in units of `usvg::budget`.
++pub(crate) fn weight(filters: &[Arc<usvg::filter::Filter>]) -> u64 {
++    filters
++        .iter()
++        .flat_map(|filter| filter.nodes())
++        .map(|node| match &node.primitive {
++            Primitive::ConvolveMatrix(convolve) => 16 + convolve.kernel.len() as u64 / 8,
++            Primitive::ComponentTransfer(transfer) => {
++                let values = |function: &svg::TransferFunction| match function {
++                    svg::TransferFunction::Table(values)
++                    | svg::TransferFunction::Discrete(values) => values.len() as u64 / 8,
++                    _ => 0,
++                };
++                16 + values(&transfer.red)
++                    + values(&transfer.green)
++                    + values(&transfer.blue)
++                    + values(&transfer.alpha)
++            }
++            _ => 16 + node.inputs.len() as u64,
++        })
++        .fold(0, u64::saturating_add)
++}
++
+ /// Convert a chain of usvg filters (an element may have multiple filters applied
+ /// in sequence) into a single [`anyrender::Filter`] graph.
+ ///
+diff --git a/src/render.rs b/src/render.rs
+index 523f02a..ea6c4f7 100644
+--- a/src/render.rs
++++ b/src/render.rs
+@@ -6,7 +6,7 @@ use anyrender::{AntiAliasing, MaskMode, PaintScene};
+ use kurbo::{Affine, BezPath, Rect};
+ use peniko::{BlendMode, Color, Fill};
+ use std::sync::Arc;
+-use usvg::{Node, Path};
++use usvg::{Node, Path, budget};
+ 
+ /// `transform` maps the user space of `group`'s children into the scene.
+ ///
+@@ -23,6 +23,11 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node, Affine)>
+     patterns: &mut util::PatternCache,
+ ) {
+     for node in group.children() {
++        // Each node adds a few commands to the scene, which keeps them. Past the
++        // budget the scene is cut short, which the budget says.
++        if !budget::work(24) {
++            return;
++        }
+         match node {
+             usvg::Node::Group(g) => {
+                 let alpha = g.opacity().get();
+@@ -95,7 +100,7 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node, Affine)>
+                 // Groups whose filters cannot be expressed as an `anyrender::Filter`
+                 // are reported to the error handler and rendered unfiltered.
+                 let mut did_push_filter_layer = false;
+-                if !g.filters().is_empty() {
++                if !g.filters().is_empty() && budget::work(filter::weight(g.filters())) {
+                     let converted = filter::to_anyrender_filter(g.filters());
+                     match (converted, g.filters_bounding_box()) {
+                         (Some(converted), Some(region)) => {
+@@ -138,6 +143,11 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node, Affine)>
+                 if !path.is_visible() {
+                     continue;
+                 }
++                // A copy of the path for its fill and one for its stroke.
++                let paints = u64::from(path.fill().is_some()) + u64::from(path.stroke().is_some());
++                if !budget::work((24 + 4 * path.data().len() as u64) * paints) {
++                    return;
++                }
+                 let local_path = util::to_bez_path(path);
+ 
+                 match path.paint_order() {
+@@ -194,6 +204,15 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node, Affine)>
+                     | usvg::ImageKind::WEBP(_) => {
+                         #[cfg(feature = "image")]
+                         {
++                            // Decoded for each time it is shown, and the scene
++                            // keeps every copy.
++                            let size = img.size();
++                            let pixels =
++                                (size.width() as u64).saturating_mul(size.height() as u64);
++                            if !budget::pictures(pixels) {
++                                return;
++                            }
++
+                             let Ok(decoded_image) = util::decode_raw_raster_image(img.kind())
+                             else {
+                                 error_handler(scene, node, transform);
+@@ -253,6 +272,9 @@ fn find_clip_shape(
+ ) -> Result<Option<(&usvg::Path, Affine)>, NotSingleShape> {
+     let mut shape = None;
+     for node in group.children() {
++        if !budget::work(1) {
++            return Err(NotSingleShape);
++        }
+         let found = match node {
+             usvg::Node::Path(path) => path.is_visible().then_some((path.as_ref(), transform)),
+             usvg::Node::Group(g) if g.clip_path().is_some() => return Err(NotSingleShape),
+@@ -318,9 +340,12 @@ fn fill_clip_group<S: PaintScene>(
+     bounds: Rect,
+ ) {
+     for node in group.children() {
++        if !budget::work(24) {
++            return;
++        }
+         match node {
+             usvg::Node::Path(path) => {
+-                if !path.is_visible() {
++                if !path.is_visible() || !budget::work(4 * path.data().len() as u64) {
+                     continue;
+                 }
+                 scene.fill(
+diff --git a/src/util.rs b/src/util.rs
+index a0ba1cd..7f8ad2f 100644
+--- a/src/util.rs
++++ b/src/util.rs
+@@ -45,7 +45,9 @@ pub(crate) fn to_stroke(stroke: &usvg::Stroke) -> Stroke {
+             usvg::LineJoin::Bevel => kurbo::Join::Bevel,
+         })
+         .with_miter_limit(stroke.miterlimit().get() as f64);
+-    if let Some(dash_array) = stroke.dasharray().as_ref() {
++    if let Some(dash_array) = stroke.dasharray().as_ref()
++        && usvg::budget::work(dash_array.len() as u64 / 4)
++    {
+         conv_stroke = conv_stroke.with_dashes(
+             stroke.dashoffset() as f64,
+             dash_array.iter().map(|x| *x as f64),
+@@ -161,6 +163,16 @@ pub(crate) fn to_brush(
+     opacity: usvg::Opacity,
+     patterns: &mut PatternCache,
+ ) -> Option<(Paint, Affine)> {
++    // A gradient's stops are copied for each shape painted with it.
++    let stops = match paint {
++        usvg::Paint::LinearGradient(gradient) => gradient.stops().len(),
++        usvg::Paint::RadialGradient(gradient) => gradient.stops().len(),
++        usvg::Paint::Color(_) | usvg::Paint::Pattern(_) => 0,
++    };
++    if !usvg::budget::work(stops as u64) {
++        return None;
++    }
++
+     match paint {
+         usvg::Paint::Color(color) => Some((
+             Paint::Solid(Color::from_rgba8(
