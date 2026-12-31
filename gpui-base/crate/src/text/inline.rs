@@ -1043,13 +1043,13 @@ impl Inline {
     /// The bounds of the first line `range` is drawn on, where its focus ring
     /// shows and where a menu opened from the keyboard is placed.
     fn first_line_bounds(
-        layout: &TextLayout,
+        lines: &LinePositions,
         text: &str,
         range: &Range<usize>,
         bounds: Bounds<Pixels>,
     ) -> Option<Bounds<Pixels>> {
-        let line_height = layout.line_height();
-        let mut start = layout.position_for_index(range.start)?;
+        let line_height = lines.line_height;
+        let mut start = lines.position(range.start)?;
         // At a soft wrap the start index reads as the end of the row above;
         // the link is drawn from the start of the next row.
         let second = text
@@ -1057,18 +1057,63 @@ impl Inline {
             .and_then(|link| link.chars().next())
             .map(|first| range.start + first.len_utf8())
             .filter(|second| *second < range.end)
-            .and_then(|second| layout.position_for_index(second));
+            .and_then(|second| lines.position(second));
         if let Some(second) = second
             && second.y > start.y
         {
             start = point(bounds.left(), second.y);
         }
-        let end = layout
-            .position_for_index(range.end)
+        let end = lines
+            .position(range.end)
             .filter(|end| end.y == start.y && end.x > start.x)
             .map(|end| end.x)
             .unwrap_or(bounds.right());
         (end > start.x).then(|| Bounds::from_corners(start, point(end, start.y + line_height)))
+    }
+
+    /// The links that get a focusable target this frame, in reading order,
+    /// with where each goes. A target is a whole element, and a text may hold
+    /// any number of links, so only these get one: those within a view's
+    /// height of what shows; the first and the last, where Tab comes in; and
+    /// the focused one with its neighbors, where Tab goes on. A screen reader
+    /// reads the links from their targets, so with one there are all.
+    fn wanted_links(
+        &self,
+        lines: &LinePositions,
+        focused: Option<usize>,
+        bounds: Bounds<Pixels>,
+        window: &Window,
+    ) -> Vec<(usize, Bounds<Pixels>)> {
+        let count = self.links.len();
+        let target = |index: usize| {
+            Self::first_line_bounds(lines, &self.text, &self.links[index].0, bounds)
+                .map(|bounds| (index, bounds))
+        };
+        if window.is_a11y_active() {
+            return (0..count).filter_map(target).collect();
+        }
+        let mask = window.content_mask().bounds;
+        let near = lines.text_between(
+            mask.top() - mask.size.height,
+            mask.bottom() + mask.size.height,
+        );
+        let mut wanted: Vec<_> = (0..count)
+            .filter(|&index| {
+                let range = &self.links[index].0;
+                range.start < near.end && range.end > near.start
+            })
+            .filter_map(target)
+            .collect();
+        wanted.extend((0..count).find_map(target));
+        wanted.extend((0..count).rev().find_map(target));
+        if let Some(focused) = focused {
+            wanted.extend(target(focused));
+            wanted.extend((focused + 1..count).find_map(target));
+            wanted.extend((0..focused).rev().find_map(target));
+        }
+        wanted.sort_by_key(|(index, _)| *index);
+        wanted.dedup_by_key(|(index, _)| *index);
+        wanted
     }
 
     /// Lays out a focusable target over each link, so the keyboard reaches
@@ -1082,22 +1127,28 @@ impl Inline {
         if self.links.is_empty() {
             return;
         }
-        let handles = {
+        let lines = LinePositions::new(self.styled_text.layout(), window.text_style().text_align);
+        let targets = {
             let Ok(mut state) = self.state.lock() else {
                 return;
             };
             state
                 .link_focus
                 .resize_with(self.links.len(), || cx.focus_handle().tab_stop(true));
-            state.link_focus.clone()
+            let focused = window
+                .focused(cx)
+                .and_then(|focused| state.link_focus.iter().position(|h| *h == focused));
+            self.wanted_links(&lines, focused, bounds, window)
+                .into_iter()
+                .map(|(index, target)| (index, target, state.link_focus[index].clone()))
+                .collect::<Vec<_>>()
         };
-        let layout = self.styled_text.layout().clone();
+        #[cfg(test)]
+        link_target_tests::record(targets.iter().map(|(index, ..)| *index));
         let ring = crate::theme::ActiveTheme::theme(cx).tokens.colors.ring;
         let text_view_state = GlobalState::global(cx).text_view_state();
-        for (index, ((range, link), handle)) in self.links.iter().zip(handles).enumerate() {
-            let Some(target) = Self::first_line_bounds(&layout, &self.text, range, bounds) else {
-                continue;
-            };
+        for (index, target, handle) in targets {
+            let (range, link) = &self.links[index];
             let name: SharedString = self
                 .text
                 .get(range.clone())
@@ -1107,7 +1158,7 @@ impl Inline {
             let url = link.url.clone();
             let handler = self.link_click_handler.clone();
             let text_view_state = text_view_state.clone();
-            let mut element = InteractiveElement::id(
+            let element = InteractiveElement::id(
                 gpui::div(),
                 ElementId::NamedInteger(
                     format!("text-link-{}", state_key(&self.state)).into(),
@@ -1145,8 +1196,11 @@ impl Inline {
                     return;
                 }
                 handle_link_click(&handler, url.clone(), event.clone(), window, cx);
-            })
-            .into_any_element();
+            });
+            // Tells where it is, so Tab scrolls to it.
+            let clip = window.content_mask().bounds;
+            let mut element =
+                crate::reveal_tab_focus::control_on(element, target, clip).into_any_element();
             element.prepaint_as_root(target.origin, target.size.into(), window, cx);
             self.link_targets.push(element);
         }
@@ -2004,6 +2058,83 @@ impl Element for Inline {
             target.paint(window, cx);
         }
         self.retain_styled_text(cx);
+    }
+}
+
+/// Where the lines of a laid-out text start, so that a position is found
+/// without going through those before it, as
+/// [`TextLayout::position_for_index`] does.
+struct LinePositions {
+    /// Each line's first byte, its top, and its layout.
+    lines: Vec<(usize, Pixels, Arc<gpui::WrappedLineLayout>)>,
+    origin: Point<Pixels>,
+    line_height: Pixels,
+    align: TextAlign,
+    align_width: Pixels,
+}
+
+impl LinePositions {
+    fn new(layout: &TextLayout, align: TextAlign) -> Self {
+        let bounds = layout.bounds();
+        let line_height = layout.line_height();
+        let mut start = 0;
+        let mut top = bounds.origin.y;
+        let lines = layout
+            .line_layouts()
+            .into_iter()
+            .map(|line| {
+                let at = (start, top, line.clone());
+                start += line.len() + 1;
+                top += line.size(line_height).height;
+                at
+            })
+            .collect();
+        Self {
+            lines,
+            origin: bounds.origin,
+            line_height,
+            align,
+            align_width: bounds.size.width,
+        }
+    }
+
+    /// Where the character at byte `index` is, as
+    /// [`TextLayout::position_for_index`] places it.
+    fn position(&self, index: usize) -> Option<Point<Pixels>> {
+        let after = self.lines.partition_point(|(start, ..)| *start <= index);
+        let (start, top, line) = self.lines.get(after.checked_sub(1)?)?;
+        if index - start > line.len() {
+            return None;
+        }
+        let within = line.aligned_position_for_index(
+            index - start,
+            self.line_height,
+            self.align,
+            self.align_width,
+        )?;
+        Some(point(self.origin.x, *top) + within)
+    }
+
+    /// The bytes of the rows between the heights `top` and `bottom`.
+    fn text_between(&self, top: Pixels, bottom: Pixels) -> Range<usize> {
+        let line_height = self.line_height;
+        let height = |line: &gpui::WrappedLineLayout| line.size(line_height).height;
+        let first = self
+            .lines
+            .partition_point(|(_, y, line)| *y + height(line) <= top);
+        let end = self.lines.partition_point(|(_, y, _)| *y < bottom);
+        if first >= end {
+            return 0..0;
+        }
+        // The row of a line at a height, counted within the line.
+        let row_at = |line: &gpui::WrappedLineLayout, offset: Pixels| {
+            ((offset / line_height).max(0.) as usize).min(line.wrap_boundaries.len())
+        };
+        let (start, y, line) = &self.lines[first];
+        let from = start + line.rows()[row_at(line, top - *y)].text.start;
+        let (start, y, line) = &self.lines[end - 1];
+        let to = start + line.rows()[row_at(line, bottom - *y)].text.end;
+        from..to
     }
 }
 
@@ -3091,6 +3222,9 @@ pub(super) mod test_draw {
         value.expect("prepaint probe did not run")
     }
 }
+
+#[cfg(test)]
+mod link_target_tests;
 
 #[cfg(test)]
 pub(super) mod test_fonts {

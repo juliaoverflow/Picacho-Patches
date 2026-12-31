@@ -19,7 +19,7 @@ patched here.
 | [cosmic-text](cosmic-text) 0.19.0 | Font fallback linear in a word's length; a missing character looked for only in faces that have it; a shape cache that tells directions apart and stays bounded |
 | [fcm_receiver_rs](fcm_receiver_rs) `fc43098` | Android messaging tokens use the Firebase installation ID and auth token; received messages are acknowledged, so they aren't delivered again; no unused audio dependency; current reqwest and crypto crates |
 | [gpui](gpui) 0.3.0 | Backdrop blur primitive; right-to-left layouts and bidirectional text; nested synthetic accessibility nodes, and test windows that act as a screen reader; live regions (`aria_live`, `aria_atomic`, `aria_busy`); Roboto in the fallback stack (Android); a window's glyphs held to a budget; text lines out of view aren't painted; text laid out while fonts are read laid out again; a long line's caret positions kept with it and found by search |
-| [gpui-base](gpui-base) 1.1.0 | Arrow keys follow the text's direction; monospace defaults on iOS and Android; rows out of view aren't measured |
+| [gpui-base](gpui-base) 1.1.0 | Arrow keys follow the text's direction; monospace defaults on iOS and Android; rows out of view aren't measured; link targets only near what shows, the focused link and the text's ends (all for a screen reader), and Tab scrolls to them |
 | [gpui-component](gpui-component) 1.1.0 | Window resize edges over the content; inputs in right-to-left windows |
 | [gpui_renderer_wgpu](gpui_renderer_wgpu) 0.3.0 | Backdrop blur in the wgpu renderer; shaped words kept, to a bound; Vulkan alone where it has a graphics card |
 | [gpui_platform_windows](gpui_platform_windows) 0.3.0 | Right-to-left paragraphs laid out from the right |

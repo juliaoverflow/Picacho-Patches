@@ -1,0 +1,545 @@
+Link targets only near what shows, and positions found in one pass
+
+diff --git a/src/reveal_tab_focus.rs b/src/reveal_tab_focus.rs
+index ae4fc43..a6bb385 100644
+--- a/src/reveal_tab_focus.rs
++++ b/src/reveal_tab_focus.rs
+@@ -85,6 +85,21 @@ pub(crate) fn control(bounds: Bounds<Pixels>, window: &mut Window) {
+     });
+ }
+ 
++/// [`control`] for an element that takes listeners itself and holds the focus:
++/// a child of it wouldn't hear the request.
++pub(crate) fn control_on<E: InteractiveElement>(
++    element: E,
++    bounds: Bounds<Pixels>,
++    clip: Bounds<Pixels>,
++) -> E {
++    element.on_action(move |request: &RevealFocus, _, cx| {
++        if request.0.get().is_none() {
++            request.0.set(Some(Target { bounds, clip }));
++        }
++        cx.propagate();
++    })
++}
++
+ /// A native ScrollHandle can report overflow even along a locked axis.
+ /// Lists scroll vertically. VirtualList owns its own axis and listener.
+ pub(crate) fn scroll_axes(child: &mut gpui::AnyElement) -> Option<ScrollbarAxis> {
+diff --git b/src/text/inline/link_target_tests.rs b/src/text/inline/link_target_tests.rs
+new file mode 100644
+index 0000000..361c7e5
+--- /dev/null
++++ b/src/text/inline/link_target_tests.rs
+@@ -0,0 +1,268 @@
++use std::{
++    cell::RefCell,
++    sync::{Arc, Mutex},
++};
++
++use gpui::{
++    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
++    Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, StyledText,
++    TestApp, TestAppContext, TextAlign, TextStyle, VisualTestContext, Window, div, point, px, size,
++};
++
++use super::LinePositions;
++use super::test_draw::in_prepaint;
++use super::test_fonts::{BODY, WideMonoTextSystem};
++use super::text_runs;
++use crate::text::{TextView, TextViewState};
++
++thread_local! {
++    static MADE: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
++}
++
++pub(super) fn record(indices: impl Iterator<Item = usize>) {
++    MADE.with_borrow_mut(|made| made.extend(indices));
++}
++
++const LINKS: usize = 500;
++
++struct Root {
++    text_view: Entity<TextViewState>,
++    scroll: ScrollHandle,
++    opened: Arc<Mutex<Vec<SharedString>>>,
++}
++
++impl Render for Root {
++    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
++        let opened = self.opened.clone();
++        div()
++            .id("scroll")
++            .w(px(400.))
++            .h(px(200.))
++            .overflow_y_scroll()
++            .track_scroll(&self.scroll)
++            .child(
++                TextView::new(&self.text_view).on_link_click(move |url, _, _, _| {
++                    opened.lock().unwrap().push(url.clone());
++                }),
++            )
++    }
++}
++
++fn many_links(
++    cx: &mut TestAppContext,
++) -> (
++    Arc<Mutex<Vec<SharedString>>>,
++    ScrollHandle,
++    &mut VisualTestContext,
++) {
++    cx.update(crate::init);
++    let text = (0..LINKS)
++        .map(|n| format!("[link {n}](https://a.example/{n})"))
++        .collect::<Vec<_>>()
++        .join("\\\n");
++    let opened = Arc::new(Mutex::new(Vec::new()));
++    let scroll = ScrollHandle::new();
++    let (kept, handle) = (opened.clone(), scroll.clone());
++    let (_, cx) = cx.add_window_view(move |_, cx| Root {
++        text_view: cx.new(|cx| TextViewState::markdown(&text, cx)),
++        scroll: handle,
++        opened: kept,
++    });
++    cx.run_until_parked();
++    (opened, scroll, cx)
++}
++
++/// The links that got a target in one more frame.
++fn made(cx: &mut VisualTestContext) -> Vec<usize> {
++    MADE.take();
++    cx.update(|window, _| window.refresh());
++    cx.run_until_parked();
++    MADE.take()
++}
++
++fn press_enter(cx: &mut VisualTestContext) {
++    press_key(cx, "enter");
++}
++
++fn press_key(cx: &mut VisualTestContext, key: &'static str) {
++    let keystroke =
++        cx.update(|_, cx| gpui::Keystroke::parse_with_os(key, cx.platform_info().os).unwrap());
++    cx.simulate_event(gpui::KeyDownEvent {
++        keystroke: keystroke.clone(),
++        is_held: false,
++        prefer_character_input: false,
++    });
++    cx.simulate_event(gpui::KeyUpEvent { keystroke });
++}
++
++#[gpui::test]
++fn only_links_near_the_view_get_targets(cx: &mut TestAppContext) {
++    let (_, scroll, cx) = many_links(cx);
++    let at_top = made(cx);
++    assert!(at_top.len() < 100, "{} targets", at_top.len());
++    assert!(at_top.starts_with(&[0, 1, 2, 3, 4, 5]));
++    assert_eq!(at_top.last(), Some(&(LINKS - 1)));
++
++    scroll.set_offset(point(px(0.), -scroll.max_offset().y / 2.));
++    let halfway = made(cx);
++    assert!(halfway.len() < 100, "{} targets", halfway.len());
++    assert!(halfway.contains(&(LINKS / 2)));
++    assert!(!halfway.contains(&1) && halfway.contains(&0));
++}
++
++#[gpui::test]
++fn tab_reaches_every_link_in_order(cx: &mut TestAppContext) {
++    let (opened, _, cx) = many_links(cx);
++    let step = |cx: &mut VisualTestContext, forward: bool| {
++        cx.update(|window, cx| {
++            if forward {
++                window.focus_next(cx)
++            } else {
++                window.focus_prev(cx)
++            }
++        });
++        cx.run_until_parked();
++        press_enter(cx);
++        cx.run_until_parked();
++        opened.lock().unwrap().pop().unwrap()
++    };
++    // Far past what is made for the view alone.
++    for n in 0..150 {
++        assert_eq!(step(cx, true), format!("https://a.example/{n}").as_str());
++    }
++    for n in (100..149).rev() {
++        assert_eq!(step(cx, false), format!("https://a.example/{n}").as_str());
++    }
++}
++
++#[gpui::test]
++fn shift_tab_comes_in_at_the_last_link(cx: &mut TestAppContext) {
++    let (opened, _, cx) = many_links(cx);
++    for n in (LINKS - 40..LINKS).rev() {
++        cx.update(|window, cx| window.focus_prev(cx));
++        cx.run_until_parked();
++        press_enter(cx);
++        cx.run_until_parked();
++        assert_eq!(
++            opened.lock().unwrap().pop().unwrap(),
++            format!("https://a.example/{n}").as_str()
++        );
++    }
++}
++
++struct Revealing(Entity<Root>);
++
++impl Render for Revealing {
++    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
++        let scroll = self.0.read(cx).scroll.clone();
++        crate::Scrollbar::bind_scroll_parent(
++            div().child(self.0.clone()),
++            std::rc::Rc::new(scroll),
++            crate::ScrollbarAxis::Vertical,
++        )
++    }
++}
++
++#[gpui::test]
++fn tab_scrolls_to_a_link_out_of_view(cx: &mut TestAppContext) {
++    cx.update(crate::init);
++    let text = (0..LINKS)
++        .map(|n| format!("[link {n}](https://a.example/{n})"))
++        .collect::<Vec<_>>()
++        .join("\\\n");
++    let scroll = ScrollHandle::new();
++    let handle = scroll.clone();
++    let (_, cx) = cx.add_window_view(move |window, cx| {
++        let view = cx.new(|cx| Root {
++            text_view: cx.new(|cx| TextViewState::markdown(&text, cx)),
++            scroll: handle,
++            opened: Arc::default(),
++        });
++        let view = cx.new(|_| Revealing(view));
++        crate::Root::new(view, window, cx)
++    });
++    cx.update(|window, _| window.activate_window());
++    cx.run_until_parked();
++    let max = scroll.max_offset().y;
++    let line = (max + px(200.)) / LINKS as f32;
++    for _ in 0..30 {
++        press_key(cx, "tab");
++    }
++    // The thirtieth link is within the view.
++    let top = -scroll.offset().y;
++    assert!(
++        top <= line * 29. && line * 30. <= top + px(201.),
++        "scrolled to {top}"
++    );
++    for _ in 0..29 {
++        press_key(cx, "shift-tab");
++    }
++    assert!(-scroll.offset().y < line, "back at {}", scroll.offset().y);
++    // Back past the first is the last, at the end.
++    press_key(cx, "shift-tab");
++    assert!(
++        -scroll.offset().y > max - line,
++        "at {} of {max}",
++        -scroll.offset().y
++    );
++}
++
++#[gpui::test]
++fn a_screen_reader_gets_every_link(cx: &mut TestAppContext) {
++    let (_, _, cx) = many_links(cx);
++    cx.simulate_accessibility_activation();
++    assert_eq!(made(cx), (0..LINKS).collect::<Vec<_>>());
++    let tree = cx
++        .update(|window, _| window.debug_a11y_tree_json())
++        .unwrap();
++    for n in [0, LINKS / 2, LINKS - 1] {
++        assert!(tree.contains(&format!("\"link {n}\"")), "link {n}");
++    }
++}
++
++#[test]
++fn positions_are_those_gpui_gives() {
++    let mut app = TestApp::with_text_system(Arc::new(WideMonoTextSystem));
++    in_prepaint(&mut app, |window, cx| {
++        let style = TextStyle {
++            font_family: BODY.into(),
++            font_size: px(16.).into(),
++            ..Default::default()
++        };
++        let text = "first line that wraps around onto rows\nsecond one, longer still, that wraps \
++                    onto several rows of its own\n\nשלום עולם שלום עולם שלום עולם\nand the last";
++        let styled =
++            StyledText::new(SharedString::from(text)).with_runs(text_runs(text.len(), &style, &[]));
++        let layout = styled.layout().clone();
++        let mut element = gpui::IntoElement::into_any_element(styled);
++        element.layout_as_root(
++            size(
++                gpui::AvailableSpace::Definite(px(80.)),
++                gpui::AvailableSpace::MinContent,
++            ),
++            window,
++            cx,
++        );
++        element.prepaint_at(point(px(3.), px(7.)), window, cx);
++        let lines = LinePositions::new(&layout, TextAlign::Left);
++        for index in 0..text.len() + 3 {
++            if !text.is_char_boundary(index.min(text.len())) {
++                continue;
++            }
++            assert_eq!(
++                lines.position(index),
++                layout.position_for_index(index),
++                "at {index}"
++            );
++        }
++        let top = layout.bounds().top();
++        let far = top + px(10_000.);
++        assert_eq!(lines.text_between(top, far), 0..text.len());
++        assert_eq!(lines.text_between(far, far + px(1.)), 0..0);
++        assert_eq!(lines.text_between(top - px(9.), top), 0..0);
++        // One row is less than the line it is of.
++        let row = lines.text_between(top, top + px(1.));
++        assert_eq!(row.start, 0);
++        assert!(!row.is_empty() && row.end < text.find('\n').unwrap());
++    });
++}
+diff --git a/src/text/inline.rs b/src/text/inline.rs
+index c932646..c5272ad 100644
+--- a/src/text/inline.rs
++++ b/src/text/inline.rs
+@@ -1043,13 +1043,13 @@ impl Inline {
+     /// The bounds of the first line `range` is drawn on, where its focus ring
+     /// shows and where a menu opened from the keyboard is placed.
+     fn first_line_bounds(
+-        layout: &TextLayout,
++        lines: &LinePositions,
+         text: &str,
+         range: &Range<usize>,
+         bounds: Bounds<Pixels>,
+     ) -> Option<Bounds<Pixels>> {
+-        let line_height = layout.line_height();
+-        let mut start = layout.position_for_index(range.start)?;
++        let line_height = lines.line_height;
++        let mut start = lines.position(range.start)?;
+         // At a soft wrap the start index reads as the end of the row above;
+         // the link is drawn from the start of the next row.
+         let second = text
+@@ -1057,20 +1057,65 @@ impl Inline {
+             .and_then(|link| link.chars().next())
+             .map(|first| range.start + first.len_utf8())
+             .filter(|second| *second < range.end)
+-            .and_then(|second| layout.position_for_index(second));
++            .and_then(|second| lines.position(second));
+         if let Some(second) = second
+             && second.y > start.y
+         {
+             start = point(bounds.left(), second.y);
+         }
+-        let end = layout
+-            .position_for_index(range.end)
++        let end = lines
++            .position(range.end)
+             .filter(|end| end.y == start.y && end.x > start.x)
+             .map(|end| end.x)
+             .unwrap_or(bounds.right());
+         (end > start.x).then(|| Bounds::from_corners(start, point(end, start.y + line_height)))
+     }
+ 
++    /// The links that get a focusable target this frame, in reading order,
++    /// with where each goes. A target is a whole element, and a text may hold
++    /// any number of links, so only these get one: those within a view's
++    /// height of what shows; the first and the last, where Tab comes in; and
++    /// the focused one with its neighbors, where Tab goes on. A screen reader
++    /// reads the links from their targets, so with one there are all.
++    fn wanted_links(
++        &self,
++        lines: &LinePositions,
++        focused: Option<usize>,
++        bounds: Bounds<Pixels>,
++        window: &Window,
++    ) -> Vec<(usize, Bounds<Pixels>)> {
++        let count = self.links.len();
++        let target = |index: usize| {
++            Self::first_line_bounds(lines, &self.text, &self.links[index].0, bounds)
++                .map(|bounds| (index, bounds))
++        };
++        if window.is_a11y_active() {
++            return (0..count).filter_map(target).collect();
++        }
++        let mask = window.content_mask().bounds;
++        let near = lines.text_between(
++            mask.top() - mask.size.height,
++            mask.bottom() + mask.size.height,
++        );
++        let mut wanted: Vec<_> = (0..count)
++            .filter(|&index| {
++                let range = &self.links[index].0;
++                range.start < near.end && range.end > near.start
++            })
++            .filter_map(target)
++            .collect();
++        wanted.extend((0..count).find_map(target));
++        wanted.extend((0..count).rev().find_map(target));
++        if let Some(focused) = focused {
++            wanted.extend(target(focused));
++            wanted.extend((focused + 1..count).find_map(target));
++            wanted.extend((0..focused).rev().find_map(target));
++        }
++        wanted.sort_by_key(|(index, _)| *index);
++        wanted.dedup_by_key(|(index, _)| *index);
++        wanted
++    }
++
+     /// Lays out a focusable target over each link, so the keyboard reaches
+     /// links in reading order as it reaches a [`crate::Link`]: a tab stop with
+     /// the link role and its text as name, which Enter activates through the
+@@ -1082,22 +1127,28 @@ impl Inline {
+         if self.links.is_empty() {
+             return;
+         }
+-        let handles = {
++        let lines = LinePositions::new(self.styled_text.layout(), window.text_style().text_align);
++        let targets = {
+             let Ok(mut state) = self.state.lock() else {
+                 return;
+             };
+             state
+                 .link_focus
+                 .resize_with(self.links.len(), || cx.focus_handle().tab_stop(true));
+-            state.link_focus.clone()
++            let focused = window
++                .focused(cx)
++                .and_then(|focused| state.link_focus.iter().position(|h| *h == focused));
++            self.wanted_links(&lines, focused, bounds, window)
++                .into_iter()
++                .map(|(index, target)| (index, target, state.link_focus[index].clone()))
++                .collect::<Vec<_>>()
+         };
+-        let layout = self.styled_text.layout().clone();
++        #[cfg(test)]
++        link_target_tests::record(targets.iter().map(|(index, ..)| *index));
+         let ring = crate::theme::ActiveTheme::theme(cx).tokens.colors.ring;
+         let text_view_state = GlobalState::global(cx).text_view_state();
+-        for (index, ((range, link), handle)) in self.links.iter().zip(handles).enumerate() {
+-            let Some(target) = Self::first_line_bounds(&layout, &self.text, range, bounds) else {
+-                continue;
+-            };
++        for (index, target, handle) in targets {
++            let (range, link) = &self.links[index];
+             let name: SharedString = self
+                 .text
+                 .get(range.clone())
+@@ -1107,7 +1158,7 @@ impl Inline {
+             let url = link.url.clone();
+             let handler = self.link_click_handler.clone();
+             let text_view_state = text_view_state.clone();
+-            let mut element = InteractiveElement::id(
++            let element = InteractiveElement::id(
+                 gpui::div(),
+                 ElementId::NamedInteger(
+                     format!("text-link-{}", state_key(&self.state)).into(),
+@@ -1145,8 +1196,11 @@ impl Inline {
+                     return;
+                 }
+                 handle_link_click(&handler, url.clone(), event.clone(), window, cx);
+-            })
+-            .into_any_element();
++            });
++            // Tells where it is, so Tab scrolls to it.
++            let clip = window.content_mask().bounds;
++            let mut element =
++                crate::reveal_tab_focus::control_on(element, target, clip).into_any_element();
+             element.prepaint_as_root(target.origin, target.size.into(), window, cx);
+             self.link_targets.push(element);
+         }
+@@ -2007,6 +2061,83 @@ impl Element for Inline {
+     }
+ }
+ 
++/// Where the lines of a laid-out text start, so that a position is found
++/// without going through those before it, as
++/// [`TextLayout::position_for_index`] does.
++struct LinePositions {
++    /// Each line's first byte, its top, and its layout.
++    lines: Vec<(usize, Pixels, Arc<gpui::WrappedLineLayout>)>,
++    origin: Point<Pixels>,
++    line_height: Pixels,
++    align: TextAlign,
++    align_width: Pixels,
++}
++
++impl LinePositions {
++    fn new(layout: &TextLayout, align: TextAlign) -> Self {
++        let bounds = layout.bounds();
++        let line_height = layout.line_height();
++        let mut start = 0;
++        let mut top = bounds.origin.y;
++        let lines = layout
++            .line_layouts()
++            .into_iter()
++            .map(|line| {
++                let at = (start, top, line.clone());
++                start += line.len() + 1;
++                top += line.size(line_height).height;
++                at
++            })
++            .collect();
++        Self {
++            lines,
++            origin: bounds.origin,
++            line_height,
++            align,
++            align_width: bounds.size.width,
++        }
++    }
++
++    /// Where the character at byte `index` is, as
++    /// [`TextLayout::position_for_index`] places it.
++    fn position(&self, index: usize) -> Option<Point<Pixels>> {
++        let after = self.lines.partition_point(|(start, ..)| *start <= index);
++        let (start, top, line) = self.lines.get(after.checked_sub(1)?)?;
++        if index - start > line.len() {
++            return None;
++        }
++        let within = line.aligned_position_for_index(
++            index - start,
++            self.line_height,
++            self.align,
++            self.align_width,
++        )?;
++        Some(point(self.origin.x, *top) + within)
++    }
++
++    /// The bytes of the rows between the heights `top` and `bottom`.
++    fn text_between(&self, top: Pixels, bottom: Pixels) -> Range<usize> {
++        let line_height = self.line_height;
++        let height = |line: &gpui::WrappedLineLayout| line.size(line_height).height;
++        let first = self
++            .lines
++            .partition_point(|(_, y, line)| *y + height(line) <= top);
++        let end = self.lines.partition_point(|(_, y, _)| *y < bottom);
++        if first >= end {
++            return 0..0;
++        }
++        // The row of a line at a height, counted within the line.
++        let row_at = |line: &gpui::WrappedLineLayout, offset: Pixels| {
++            ((offset / line_height).max(0.) as usize).min(line.wrap_boundaries.len())
++        };
++        let (start, y, line) = &self.lines[first];
++        let from = start + line.rows()[row_at(line, top - *y)].text.start;
++        let (start, y, line) = &self.lines[end - 1];
++        let to = start + line.rows()[row_at(line, bottom - *y)].text.end;
++        from..to
++    }
++}
++
+ /// Where one glyph of laid-out text paints: its row, and its horizontal
+ /// extent past the text's origin, alignment applied. `text` is the byte range
+ /// of the text it draws.
+@@ -3092,6 +3223,9 @@ pub(super) mod test_draw {
+     }
+ }
+ 
++#[cfg(test)]
++mod link_target_tests;
++
+ #[cfg(test)]
+ pub(super) mod test_fonts {
+     use gpui::{

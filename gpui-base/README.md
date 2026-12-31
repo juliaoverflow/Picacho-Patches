@@ -50,6 +50,24 @@ measured. The boxes are the same.
 
 Test: `a_mask_anywhere_keeps_the_rows_it_would_clip_to`.
 
+### 0004 Link targets only where they are needed
+
+`Inline::prepaint_link_targets` (`src/text/inline.rs`) placed every link of a
+text on every frame, going through the text's lines and the link's line from
+the start each time, and made a focusable element for it. Lines are now gone
+through once (`LinePositions`), and only these links get a target: those
+within a view's height of what shows, the first and the last (where Tab comes
+into the text), and the focused one with its neighbors (where Tab goes on).
+Tab still walks every link in order, and each target tells the scroll
+containers around it where it is, so a link out of view is scrolled to
+(`reveal_tab_focus::control_on`). While a screen reader is connected
+(`Window::is_a11y_active`) all links get a target, since it reads them from
+there; that takes time in proportion to their number.
+
+Needs `gpui` 0009 for the positions to be found quickly in a long line.
+
+Tests in `src/text/inline/link_target_tests.rs`.
+
 ## Upgrading
 
 ```sh

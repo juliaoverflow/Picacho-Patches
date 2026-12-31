@@ -85,6 +85,21 @@ pub(crate) fn control(bounds: Bounds<Pixels>, window: &mut Window) {
     });
 }
 
+/// [`control`] for an element that takes listeners itself and holds the focus:
+/// a child of it wouldn't hear the request.
+pub(crate) fn control_on<E: InteractiveElement>(
+    element: E,
+    bounds: Bounds<Pixels>,
+    clip: Bounds<Pixels>,
+) -> E {
+    element.on_action(move |request: &RevealFocus, _, cx| {
+        if request.0.get().is_none() {
+            request.0.set(Some(Target { bounds, clip }));
+        }
+        cx.propagate();
+    })
+}
+
 /// A native ScrollHandle can report overflow even along a locked axis.
 /// Lists scroll vertically. VirtualList owns its own axis and listener.
 pub(crate) fn scroll_axes(child: &mut gpui::AnyElement) -> Option<ScrollbarAxis> {
