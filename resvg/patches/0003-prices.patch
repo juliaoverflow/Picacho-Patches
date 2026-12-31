@@ -1,0 +1,118 @@
+Round caps and joins, sides of dashes, resampled tiles
+
+diff --git a/src/cost.rs b/src/cost.rs
+index e563e1f..14eec01 100644
+--- a/src/cost.rs
++++ b/src/cost.rs
+@@ -107,14 +107,32 @@ fn gradient(paint: &usvg::Paint) -> Option<&usvg::BaseGradient> {
+     }
+ }
+ 
+-fn paint_weight(paint: &usvg::Paint) -> u64 {
++/// What a pixel of a picture or a tile costs: taken as it lies where it is only
++/// moved, and else weighed from the sixteen around it.
++pub(crate) fn sampled(moved_only: bool) -> u64 {
++    if moved_only { 8 } else { 32 }
++}
++
++/// Whether a pattern's tile, drawn with `transform`, is only moved.
++fn moved_only(pattern: &usvg::Pattern, transform: tiny_skia::Transform) -> bool {
++    let transform = transform.pre_concat(pattern.transform());
++    let (sx, sy) = transform.get_scale();
++    let (width, height) = (pattern.rect().width() * sx, pattern.rect().height() * sy);
++    !transform.has_skew()
++        && transform.sx > 0.0
++        && transform.sy > 0.0
++        && width.fract() == 0.0
++        && height.fract() == 0.0
++}
++
++fn paint_weight(paint: &usvg::Paint, transform: tiny_skia::Transform) -> u64 {
+     // The rasterizer goes through a gradient's stops for each pixel.
+     let stops = gradient(paint).map_or(0, |g| g.stops().len() as u64 / 4);
+     match paint {
+         usvg::Paint::Color(_) => 1,
+         usvg::Paint::LinearGradient(_) => 8 + stops,
+         usvg::Paint::RadialGradient(_) => 10 + stops,
+-        usvg::Paint::Pattern(_) => 8,
++        usvg::Paint::Pattern(p) => sampled(moved_only(p, transform)),
+     }
+ }
+ 
+@@ -149,13 +167,16 @@ pub(crate) fn fill(
+     let area = covered(data.bounds(), transform, 1.0, width, height);
+     let (shown, _) = lengths(data, transform, width, height);
+     budget::pixels(
+-        (area * paint_weight(paint))
++        (area * paint_weight(paint, transform))
+             .saturating_add(shader(paint))
+             .saturating_add(32 * data.len() as u64)
+             .saturating_add(16 * shown as u64),
+     )
+ }
+ 
++/// The most dashes one path may be cut into: all of their outlines are held.
++const MOST_DASHES: f64 = (1 << 19) as f64;
++
+ /// Charges a stroke: the pixels of its box, its edges and its dashes.
+ pub(crate) fn stroke(
+     path: &usvg::Path,
+@@ -188,19 +209,36 @@ pub(crate) fn stroke(
+         own / period * dashes.len() as f64 / 2.0
+     });
+     // A line a pixel wide or less is blended pixel by pixel along its length.
+-    let along = if stroke.width().get() * sx.abs().max(sy.abs()) <= 1.0 {
+-        64
++    let wide = stroke.width().get() * sx.abs().max(sy.abs());
++    let along = if wide <= 1.0 { 64 } else { 16 };
++    // Round caps and joins are curves of their own.
++    let each_dash = if stroke.linecap() == usvg::LineCap::Round {
++        512
+     } else {
+-        16
++        128
+     };
++    let each_segment = if stroke.linejoin() == usvg::LineJoin::Round
++        || stroke.linecap() == usvg::LineCap::Round
++    {
++        128
++    } else {
++        64
++    };
++    if dashes > MOST_DASHES {
++        budget::exceed();
++        return false;
++    }
++    // Each dash has two sides, as long as the line is wide.
++    let sides = 2.0 * dashes * f64::from(wide).min(f64::from(width) + f64::from(height));
+     budget::pixels(
+-        (area * paint_weight(stroke.paint()))
++        (area * paint_weight(stroke.paint(), transform))
+             .saturating_add(shader(stroke.paint()))
+             .saturating_add(128 * pieces)
+-            .saturating_add(64 * data.len() as u64)
++            .saturating_add(each_segment * data.len() as u64)
+             .saturating_add(curves(data))
+             .saturating_add(along * shown as u64)
+-            .saturating_add((dashes.min(1e18) as u64).saturating_mul(128)),
++            .saturating_add((dashes as u64).saturating_mul(each_dash))
++            .saturating_add((sides as u64).saturating_mul(16)),
+     )
+ }
+ 
+diff --git a/src/image.rs b/src/image.rs
+index 1a637cc..7479a7c 100644
+--- a/src/image.rs
++++ b/src/image.rs
+@@ -26,7 +26,10 @@ pub fn render(
+         };
+         if !usvg::budget::pictures(pixels)
+             || !usvg::budget::pixels(pixels.saturating_mul(4).saturating_add(data / 4))
+-            || rect.is_some_and(|rect| !crate::cost::draw(rect, transform, 12, width, height))
++            || rect.is_some_and(|rect| {
++                let weight = 4 + crate::cost::sampled(transform.is_translate());
++                !crate::cost::draw(rect, transform, weight, width, height)
++            })
+         {
+             return;
+         }

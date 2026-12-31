@@ -26,7 +26,10 @@ pub fn render(
         };
         if !usvg::budget::pictures(pixels)
             || !usvg::budget::pixels(pixels.saturating_mul(4).saturating_add(data / 4))
-            || rect.is_some_and(|rect| !crate::cost::draw(rect, transform, 12, width, height))
+            || rect.is_some_and(|rect| {
+                let weight = 4 + crate::cost::sampled(transform.is_translate());
+                !crate::cost::draw(rect, transform, weight, width, height)
+            })
         {
             return;
         }

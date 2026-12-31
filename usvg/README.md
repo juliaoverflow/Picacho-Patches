@@ -58,6 +58,19 @@ in paths.
 The budget also gains what resvg needs: the pixels left, and into how many
 pieces stroking a path cuts it.
 
+### 0004 Boxes, curves, pictures and fonts
+
+- A filter's, mask's or pattern's box too large to be one is an invalid region,
+  not a panic.
+- A curve longer on the canvas, with its line's width, than the stroker can
+  meet its tolerance for is refused; one path's pieces are held to fewer.
+- Path segments are charged more: an arc makes many of a few bytes.
+- Under a budget a PNG is held with only the chunks its pixels come from, and a
+  GIF only if its first frame fits its canvas, so that decoding one takes what
+  its size and data say each time it is drawn.
+- The faces of one file of fonts share one copy of it.
+- A debug assertion on a text decoration without letters is gone.
+
 ## Upgrading
 
 ```sh

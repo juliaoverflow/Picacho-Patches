@@ -186,7 +186,12 @@ pub fn pixels_left() -> u64 {
 }
 
 /// The most pieces the curves of one path may be cut into.
-pub const MOST_PIECES: u64 = 1 << 20;
+pub const MOST_PIECES: u64 = 1 << 18;
+
+/// The longest curve, with the width of its line, in pixels on the canvas,
+/// that is stroked or dashed. Past some such size the stroker's `f32` can't meet
+/// its tolerance any more, and it cuts a curve into pieces without end.
+const LONGEST_CURVE: f64 = (1 << 20) as f64;
 
 /// Into how many pieces stroking or dashing `path`, `width` wide and drawn
 /// with `transform`, cuts its curves, beyond the few a curve of an ordinary
@@ -203,6 +208,9 @@ pub fn curve_pieces(path: &tiny_skia_path::Path, width: f32, transform: tiny_ski
             let dx = f64::from(pair[1].x) - f64::from(pair[0].x);
             let dy = f64::from(pair[1].y) - f64::from(pair[0].y);
             length += dx.hypot(dy);
+        }
+        if length * scale > LONGEST_CURVE {
+            return u64::MAX;
         }
         // A cast of what isn't a number is zero.
         ((length * scale).sqrt() as u64).saturating_sub(8)

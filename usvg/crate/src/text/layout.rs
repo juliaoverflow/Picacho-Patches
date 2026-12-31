@@ -467,8 +467,6 @@ pub(crate) fn convert_decoration(
     decoration_spans: &[DecorationSpan],
     transform: Transform,
 ) -> Option<Path> {
-    debug_assert!(!decoration_spans.is_empty());
-
     let thickness = font.underline_thickness(span.font_size.get());
 
     let mut builder = tiny_skia_path::PathBuilder::new();

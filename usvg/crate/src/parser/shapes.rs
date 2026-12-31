@@ -33,7 +33,7 @@ pub(crate) fn convert_path_data(value: &str) -> Option<Arc<Path>> {
     let mut builder = tiny_skia_path::PathBuilder::new();
     for (i, segment) in svgtypes::SimplifyingPathParser::from(value).enumerate() {
         // An arc makes many curves from a few bytes: paid for as they come.
-        if i % 64 == 63 && !crate::budget::work(16) {
+        if i % 64 == 63 && !crate::budget::work(64) {
             break;
         }
 

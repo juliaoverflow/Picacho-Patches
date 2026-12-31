@@ -9,6 +9,7 @@ mod marker;
 mod mask;
 mod options;
 mod paint_server;
+mod raster;
 mod shapes;
 mod style;
 mod svgtree;
@@ -255,4 +256,15 @@ pub(crate) fn f32_bound(min: f32, val: f32, max: f32) -> f32 {
         // Catches `val < min` as well as a NaN `val`.
         min
     }
+}
+
+// Picacho patch.
+/// As `NonZeroRect::bbox_transform`, which panics on a result that overflows.
+fn bbox_transform(rect: crate::NonZeroRect, bbox: crate::NonZeroRect) -> Option<crate::NonZeroRect> {
+    crate::NonZeroRect::from_xywh(
+        rect.x() * bbox.width() + bbox.x(),
+        rect.y() * bbox.height() + bbox.y(),
+        rect.width() * bbox.width(),
+        rect.height() * bbox.height(),
+    )
 }

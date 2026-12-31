@@ -125,7 +125,11 @@ pub(crate) fn convert(
             }
             _ => NonZeroRect::from_xywh(-0.1, -0.1, 1.2, 1.2).unwrap(),
         };
-        let region = convert_rect(region.bbox_transform(object_bbox));
+        // Picacho patch: a box too large to be one is an invalid region.
+        let Some(region) = super::bbox_transform(region, object_bbox) else {
+            continue;
+        };
+        let region = convert_rect(region);
 
         let mut filter = filtra_types::Filter::from_functions(&[function], region);
         filter.region = region;
@@ -214,7 +218,8 @@ fn convert_url(
 
     if units == Units::ObjectBoundingBox {
         if let Some(object_bbox) = object_bbox {
-            rect = rect.bbox_transform(object_bbox);
+            // Picacho patch: as above.
+            rect = super::bbox_transform(rect, object_bbox).ok_or(())?;
         } else {
             log::warn!("Filters on zero-sized shapes are not allowed.");
             return Err(());

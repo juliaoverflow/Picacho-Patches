@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::collections::hash_map::Entry;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
@@ -26,6 +27,8 @@ struct FontdbState {
     /// The data of each face loaded. Every SVG image inside an SVG has its
     /// own glyph caches and keeps the fonts it used: all of them share this.
     loaded: Mutex<HashMap<ID, FontData>>,
+    /// The data of each file copied: its faces share it.
+    files: Mutex<HashMap<PathBuf, Arc<dyn AsRef<[u8]> + Send + Sync>>>,
 }
 
 impl FontdbState {
@@ -42,6 +45,7 @@ impl FontdbState {
             keys,
             covered: Mutex::default(),
             loaded: Mutex::default(),
+            files: Mutex::default(),
         }
     }
 
@@ -62,6 +66,17 @@ impl FontdbState {
         let c = u32::from(c);
         let after = ranges.partition_point(|&(first, _)| first <= c);
         Some(after > 0 && c <= ranges[after - 1].1)
+    }
+
+    fn copied(&self, id: ID) -> Option<FontData> {
+        self.db
+            .with_face_data(id, |data, index| {
+                crate::budget::work(data.len() as u64 / 64).then(|| FontData {
+                    data: Arc::new(data.to_vec()),
+                    index,
+                })
+            })
+            .flatten()
     }
 
     fn id(&self, key: FontKey) -> Option<ID> {
@@ -197,15 +212,24 @@ impl FontResolver for FontdbResolver {
             #[cfg(feature = "memmap-fonts")]
             (fontdb::Source::SharedFile(_, data), index) => Some(FontData { data, index }),
             #[allow(unreachable_patterns)]
-            _ => state
-                .db
-                .with_face_data(id, |data, index| {
-                    crate::budget::work(data.len() as u64 / 64).then(|| FontData {
-                        data: Arc::new(data.to_vec()),
+            (fontdb::Source::File(path), index) => {
+                let mut files = state.files.lock().unwrap_or_else(PoisonError::into_inner);
+                match files.get(&path) {
+                    Some(data) => Some(FontData {
+                        data: data.clone(),
                         index,
-                    })
-                })
-                .flatten(),
+                    }),
+                    None => {
+                        let data = state.copied(id);
+                        if let Some(data) = &data {
+                            files.insert(path, data.data.clone());
+                        }
+                        data
+                    }
+                }
+            }
+            #[allow(unreachable_patterns)]
+            _ => state.copied(id),
         }?;
         loaded.insert(id, data.clone());
         Some(data)

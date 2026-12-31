@@ -1,0 +1,114 @@
+Spans within a pixel, rows past the canvas, very many segments
+
+diff --git a/src/alpha_runs.rs b/src/alpha_runs.rs
+index d55a404..264b610 100644
+--- a/src/alpha_runs.rs
++++ b/src/alpha_runs.rs
+@@ -100,6 +100,7 @@ impl AlphaRuns {
+             debug_assert!(tmp <= 256);
+             // was (tmp >> 7), but that seems wrong if we're trying to catch 256
+             self.alpha[alpha_offset + x] = (tmp - (tmp >> 8)) as u8;
++            last_alpha_offset = alpha_offset + x;
+ 
+             runs_offset += x + 1;
+             alpha_offset += x + 1;
+@@ -231,3 +232,16 @@ impl AlphaRuns {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    // Or the next span walks the row's runs from the start again.
++    #[test]
++    fn a_span_within_one_pixel_moves_the_offset() {
++        let mut runs = AlphaRuns::new(LengthU32::new(100).unwrap());
++        assert_eq!(runs.add(5, 10, 0, 0, 64, 0), 5);
++        assert_eq!(runs.add(9, 10, 0, 0, 64, 5), 9);
++    }
++}
+diff --git a/src/scan/path.rs b/src/scan/path.rs
+index 61e9b65..3abdf8a 100644
+--- a/src/scan/path.rs
++++ b/src/scan/path.rs
+@@ -107,6 +107,11 @@ pub fn fill_path_impl(
+     path_contained_in_clip: bool,
+     blitter: &mut dyn Blitter,
+ ) {
++    #[cfg(feature = "std")]
++    if crate::steps::refuses(path.len()) {
++        return;
++    }
++
+     let shifted_clip = match ShiftedIntRect::new(clip_rect, shift_edges_up) {
+         Some(v) => v,
+         None => return,
+@@ -161,8 +166,8 @@ pub fn fill_path_impl(
+         ..LineEdge::default()
+     }));
+ 
+-    start_y <<= shift_edges_up;
+-    stop_y <<= shift_edges_up;
++    start_y = start_y.saturating_mul(1 << shift_edges_up);
++    stop_y = stop_y.saturating_mul(1 << shift_edges_up);
+ 
+     let top = shifted_clip.shifted().y() as i32;
+     if !path_contained_in_clip && start_y < top {
+@@ -183,6 +188,9 @@ pub fn fill_path_impl(
+         Err(_) => return,
+     };
+ 
++    if start_y >= stop_y {
++        return;
++    }
+     // TODO: walk_simple_edges
+ 
+     walk_edges(
+diff --git a/src/steps.rs b/src/steps.rs
+index 6008806..95b7738 100644
+--- a/src/steps.rs
++++ b/src/steps.rs
+@@ -20,6 +20,22 @@ pub fn set_limit(steps: u64) -> u64 {
+     LEFT.with(|left| left.replace(steps))
+ }
+ 
++/// The most segments one path filled under a limit may have: the edges of all
++/// of them are held at once, and stroking makes many of each curve.
++const MOST_SEGMENTS: usize = 1 << 21;
++
++/// Whether a fill of `segments` is left out: too many under a limit, which is
++/// then spent.
++pub(crate) fn refuses(segments: usize) -> bool {
++    LEFT.with(|left| {
++        let refused = left.get() != u64::MAX && segments > MOST_SEGMENTS;
++        if refused {
++            left.set(0);
++        }
++        refused
++    })
++}
++
+ /// What is left of the limit.
+ pub fn left() -> u64 {
+     LEFT.with(Cell::get)
+@@ -33,3 +49,18 @@ pub(crate) fn take(steps: u64) -> bool {
+         now > 0
+     })
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_path_of_very_many_segments_is_left_out_under_a_limit() {
++        assert!(!refuses(MOST_SEGMENTS + 1));
++        set_limit(1 << 40);
++        assert!(!refuses(MOST_SEGMENTS));
++        assert!(refuses(MOST_SEGMENTS + 1));
++        assert_eq!(left(), 0);
++        set_limit(u64::MAX);
++    }
++}

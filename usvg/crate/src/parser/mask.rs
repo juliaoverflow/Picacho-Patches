@@ -55,7 +55,8 @@ pub(crate) fn convert(
     let mut mask_all = false;
     if units == Units::ObjectBoundingBox {
         if let Some(bbox) = object_bbox() {
-            rect = rect.bbox_transform(bbox);
+            // Picacho patch: a box too large to be one is an invalid size.
+            rect = super::bbox_transform(rect, bbox)?;
         } else {
             // When mask units are `objectBoundingBox` and bbox is zero-sized - the whole
             // element should be masked.

@@ -1,0 +1,323 @@
+Boxes, curves, pictures and fonts that took more than their price
+
+diff --git a/src/budget.rs b/src/budget.rs
+index 28af9d0..80f2ac8 100644
+--- a/src/budget.rs
++++ b/src/budget.rs
+@@ -186,7 +186,12 @@ pub fn pixels_left() -> u64 {
+ }
+ 
+ /// The most pieces the curves of one path may be cut into.
+-pub const MOST_PIECES: u64 = 1 << 20;
++pub const MOST_PIECES: u64 = 1 << 18;
++
++/// The longest curve, with the width of its line, in pixels on the canvas,
++/// that is stroked or dashed. Past some such size the stroker's `f32` can't meet
++/// its tolerance any more, and it cuts a curve into pieces without end.
++const LONGEST_CURVE: f64 = (1 << 20) as f64;
+ 
+ /// Into how many pieces stroking or dashing `path`, `width` wide and drawn
+ /// with `transform`, cuts its curves, beyond the few a curve of an ordinary
+@@ -204,6 +209,9 @@ pub fn curve_pieces(path: &tiny_skia_path::Path, width: f32, transform: tiny_ski
+             let dy = f64::from(pair[1].y) - f64::from(pair[0].y);
+             length += dx.hypot(dy);
+         }
++        if length * scale > LONGEST_CURVE {
++            return u64::MAX;
++        }
+         // A cast of what isn't a number is zero.
+         ((length * scale).sqrt() as u64).saturating_sub(8)
+     };
+diff --git a/src/parser/filter.rs b/src/parser/filter.rs
+index e1b172c..c73cf40 100644
+--- a/src/parser/filter.rs
++++ b/src/parser/filter.rs
+@@ -125,7 +125,11 @@ pub(crate) fn convert(
+             }
+             _ => NonZeroRect::from_xywh(-0.1, -0.1, 1.2, 1.2).unwrap(),
+         };
+-        let region = convert_rect(region.bbox_transform(object_bbox));
++        // Picacho patch: a box too large to be one is an invalid region.
++        let Some(region) = super::bbox_transform(region, object_bbox) else {
++            continue;
++        };
++        let region = convert_rect(region);
+ 
+         let mut filter = filtra_types::Filter::from_functions(&[function], region);
+         filter.region = region;
+@@ -214,7 +218,8 @@ fn convert_url(
+ 
+     if units == Units::ObjectBoundingBox {
+         if let Some(object_bbox) = object_bbox {
+-            rect = rect.bbox_transform(object_bbox);
++            // Picacho patch: as above.
++            rect = super::bbox_transform(rect, object_bbox).ok_or(())?;
+         } else {
+             log::warn!("Filters on zero-sized shapes are not allowed.");
+             return Err(());
+diff --git a/src/parser/image.rs b/src/parser/image.rs
+index 369bbc6..546e0b2 100644
+--- a/src/parser/image.rs
++++ b/src/parser/image.rs
+@@ -317,7 +317,16 @@ pub(crate) fn convert_inner(
+     Some(())
+ }
+ 
++// Picacho patch.
+ pub(crate) fn get_href_data(href: &str, state: &converter::State) -> Option<ImageKind> {
++    let kind = resolve_href_data(href, state)?;
++    if !crate::budget::active() {
++        return Some(kind);
++    }
++    super::raster::plain(kind)
++}
++
++fn resolve_href_data(href: &str, state: &converter::State) -> Option<ImageKind> {
+     // Decoded again, and kept, for each element that shows it.
+     if !crate::budget::work(16 + href.len() as u64 / 16) {
+         return None;
+diff --git a/src/parser/mask.rs b/src/parser/mask.rs
+index 3a4ad7a..b26d30a 100644
+--- a/src/parser/mask.rs
++++ b/src/parser/mask.rs
+@@ -55,7 +55,8 @@ pub(crate) fn convert(
+     let mut mask_all = false;
+     if units == Units::ObjectBoundingBox {
+         if let Some(bbox) = object_bbox() {
+-            rect = rect.bbox_transform(bbox);
++            // Picacho patch: a box too large to be one is an invalid size.
++            rect = super::bbox_transform(rect, bbox)?;
+         } else {
+             // When mask units are `objectBoundingBox` and bbox is zero-sized - the whole
+             // element should be masked.
+diff --git a/src/parser/mod.rs b/src/parser/mod.rs
+index bf81526..01cbdfc 100644
+--- a/src/parser/mod.rs
++++ b/src/parser/mod.rs
+@@ -9,6 +9,7 @@ mod marker;
+ mod mask;
+ mod options;
+ mod paint_server;
++mod raster;
+ mod shapes;
+ mod style;
+ mod svgtree;
+@@ -256,3 +257,14 @@ pub(crate) fn f32_bound(min: f32, val: f32, max: f32) -> f32 {
+         min
+     }
+ }
++
++// Picacho patch.
++/// As `NonZeroRect::bbox_transform`, which panics on a result that overflows.
++fn bbox_transform(rect: crate::NonZeroRect, bbox: crate::NonZeroRect) -> Option<crate::NonZeroRect> {
++    crate::NonZeroRect::from_xywh(
++        rect.x() * bbox.width() + bbox.x(),
++        rect.y() * bbox.height() + bbox.y(),
++        rect.width() * bbox.width(),
++        rect.height() * bbox.height(),
++    )
++}
+diff --git a/src/parser/paint_server.rs b/src/parser/paint_server.rs
+index 1555e25..63353d8 100644
+--- a/src/parser/paint_server.rs
++++ b/src/parser/paint_server.rs
+@@ -1058,7 +1058,8 @@ impl Paint {
+             }
+             Paint::Pattern(patt) => {
+                 let rect = if patt.units == Units::ObjectBoundingBox {
+-                    patt.rect.bbox_transform(bbox)
++                    // Picacho patch: a box too large to be one is left as it is.
++                    super::bbox_transform(patt.rect, bbox).unwrap_or(patt.rect)
+                 } else {
+                     patt.rect
+                 };
+diff --git b/src/parser/raster.rs b/src/parser/raster.rs
+new file mode 100644
+index 0000000..b70f8f4
+--- /dev/null
++++ b/src/parser/raster.rs
+@@ -0,0 +1,78 @@
++// SPDX-License-Identifier: Apache-2.0 OR MIT
++
++//! Picacho patch: a picture is decoded anew each time it is drawn, so a tree
++//! holds only one whose decoding takes what its size and its data say.
++
++use std::sync::Arc;
++
++use crate::ImageKind;
++
++/// `kind` as a tree under a budget holds it: a PNG with only the chunks that
++/// make its pixels, a GIF only if its first frame fits its canvas.
++pub(crate) fn plain(kind: ImageKind) -> Option<ImageKind> {
++    match kind {
++        ImageKind::PNG(data) => Some(ImageKind::PNG(png(data))),
++        ImageKind::GIF(data) => fits(&data).then_some(ImageKind::GIF(data)),
++        other => Some(other),
++    }
++}
++
++/// Without the chunks no pixel comes from: a colour profile or a text, which
++/// a decoder may inflate to many times the file.
++fn png(data: Arc<Vec<u8>>) -> Arc<Vec<u8>> {
++    const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
++    if !data.starts_with(SIGNATURE) {
++        return data;
++    }
++    let mut kept = SIGNATURE.to_vec();
++    let mut at = SIGNATURE.len();
++    while let Some(head) = data.get(at..at + 8) {
++        let length = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
++        // The last chunk may be cut short: left to the decoder.
++        let end = at.saturating_add(length).saturating_add(12).min(data.len());
++        if matches!(&head[4..], b"IHDR" | b"PLTE" | b"tRNS" | b"IDAT" | b"IEND") {
++            kept.extend_from_slice(&data[at..end]);
++        }
++        if &head[4..] == b"IEND" {
++            break;
++        }
++        at = end;
++    }
++    if kept.len() == data.len() {
++        return data;
++    }
++    Arc::new(kept)
++}
++
++/// Whether the first frame of a GIF, the one drawn, is no larger than the
++/// canvas, whose size is the one charged.
++fn fits(data: &[u8]) -> bool {
++    let byte = |at: usize| data.get(at).copied();
++    let side = |at: usize| Some(u32::from(u16::from_le_bytes([byte(at)?, byte(at + 1)?])));
++    let first_fits = || {
++        let flags = byte(10)?;
++        let colors = if flags & 0x80 != 0 {
++            3usize << ((flags & 7) + 1)
++        } else {
++            0
++        };
++        let mut at = 13 + colors;
++        // Extensions before the first frame.
++        while byte(at)? == 0x21 {
++            at += 2;
++            loop {
++                let length = usize::from(byte(at)?);
++                at += 1 + length;
++                if length == 0 {
++                    break;
++                }
++            }
++        }
++        if byte(at)? != 0x2C {
++            return None;
++        }
++        Some(side(at + 5)? <= side(6)? && side(at + 7)? <= side(8)?)
++    };
++    // One without a frame draws nothing.
++    first_fits().unwrap_or(true)
++}
+diff --git a/src/parser/shapes.rs b/src/parser/shapes.rs
+index 2a4bd98..4d0af4b 100644
+--- a/src/parser/shapes.rs
++++ b/src/parser/shapes.rs
+@@ -33,7 +33,7 @@ pub(crate) fn convert_path_data(value: &str) -> Option<Arc<Path>> {
+     let mut builder = tiny_skia_path::PathBuilder::new();
+     for (i, segment) in svgtypes::SimplifyingPathParser::from(value).enumerate() {
+         // An arc makes many curves from a few bytes: paid for as they come.
+-        if i % 64 == 63 && !crate::budget::work(16) {
++        if i % 64 == 63 && !crate::budget::work(64) {
+             break;
+         }
+ 
+diff --git a/src/text/fontdb.rs b/src/text/fontdb.rs
+index 8101bfb..0c93b15 100644
+--- a/src/text/fontdb.rs
++++ b/src/text/fontdb.rs
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: Apache-2.0 OR MIT
+ 
+ use std::collections::HashMap;
++use std::path::PathBuf;
+ use std::collections::hash_map::Entry;
+ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+ 
+@@ -26,6 +27,8 @@ struct FontdbState {
+     /// The data of each face loaded. Every SVG image inside an SVG has its
+     /// own glyph caches and keeps the fonts it used: all of them share this.
+     loaded: Mutex<HashMap<ID, FontData>>,
++    /// The data of each file copied: its faces share it.
++    files: Mutex<HashMap<PathBuf, Arc<dyn AsRef<[u8]> + Send + Sync>>>,
+ }
+ 
+ impl FontdbState {
+@@ -42,6 +45,7 @@ impl FontdbState {
+             keys,
+             covered: Mutex::default(),
+             loaded: Mutex::default(),
++            files: Mutex::default(),
+         }
+     }
+ 
+@@ -64,6 +68,17 @@ impl FontdbState {
+         Some(after > 0 && c <= ranges[after - 1].1)
+     }
+ 
++    fn copied(&self, id: ID) -> Option<FontData> {
++        self.db
++            .with_face_data(id, |data, index| {
++                crate::budget::work(data.len() as u64 / 64).then(|| FontData {
++                    data: Arc::new(data.to_vec()),
++                    index,
++                })
++            })
++            .flatten()
++    }
++
+     fn id(&self, key: FontKey) -> Option<ID> {
+         self.ids.get(usize::try_from(key.0).ok()?).copied()
+     }
+@@ -197,15 +212,24 @@ impl FontResolver for FontdbResolver {
+             #[cfg(feature = "memmap-fonts")]
+             (fontdb::Source::SharedFile(_, data), index) => Some(FontData { data, index }),
+             #[allow(unreachable_patterns)]
+-            _ => state
+-                .db
+-                .with_face_data(id, |data, index| {
+-                    crate::budget::work(data.len() as u64 / 64).then(|| FontData {
+-                        data: Arc::new(data.to_vec()),
++            (fontdb::Source::File(path), index) => {
++                let mut files = state.files.lock().unwrap_or_else(PoisonError::into_inner);
++                match files.get(&path) {
++                    Some(data) => Some(FontData {
++                        data: data.clone(),
+                         index,
+-                    })
+-                })
+-                .flatten(),
++                    }),
++                    None => {
++                        let data = state.copied(id);
++                        if let Some(data) = &data {
++                            files.insert(path, data.data.clone());
++                        }
++                        data
++                    }
++                }
++            }
++            #[allow(unreachable_patterns)]
++            _ => state.copied(id),
+         }?;
+         loaded.insert(id, data.clone());
+         Some(data)
+diff --git a/src/text/layout.rs b/src/text/layout.rs
+index def709a..c81d455 100644
+--- a/src/text/layout.rs
++++ b/src/text/layout.rs
+@@ -467,8 +467,6 @@ pub(crate) fn convert_decoration(
+     decoration_spans: &[DecorationSpan],
+     transform: Transform,
+ ) -> Option<Path> {
+-    debug_assert!(!decoration_spans.is_empty());
+-
+     let thickness = font.underline_thickness(span.font_size.get());
+ 
+     let mut builder = tiny_skia_path::PathBuilder::new();

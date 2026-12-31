@@ -55,6 +55,10 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node, Affine)>
                 // The canvas space bounds of the group's layer, when it is clipped by a mask
                 let mut layer_bounds = None;
                 let did_push_layer = if let Some((path, fill, path_transform)) = clip_shape {
+                    // The scene keeps a copy of the path.
+                    if !budget::work(6 * path.data().len() as u64) {
+                        return;
+                    }
                     // A clip-path made of a single shape can clip the layer directly
                     scene.push_layer(
                         fill,
@@ -216,7 +220,9 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node, Affine)>
                             let size = img.size();
                             let pixels =
                                 (size.width() as u64).saturating_mul(size.height() as u64);
-                            if !budget::pictures(pixels) {
+                            // Its data is gone through too.
+                            let data = util::raster_len(img.kind()) as u64;
+                            if !budget::pictures(pixels) || !budget::work(data / 128) {
                                 return;
                             }
 

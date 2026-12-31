@@ -347,6 +347,17 @@ pub(crate) fn default_error_handler<S: PaintScene>(
 }
 
 #[cfg(feature = "image")]
+pub(crate) fn raster_len(img: &usvg::ImageKind) -> usize {
+    match img {
+        usvg::ImageKind::JPEG(data)
+        | usvg::ImageKind::PNG(data)
+        | usvg::ImageKind::GIF(data)
+        | usvg::ImageKind::WEBP(data) => data.len(),
+        usvg::ImageKind::SVG(_) => 0,
+    }
+}
+
+#[cfg(feature = "image")]
 pub(crate) fn decode_raw_raster_image(
     img: &usvg::ImageKind,
 ) -> Result<image::RgbaImage, image::ImageError> {

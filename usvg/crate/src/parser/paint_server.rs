@@ -1058,7 +1058,8 @@ impl Paint {
             }
             Paint::Pattern(patt) => {
                 let rect = if patt.units == Units::ObjectBoundingBox {
-                    patt.rect.bbox_transform(bbox)
+                    // Picacho patch: a box too large to be one is left as it is.
+                    super::bbox_transform(patt.rect, bbox).unwrap_or(patt.rect)
                 } else {
                     patt.rect
                 };

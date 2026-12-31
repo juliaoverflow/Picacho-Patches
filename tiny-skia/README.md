@@ -21,6 +21,15 @@ with it.
 
 Remove when tiny-skia does both.
 
+### 0002 Spans, rows and segments
+
+- A span within one pixel moves the place its row is added to on from there.
+- A path whose rows all lie past the picture draws nothing.
+- Under a limit, a path of more than 2^21 segments, whose edges are all held at
+  once, isn't filled.
+
+Remove when tiny-skia does these.
+
 ## Upgrading
 
 ```sh

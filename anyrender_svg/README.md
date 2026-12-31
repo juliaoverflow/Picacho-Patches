@@ -22,6 +22,10 @@ Picacho's `display/html/svg_limits_tests.rs` checks this.
 
 Remove when anyrender_svg bounds what one SVG records.
 
+### 0002 Copies
+
+The path that clips a layer and a picture's data are charged too.
+
 ## Upgrading
 
 ```sh

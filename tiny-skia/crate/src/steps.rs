@@ -20,6 +20,22 @@ pub fn set_limit(steps: u64) -> u64 {
     LEFT.with(|left| left.replace(steps))
 }
 
+/// The most segments one path filled under a limit may have: the edges of all
+/// of them are held at once, and stroking makes many of each curve.
+const MOST_SEGMENTS: usize = 1 << 21;
+
+/// Whether a fill of `segments` is left out: too many under a limit, which is
+/// then spent.
+pub(crate) fn refuses(segments: usize) -> bool {
+    LEFT.with(|left| {
+        let refused = left.get() != u64::MAX && segments > MOST_SEGMENTS;
+        if refused {
+            left.set(0);
+        }
+        refused
+    })
+}
+
 /// What is left of the limit.
 pub fn left() -> u64 {
     LEFT.with(Cell::get)
@@ -32,4 +48,19 @@ pub(crate) fn take(steps: u64) -> bool {
         left.set(now);
         now > 0
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_of_very_many_segments_is_left_out_under_a_limit() {
+        assert!(!refuses(MOST_SEGMENTS + 1));
+        set_limit(1 << 40);
+        assert!(!refuses(MOST_SEGMENTS));
+        assert!(refuses(MOST_SEGMENTS + 1));
+        assert_eq!(left(), 0);
+        set_limit(u64::MAX);
+    }
 }

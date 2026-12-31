@@ -317,7 +317,16 @@ pub(crate) fn convert_inner(
     Some(())
 }
 
+// Picacho patch.
 pub(crate) fn get_href_data(href: &str, state: &converter::State) -> Option<ImageKind> {
+    let kind = resolve_href_data(href, state)?;
+    if !crate::budget::active() {
+        return Some(kind);
+    }
+    super::raster::plain(kind)
+}
+
+fn resolve_href_data(href: &str, state: &converter::State) -> Option<ImageKind> {
     // Decoded again, and kept, for each element that shows it.
     if !crate::budget::work(16 + href.len() as u64 / 16) {
         return None;

@@ -100,6 +100,7 @@ impl AlphaRuns {
             debug_assert!(tmp <= 256);
             // was (tmp >> 7), but that seems wrong if we're trying to catch 256
             self.alpha[alpha_offset + x] = (tmp - (tmp >> 8)) as u8;
+            last_alpha_offset = alpha_offset + x;
 
             runs_offset += x + 1;
             alpha_offset += x + 1;
@@ -229,5 +230,18 @@ impl AlphaRuns {
             alpha_i += n_usize;
             x -= n_i32;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Or the next span walks the row's runs from the start again.
+    #[test]
+    fn a_span_within_one_pixel_moves_the_offset() {
+        let mut runs = AlphaRuns::new(LengthU32::new(100).unwrap());
+        assert_eq!(runs.add(5, 10, 0, 0, 64, 0), 5);
+        assert_eq!(runs.add(9, 10, 0, 0, 64, 5), 9);
     }
 }

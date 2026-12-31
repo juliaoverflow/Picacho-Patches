@@ -32,6 +32,12 @@ their stops, filter steps by what each takes to set up, a picture's data each
 time it is decoded, and the rasterizer's own steps, through tiny-skia's 0001,
 which resvg needs from here on. `filtra` 0.1.1 is required, for `Plan`.
 
+### 0003 Prices
+
+Round caps and joins, the two sides of each dash, and tiles and pictures that
+are resampled when drawn are charged what they take; one path is cut into a
+bounded number of dashes.
+
 ## Upgrading
 
 ```sh

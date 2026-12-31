@@ -107,6 +107,11 @@ pub fn fill_path_impl(
     path_contained_in_clip: bool,
     blitter: &mut dyn Blitter,
 ) {
+    #[cfg(feature = "std")]
+    if crate::steps::refuses(path.len()) {
+        return;
+    }
+
     let shifted_clip = match ShiftedIntRect::new(clip_rect, shift_edges_up) {
         Some(v) => v,
         None => return,
@@ -161,8 +166,8 @@ pub fn fill_path_impl(
         ..LineEdge::default()
     }));
 
-    start_y <<= shift_edges_up;
-    stop_y <<= shift_edges_up;
+    start_y = start_y.saturating_mul(1 << shift_edges_up);
+    stop_y = stop_y.saturating_mul(1 << shift_edges_up);
 
     let top = shifted_clip.shifted().y() as i32;
     if !path_contained_in_clip && start_y < top {
@@ -183,6 +188,9 @@ pub fn fill_path_impl(
         Err(_) => return,
     };
 
+    if start_y >= stop_y {
+        return;
+    }
     // TODO: walk_simple_edges
 
     walk_edges(
