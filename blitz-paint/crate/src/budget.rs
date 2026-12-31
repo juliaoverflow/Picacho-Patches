@@ -31,7 +31,7 @@ pub(crate) struct Budget(
     /// The SVG pictures drawn so far, each with what drawing it again takes
     /// at each scale step it was counted for.
     #[cfg(feature = "svg")]
-    RefCell<HashMap<usize, Vec<(i32, Cost)>>>,
+    RefCell<HashMap<usize, Vec<((i32, i32), Cost)>>>,
     /// What is left of [`FREE_UNITS`] for first drawings.
     #[cfg(feature = "svg")]
     Cell<usize>,
@@ -88,15 +88,21 @@ impl Budget {
             }
             Entry::Occupied(mut drawn) => {
                 let counted = drawn.get_mut();
-                let cost = match counted.iter().find(|(at, _)| *at == step) {
-                    Some(&(_, cost)) => cost,
+                match counted.iter().find(|(at, _)| *at == step) {
+                    Some(&(_, cost)) => self.take_if_there(cost.units(transform)),
                     None => {
-                        let cost = cost(tree, step, LIMIT + 1);
+                        // Counting is work too: no further than what is left,
+                        // which is halved when the count doesn't fit, as for
+                        // first drawings.
+                        let cost = cost(tree, step, self.0.get() + 1);
                         counted.push((step, cost));
-                        cost
+                        let paid = self.take_if_there(cost.units(transform));
+                        if !paid {
+                            self.0.set(self.0.get() / 2);
+                        }
+                        paid
                     }
-                };
-                self.take_if_there(cost.units(transform))
+                }
             }
         }
     }

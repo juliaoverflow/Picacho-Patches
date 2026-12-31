@@ -1,0 +1,204 @@
+Counting an SVG follows each axis and a clip path's bounds, pays for counting again, and dashes are looked for once a pattern
+
+diff --git a/src/budget.rs b/src/budget.rs
+index 7e46527..5d10504 100644
+--- a/src/budget.rs
++++ b/src/budget.rs
+@@ -31,7 +31,7 @@ pub(crate) struct Budget(
+     /// The SVG pictures drawn so far, each with what drawing it again takes
+     /// at each scale step it was counted for.
+     #[cfg(feature = "svg")]
+-    RefCell<HashMap<usize, Vec<(i32, Cost)>>>,
++    RefCell<HashMap<usize, Vec<((i32, i32), Cost)>>>,
+     /// What is left of [`FREE_UNITS`] for first drawings.
+     #[cfg(feature = "svg")]
+     Cell<usize>,
+@@ -88,15 +88,21 @@ impl Budget {
+             }
+             Entry::Occupied(mut drawn) => {
+                 let counted = drawn.get_mut();
+-                let cost = match counted.iter().find(|(at, _)| *at == step) {
+-                    Some(&(_, cost)) => cost,
++                match counted.iter().find(|(at, _)| *at == step) {
++                    Some(&(_, cost)) => self.take_if_there(cost.units(transform)),
+                     None => {
+-                        let cost = cost(tree, step, LIMIT + 1);
++                        // Counting is work too: no further than what is left,
++                        // which is halved when the count doesn't fit, as for
++                        // first drawings.
++                        let cost = cost(tree, step, self.0.get() + 1);
+                         counted.push((step, cost));
+-                        cost
++                        let paid = self.take_if_there(cost.units(transform));
++                        if !paid {
++                            self.0.set(self.0.get() / 2);
++                        }
++                        paid
+                     }
+-                };
+-                self.take_if_there(cost.units(transform))
++                }
+             }
+         }
+     }
+diff --git a/src/svg_budget.rs b/src/svg_budget.rs
+index 4b67ca3..453e614 100644
+--- a/src/svg_budget.rs
++++ b/src/svg_budget.rs
+@@ -52,16 +52,17 @@ impl Cost {
+     }
+ }
+ 
+-/// The power of two `transform` enlarges by, at most: a [`Cost`] holds for all
+-/// transforms of one.
+-pub(crate) fn scale_step(transform: Affine) -> i32 {
++/// The power of two `transform` enlarges each axis by, at most: a [`Cost`]
++/// holds for all transforms of one pair.
++pub(crate) fn scale_step(transform: Affine) -> (i32, i32) {
+     let [a, b, c, d, _, _] = transform.as_coeffs();
+-    (a.hypot(b).max(c.hypot(d)).log2().ceil() as i32).clamp(-20, 20)
++    let step = |scale: f64| (scale.log2().ceil() as i32).clamp(-20, 20);
++    (step(a.hypot(b)), step(c.hypot(d)))
+ }
+ 
+-/// What `tree` records at a scale of `step`. No more of it is looked at than
++/// What `tree` records at scales of `step`. No more of it is looked at than
+ /// `most` units of shapes.
+-pub(crate) fn cost(tree: &usvg::Tree, step: i32, most: usize) -> Cost {
++pub(crate) fn cost(tree: &usvg::Tree, step: (i32, i32), most: usize) -> Cost {
+     let mut count = Count {
+         cost: Cost {
+             shapes: 0,
+@@ -69,7 +70,11 @@ pub(crate) fn cost(tree: &usvg::Tree, step: i32, most: usize) -> Cost {
+             down: 0.0,
+         },
+         most: most.saturating_mul(SHAPES_PER_UNIT),
+-        longest: LONGEST_EDGE / 2f64.powi(step),
++        longest: (
++            LONGEST_EDGE / 2f64.powi(step.0),
++            LONGEST_EDGE / 2f64.powi(step.1),
++        ),
++        clipping: None,
+         patterns: HashSet::new(),
+     };
+     count.group(tree.root(), Affine::IDENTITY);
+@@ -83,8 +88,11 @@ fn to_affine(t: usvg::Transform) -> Affine {
+ struct Count {
+     cost: Cost,
+     most: usize,
+-    /// [`LONGEST_EDGE`] in the picture's own units.
+-    longest: f64,
++    /// [`LONGEST_EDGE`] in the picture's own units, along each axis.
++    longest: (f64, f64),
++    /// While a clip path is counted: the bounds of what it clips, which the
++    /// layers inside it are made with, not their own.
++    clipping: Option<(Affine, usvg::NonZeroRect)>,
+     /// A pattern is made once for a drawing, for each opacity it is used at.
+     patterns: HashSet<(*const usvg::Pattern, u32)>,
+ }
+@@ -101,8 +109,8 @@ impl Count {
+     /// An edge going `x` and `y`, under `at`.
+     fn edge(&mut self, at: Affine, x: f64, y: f64) {
+         let [a, b, c, d, _, _] = at.as_coeffs();
+-        self.cost.across += (a * x + c * y).abs().min(self.longest);
+-        self.cost.down += (b * x + d * y).abs().min(self.longest);
++        self.cost.across += (a * x + c * y).abs().min(self.longest.0);
++        self.cost.down += (b * x + d * y).abs().min(self.longest.1);
+     }
+ 
+     fn rect(&mut self, at: Affine, width: f32, height: f32) {
+@@ -153,7 +161,8 @@ impl Count {
+             || group.blend_mode() != usvg::BlendMode::Normal
+             || group.opacity().get() < 1.0;
+         let bounds = group.layer_bounding_box();
+-        if let Some(bounds) = bounds.filter(|_| layered) {
++        let clipped = self.clipping.or(bounds.map(|bounds| (at, bounds)));
++        if let Some((at, bounds)) = clipped.filter(|_| layered) {
+             self.layer(at, bounds);
+         }
+         if let Some(region) = group.filters_bounding_box() {
+@@ -175,10 +184,12 @@ impl Count {
+                 return;
+             }
+             self.add(1);
+-            if let Some(bounds) = bounds {
++            if let Some((at, bounds)) = clipped {
+                 self.layer(at, bounds);
+             }
++            let outer = std::mem::replace(&mut self.clipping, clipped);
+             self.group(clip.root(), at * to_affine(clip.transform()));
++            self.clipping = outer;
+         }
+         self.group(group, at);
+     }
+diff --git a/src/svg_dashes.rs b/src/svg_dashes.rs
+index bdc5829..dddbed4 100644
+--- a/src/svg_dashes.rs
++++ b/src/svg_dashes.rs
+@@ -28,6 +28,9 @@ pub(crate) struct Dashes<'a, S> {
+     budget: &'a Budget,
+     /// Patterns looked through already, by their id: what to paint with.
+     patterns: HashMap<u64, Pattern>,
++    /// Whether each holds a dashed stroke, in its patterns included: found
++    /// once for each.
++    holding: HashMap<u64, bool>,
+ }
+ 
+ impl<'a, S: PaintScene> Dashes<'a, S> {
+@@ -36,6 +39,7 @@ impl<'a, S: PaintScene> Dashes<'a, S> {
+             scene,
+             budget,
+             patterns: HashMap::new(),
++            holding: HashMap::new(),
+         }
+     }
+ 
+@@ -53,7 +57,7 @@ impl<'a, S: PaintScene> Dashes<'a, S> {
+         if let Some(known) = self.patterns.get(&pattern.id()) {
+             return known.clone();
+         }
+-        let painted = match dashed(pattern.scene()) {
++        let painted = match holds_dashed(pattern, &mut self.holding) {
+             false => pattern.clone(),
+             true => {
+                 let mut scene = Scene::new();
+@@ -62,9 +66,11 @@ impl<'a, S: PaintScene> Dashes<'a, S> {
+                     scene: &mut scene,
+                     budget: self.budget,
+                     patterns: std::mem::take(&mut self.patterns),
++                    holding: std::mem::take(&mut self.holding),
+                 };
+                 pattern.scene().replay(&mut inner, Affine::IDENTITY);
+                 self.patterns = inner.patterns;
++                self.holding = inner.holding;
+                 Pattern::new(scene, pattern.tile())
+             }
+         };
+@@ -73,17 +79,22 @@ impl<'a, S: PaintScene> Dashes<'a, S> {
+     }
+ }
+ 
+-/// Whether anything in `scene` is stroked dashed, in its patterns included.
+-fn dashed(scene: &Scene) -> bool {
+-    scene.commands.iter().any(|command| {
++/// Whether anything in `pattern` is stroked dashed, in its patterns included.
++fn holds_dashed(pattern: &Pattern, known: &mut HashMap<u64, bool>) -> bool {
++    if let Some(&holds) = known.get(&pattern.id()) {
++        return holds;
++    }
++    let holds = pattern.scene().commands.iter().any(|command| {
+         let brush = match command {
+             RenderCommand::Stroke(stroke) if !stroke.style.dash_pattern.is_empty() => return true,
+             RenderCommand::Stroke(stroke) => &stroke.brush,
+             RenderCommand::Fill(fill) => &fill.brush,
+             _ => return false,
+         };
+-        matches!(brush, Paint::Pattern(pattern) if dashed(pattern.scene()))
+-    })
++        matches!(brush, Paint::Pattern(inner) if holds_dashed(inner, known))
++    });
++    known.insert(pattern.id(), holds);
++    holds
+ }
+ 
+ impl<S: PaintScene> RenderContext for Dashes<'_, S> {

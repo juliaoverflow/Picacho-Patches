@@ -28,6 +28,9 @@ pub(crate) struct Dashes<'a, S> {
     budget: &'a Budget,
     /// Patterns looked through already, by their id: what to paint with.
     patterns: HashMap<u64, Pattern>,
+    /// Whether each holds a dashed stroke, in its patterns included: found
+    /// once for each.
+    holding: HashMap<u64, bool>,
 }
 
 impl<'a, S: PaintScene> Dashes<'a, S> {
@@ -36,6 +39,7 @@ impl<'a, S: PaintScene> Dashes<'a, S> {
             scene,
             budget,
             patterns: HashMap::new(),
+            holding: HashMap::new(),
         }
     }
 
@@ -53,7 +57,7 @@ impl<'a, S: PaintScene> Dashes<'a, S> {
         if let Some(known) = self.patterns.get(&pattern.id()) {
             return known.clone();
         }
-        let painted = match dashed(pattern.scene()) {
+        let painted = match holds_dashed(pattern, &mut self.holding) {
             false => pattern.clone(),
             true => {
                 let mut scene = Scene::new();
@@ -62,9 +66,11 @@ impl<'a, S: PaintScene> Dashes<'a, S> {
                     scene: &mut scene,
                     budget: self.budget,
                     patterns: std::mem::take(&mut self.patterns),
+                    holding: std::mem::take(&mut self.holding),
                 };
                 pattern.scene().replay(&mut inner, Affine::IDENTITY);
                 self.patterns = inner.patterns;
+                self.holding = inner.holding;
                 Pattern::new(scene, pattern.tile())
             }
         };
@@ -73,17 +79,22 @@ impl<'a, S: PaintScene> Dashes<'a, S> {
     }
 }
 
-/// Whether anything in `scene` is stroked dashed, in its patterns included.
-fn dashed(scene: &Scene) -> bool {
-    scene.commands.iter().any(|command| {
+/// Whether anything in `pattern` is stroked dashed, in its patterns included.
+fn holds_dashed(pattern: &Pattern, known: &mut HashMap<u64, bool>) -> bool {
+    if let Some(&holds) = known.get(&pattern.id()) {
+        return holds;
+    }
+    let holds = pattern.scene().commands.iter().any(|command| {
         let brush = match command {
             RenderCommand::Stroke(stroke) if !stroke.style.dash_pattern.is_empty() => return true,
             RenderCommand::Stroke(stroke) => &stroke.brush,
             RenderCommand::Fill(fill) => &fill.brush,
             _ => return false,
         };
-        matches!(brush, Paint::Pattern(pattern) if dashed(pattern.scene()))
-    })
+        matches!(brush, Paint::Pattern(inner) if holds_dashed(inner, known))
+    });
+    known.insert(pattern.id(), holds);
+    holds
 }
 
 impl<S: PaintScene> RenderContext for Dashes<'_, S> {

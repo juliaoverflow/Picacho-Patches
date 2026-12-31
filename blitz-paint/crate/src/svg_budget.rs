@@ -52,16 +52,17 @@ impl Cost {
     }
 }
 
-/// The power of two `transform` enlarges by, at most: a [`Cost`] holds for all
-/// transforms of one.
-pub(crate) fn scale_step(transform: Affine) -> i32 {
+/// The power of two `transform` enlarges each axis by, at most: a [`Cost`]
+/// holds for all transforms of one pair.
+pub(crate) fn scale_step(transform: Affine) -> (i32, i32) {
     let [a, b, c, d, _, _] = transform.as_coeffs();
-    (a.hypot(b).max(c.hypot(d)).log2().ceil() as i32).clamp(-20, 20)
+    let step = |scale: f64| (scale.log2().ceil() as i32).clamp(-20, 20);
+    (step(a.hypot(b)), step(c.hypot(d)))
 }
 
-/// What `tree` records at a scale of `step`. No more of it is looked at than
+/// What `tree` records at scales of `step`. No more of it is looked at than
 /// `most` units of shapes.
-pub(crate) fn cost(tree: &usvg::Tree, step: i32, most: usize) -> Cost {
+pub(crate) fn cost(tree: &usvg::Tree, step: (i32, i32), most: usize) -> Cost {
     let mut count = Count {
         cost: Cost {
             shapes: 0,
@@ -69,7 +70,11 @@ pub(crate) fn cost(tree: &usvg::Tree, step: i32, most: usize) -> Cost {
             down: 0.0,
         },
         most: most.saturating_mul(SHAPES_PER_UNIT),
-        longest: LONGEST_EDGE / 2f64.powi(step),
+        longest: (
+            LONGEST_EDGE / 2f64.powi(step.0),
+            LONGEST_EDGE / 2f64.powi(step.1),
+        ),
+        clipping: None,
         patterns: HashSet::new(),
     };
     count.group(tree.root(), Affine::IDENTITY);
@@ -83,8 +88,11 @@ fn to_affine(t: usvg::Transform) -> Affine {
 struct Count {
     cost: Cost,
     most: usize,
-    /// [`LONGEST_EDGE`] in the picture's own units.
-    longest: f64,
+    /// [`LONGEST_EDGE`] in the picture's own units, along each axis.
+    longest: (f64, f64),
+    /// While a clip path is counted: the bounds of what it clips, which the
+    /// layers inside it are made with, not their own.
+    clipping: Option<(Affine, usvg::NonZeroRect)>,
     /// A pattern is made once for a drawing, for each opacity it is used at.
     patterns: HashSet<(*const usvg::Pattern, u32)>,
 }
@@ -101,8 +109,8 @@ impl Count {
     /// An edge going `x` and `y`, under `at`.
     fn edge(&mut self, at: Affine, x: f64, y: f64) {
         let [a, b, c, d, _, _] = at.as_coeffs();
-        self.cost.across += (a * x + c * y).abs().min(self.longest);
-        self.cost.down += (b * x + d * y).abs().min(self.longest);
+        self.cost.across += (a * x + c * y).abs().min(self.longest.0);
+        self.cost.down += (b * x + d * y).abs().min(self.longest.1);
     }
 
     fn rect(&mut self, at: Affine, width: f32, height: f32) {
@@ -153,7 +161,8 @@ impl Count {
             || group.blend_mode() != usvg::BlendMode::Normal
             || group.opacity().get() < 1.0;
         let bounds = group.layer_bounding_box();
-        if let Some(bounds) = bounds.filter(|_| layered) {
+        let clipped = self.clipping.or(bounds.map(|bounds| (at, bounds)));
+        if let Some((at, bounds)) = clipped.filter(|_| layered) {
             self.layer(at, bounds);
         }
         if let Some(region) = group.filters_bounding_box() {
@@ -175,10 +184,12 @@ impl Count {
                 return;
             }
             self.add(1);
-            if let Some(bounds) = bounds {
+            if let Some((at, bounds)) = clipped {
                 self.layer(at, bounds);
             }
+            let outer = std::mem::replace(&mut self.clipping, clipped);
             self.group(clip.root(), at * to_affine(clip.transform()));
+            self.clipping = outer;
         }
         self.group(group, at);
     }

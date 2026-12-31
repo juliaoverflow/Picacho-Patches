@@ -197,6 +197,17 @@ Picacho's `display/html/svg_budget_tests.rs` checks this.
 
 Remove when anyrender_svg bounds what one SVG records.
 
+### 0014 SVG counting: each axis, clip bounds, counting again
+
+`src/svg_budget.rs`, `src/budget.rs`, `src/svg_dashes.rs`. A picture squeezed
+along one axis is counted by each axis's own scale; a clip path's parts by the
+bounds of what they clip, which they are drawn with; counting a picture again at
+another scale goes no further than what is left of the budget, and halves it
+when the count doesn't fit; and whether a pattern holds a dashed stroke is found
+once for each pattern. Needs 0010, 0012 and 0013.
+
+Remove when upstream bounds what one scene may record.
+
 ## Upgrading
 
 ```sh
