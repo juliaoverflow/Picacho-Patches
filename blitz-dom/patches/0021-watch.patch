@@ -396,10 +396,10 @@ index e78f2d0..127e4fd 100644
              let mut data = unsafe { el.ensure_data() };
 diff --git b/src/watch.rs b/src/watch.rs
 new file mode 100644
-index 0000000..5a384dc
+index 0000000..b8b5370
 --- /dev/null
 +++ b/src/watch.rs
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,105 @@
 +//! Picacho patch: an embedder's watch over one document's work.
 +
 +use std::cell::Cell;
@@ -474,11 +474,14 @@ index 0000000..5a384dc
 +    // SAFETY: set only by `Styling`, which borrows the watch and takes it
 +    // away again as it is dropped.
 +    let watch = unsafe { &*watch };
-+    if steps % EVERY == EVERY - 1 {
++    let over = if steps % EVERY == EVERY - 1 {
 +        watch.over()
 +    } else {
 +        watch.given_up.load(Ordering::Relaxed)
-+    }
++    };
++    // `selectors`' debug assertions walk the siblings twice and compare: a
++    // walk cut short would panic there.
++    over && !cfg!(debug_assertions)
 +}
 +
 +impl BaseDocument {

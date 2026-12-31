@@ -272,7 +272,8 @@ had no way to end. With a watch set, it is asked at each element styled
 (`src/layout/inline/layout.rs`), each element's transforms
 (`src/resolve.rs`), and, during the style traversal, every 64th step to a
 sibling in selector matching (`src/stylo/dom.rs`), where one element can take
-minutes. Once it says to stop, what is left gets no
+minutes.
+(With debug assertions the walk goes on to the element's end.) Once it says to stop, what is left gets no
 styles, boxes or size, nothing more is cached, `resolve` returns, and the
 document stays given up: it neither resolves nor paints again and is only good
 to be dropped. blitz-paint's 0016 asks at each element painted.

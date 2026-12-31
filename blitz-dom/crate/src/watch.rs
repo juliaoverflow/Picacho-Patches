@@ -72,11 +72,14 @@ pub(crate) fn stop_matching() -> bool {
     // SAFETY: set only by `Styling`, which borrows the watch and takes it
     // away again as it is dropped.
     let watch = unsafe { &*watch };
-    if steps % EVERY == EVERY - 1 {
+    let over = if steps % EVERY == EVERY - 1 {
         watch.over()
     } else {
         watch.given_up.load(Ordering::Relaxed)
-    }
+    };
+    // `selectors`' debug assertions walk the siblings twice and compare: a
+    // walk cut short would panic there.
+    over && !cfg!(debug_assertions)
 }
 
 impl BaseDocument {
