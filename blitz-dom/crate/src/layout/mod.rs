@@ -789,6 +789,11 @@ impl taffy::CacheTree for LayoutPassState<'_> {
         node_id: NodeId,
         inputs: &taffy::LayoutInput,
     ) -> Option<taffy::LayoutOutput> {
+        // Picacho patch: given up, every box left gets no size, its layout
+        // algorithm never run.
+        if self.watch.over() {
+            return Some(taffy::LayoutOutput::HIDDEN);
+        }
         self.node_from_id(node_id)
             .try_layout_data()?
             .cache
@@ -802,6 +807,10 @@ impl taffy::CacheTree for LayoutPassState<'_> {
         inputs: &taffy::LayoutInput,
         layout_output: taffy::LayoutOutput,
     ) {
+        // What was worked out from boxes given no size isn't kept.
+        if self.given_up() {
+            return;
+        }
         self.node_from_id_mut(node_id)
             .cache_mut()
             .store(inputs, layout_output);

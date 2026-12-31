@@ -226,7 +226,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     /// This assumes styles are resolved and layout is complete.
     /// Make sure you do those before trying to render
     pub fn paint_scene(&self, scene: &mut impl PaintScene) {
-        if self.dom.has_pending_critical_resources() {
+        // Picacho patch: a document given up has boxes with no layout.
+        if self.dom.has_pending_critical_resources() || self.dom.as_ref().given_up() {
             return;
         }
 
@@ -526,6 +527,11 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         parent_style_transform: Affine,
         clip_rect: Rect,
     ) {
+        // Picacho patch: a document given up is painted no further.
+        if self.dom.as_ref().ask_watch() {
+            return;
+        }
+
         let node = &self.dom.as_ref().tree()[node_id];
 
         // Only draw elements with a style

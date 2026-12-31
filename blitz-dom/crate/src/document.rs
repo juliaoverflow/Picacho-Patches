@@ -286,6 +286,8 @@ pub struct BaseDocument {
     pub(crate) media_preferences: crate::stylo::MediaPreferences,
     /// Strategy for Stylo's style traversal during `resolve`.
     pub(crate) style_threading: StyleThreading,
+    /// Picacho patch: see [`Self::set_watch`].
+    pub(crate) watch: crate::watch::Watch,
     /// Whether incremental layout is enabled for this document. When disabled,
     /// every node is treated as damaged on every `resolve`, so the same damage
     /// pipeline reconstructs and relays out the whole tree.
@@ -612,6 +614,7 @@ impl BaseDocument {
             media_device_pixel_ratio: None,
             media_preferences: Default::default(),
             style_threading: config.style_threading,
+            watch: Default::default(),
             incremental_layout: config.incremental.unwrap_or(true),
             time_origin: config.time_origin,
             frame_time: config.time_origin,

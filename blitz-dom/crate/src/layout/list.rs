@@ -44,6 +44,10 @@ pub(super) fn collect_list_item_children(
 ) {
     let step = if reversed { -1 } else { 1 };
     for child in doc.nodes[node_id].children.clone() {
+        // Picacho patch: each marker is shaped.
+        if doc.ask_watch() {
+            return;
+        }
         // What the marker being replaced held is free again.
         if let Some(element_data) = doc.nodes[child].element_data_mut()
             && let Some(old) = element_data.list_item_data.take()

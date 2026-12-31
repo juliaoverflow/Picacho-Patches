@@ -69,6 +69,8 @@ pub mod traversal;
 /// Versioned storage for the nodes of the DOM tree.
 mod tree;
 
+mod watch;
+
 mod url;
 
 pub use cssom::{CssRuleInfo, CssomError};
@@ -108,6 +110,7 @@ pub use parley::FontContext;
 pub use scrolling::{ScrollBehavior, ScrollLogicalPosition};
 pub use stylo::UserAgentStylesheet;
 pub use tree::NodeTree;
+pub use watch::WatchFn;
 
 /// Convert a Blitz [`NodeId`] into a [`taffy::NodeId`] (which wraps a `u64`).
 #[inline]

@@ -19,12 +19,14 @@ use crate::{
         TextBrush, TextLayout,
     },
     text::parley::stylo_to_parley,
+    watch::Watch,
 };
 use parley_web::{CaseTransform, InlineBuilder, InlineBuilderScratch};
 
 type Builder<'a> = InlineBuilder<'a, TextBrush>;
 
 pub(crate) fn build_inline_layout_into(
+    watch: &Watch,
     nodes: &crate::NodeTree,
     layout_ctx: &mut LayoutContext<TextBrush>,
     font_ctx: &mut FontContext,
@@ -100,7 +102,11 @@ pub(crate) fn build_inline_layout_into(
     let boxes = &mut text_layout.boxes;
     boxes.clear();
 
-    build_inline_children(&mut builder, boxes, nodes, root_node);
+    build_inline_children(watch, &mut builder, boxes, nodes, root_node);
+    // Picacho patch: given up, what was gathered isn't shaped.
+    if watch.over() {
+        return;
+    }
 
     let (text, offset_map) = builder.build_into(&mut text_layout.layout);
     text_layout.text = text;
@@ -108,28 +114,33 @@ pub(crate) fn build_inline_layout_into(
     return;
 
     fn build_inline_children(
+        watch: &Watch,
         builder: &mut Builder,
         boxes: &mut Vec<InlineLayoutBox>,
         nodes: &crate::NodeTree,
         node: &crate::Node,
     ) {
         if let Some(before_id) = node.before() {
-            build_inline_layout_recursive(builder, boxes, nodes, before_id);
+            build_inline_layout_recursive(watch, builder, boxes, nodes, before_id);
         }
         for &child_id in node.children.iter() {
-            build_inline_layout_recursive(builder, boxes, nodes, child_id);
+            build_inline_layout_recursive(watch, builder, boxes, nodes, child_id);
         }
         if let Some(after_id) = node.after() {
-            build_inline_layout_recursive(builder, boxes, nodes, after_id);
+            build_inline_layout_recursive(watch, builder, boxes, nodes, after_id);
         }
     }
 
     fn build_inline_layout_recursive(
+        watch: &Watch,
         builder: &mut Builder,
         boxes: &mut Vec<InlineLayoutBox>,
         nodes: &crate::NodeTree,
         node_id: NodeId,
     ) {
+        if watch.over() {
+            return;
+        }
         let node = &nodes[node_id];
 
         let style = node.primary_styles();
@@ -170,7 +181,7 @@ pub(crate) fn build_inline_layout_into(
                         });
                         builder
                             .push_modified_span(properties.into_iter().flatten(), text_transform);
-                        build_inline_children(builder, boxes, nodes, node);
+                        build_inline_children(watch, builder, boxes, nodes, node);
                         builder.pop_span();
                     }
                     (DisplayOutside::Inline, DisplayInside::Flow)
@@ -190,7 +201,7 @@ pub(crate) fn build_inline_layout_into(
                                     ..Default::default()
                                 });
                             builder.push_span(style, text_transform);
-                            build_inline_children(builder, boxes, nodes, node);
+                            build_inline_children(watch, builder, boxes, nodes, node);
                             builder.pop_span();
                         }
                     }

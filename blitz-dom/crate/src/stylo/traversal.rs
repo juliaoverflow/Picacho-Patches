@@ -5,6 +5,7 @@ use std::sync::Mutex;
 
 use crate::StyleThreading;
 use crate::node::Node;
+use crate::watch::Watch;
 use style::global_style_data::STYLE_THREAD_POOL;
 use style::properties::ComputedValues;
 use style::selector_parser::RestyleDamage;
@@ -76,7 +77,7 @@ impl crate::document::BaseDocument {
         let mut nodes_needing_style_image_flush = Vec::new();
         if token.should_traverse() {
             // Style the elements, resolving their data
-            let mut traverser = RecalcStyle::new(context);
+            let mut traverser = RecalcStyle::new(context).watched(&self.watch);
             // `Sequential` bypasses Stylo's global pool. See `StyleThreading`.
             let parallel = matches!(self.style_threading, StyleThreading::Parallel);
             let _traversal_lock = parallel.then(|| {
@@ -198,14 +199,22 @@ pub struct RecalcStyle<'a> {
     /// because their style changed during this traversal.
     nodes_needing_style_image_flush: Mutex<Vec<NodeId>>,
     newly_hidden_nodes: Mutex<Vec<NodeId>>,
+    watch: Option<&'a Watch>,
 }
 
 impl<'a> RecalcStyle<'a> {
+    /// Picacho patch: the document's watch, asked at each element.
+    fn watched(mut self, watch: &'a Watch) -> Self {
+        self.watch = Some(watch);
+        self
+    }
+
     pub fn new(context: SharedStyleContext<'a>) -> Self {
         RecalcStyle {
             context,
             nodes_needing_style_image_flush: Mutex::new(Vec::new()),
             newly_hidden_nodes: Mutex::new(Vec::new()),
+            watch: None,
         }
     }
 }
@@ -218,6 +227,11 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
         node: BlitzNode<'dom>,
         note_child: F,
     ) {
+        // Picacho patch: given up, neither the element is styled nor are its
+        // children visited.
+        if self.watch.is_some_and(Watch::over) {
+            return;
+        }
         if let Some(el) = node.as_element() {
             // let mut data = el.mutate_data().unwrap();
             let mut data = unsafe { el.ensure_data() };

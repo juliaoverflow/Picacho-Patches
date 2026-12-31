@@ -1,0 +1,401 @@
+An embedder's watch can end a document's styling and layout
+
+diff --git a/src/document.rs b/src/document.rs
+index 31b5045..05cbe6f 100644
+--- a/src/document.rs
++++ b/src/document.rs
+@@ -286,6 +286,8 @@ pub struct BaseDocument {
+     pub(crate) media_preferences: crate::stylo::MediaPreferences,
+     /// Strategy for Stylo's style traversal during `resolve`.
+     pub(crate) style_threading: StyleThreading,
++    /// Picacho patch: see [`Self::set_watch`].
++    pub(crate) watch: crate::watch::Watch,
+     /// Whether incremental layout is enabled for this document. When disabled,
+     /// every node is treated as damaged on every `resolve`, so the same damage
+     /// pipeline reconstructs and relays out the whole tree.
+@@ -612,6 +614,7 @@ impl BaseDocument {
+             media_device_pixel_ratio: None,
+             media_preferences: Default::default(),
+             style_threading: config.style_threading,
++            watch: Default::default(),
+             incremental_layout: config.incremental.unwrap_or(true),
+             time_origin: config.time_origin,
+             frame_time: config.time_origin,
+diff --git a/src/layout/damage.rs b/src/layout/damage.rs
+index b41129f..816795b 100644
+--- a/src/layout/damage.rs
++++ b/src/layout/damage.rs
+@@ -541,6 +541,10 @@ impl BaseDocument {
+         pending.sort_unstable();
+         pending.dedup();
+         for node_id in pending {
++            // Picacho patch: each may decode its pictures.
++            if self.ask_watch() {
++                break;
++            }
+             // Anonymous boxes (including pseudo-elements) can be removed from
+             // the slab between queueing and flushing; skip stale IDs.
+             if !self.nodes.contains_key(node_id) {
+diff --git a/src/layout/inline/build.rs b/src/layout/inline/build.rs
+index 2685fa9..3dd9c08 100644
+--- a/src/layout/inline/build.rs
++++ b/src/layout/inline/build.rs
+@@ -19,12 +19,14 @@ use crate::{
+         TextBrush, TextLayout,
+     },
+     text::parley::stylo_to_parley,
++    watch::Watch,
+ };
+ use parley_web::{CaseTransform, InlineBuilder, InlineBuilderScratch};
+ 
+ type Builder<'a> = InlineBuilder<'a, TextBrush>;
+ 
+ pub(crate) fn build_inline_layout_into(
++    watch: &Watch,
+     nodes: &crate::NodeTree,
+     layout_ctx: &mut LayoutContext<TextBrush>,
+     font_ctx: &mut FontContext,
+@@ -100,7 +102,11 @@ pub(crate) fn build_inline_layout_into(
+     let boxes = &mut text_layout.boxes;
+     boxes.clear();
+ 
+-    build_inline_children(&mut builder, boxes, nodes, root_node);
++    build_inline_children(watch, &mut builder, boxes, nodes, root_node);
++    // Picacho patch: given up, what was gathered isn't shaped.
++    if watch.over() {
++        return;
++    }
+ 
+     let (text, offset_map) = builder.build_into(&mut text_layout.layout);
+     text_layout.text = text;
+@@ -108,28 +114,33 @@ pub(crate) fn build_inline_layout_into(
+     return;
+ 
+     fn build_inline_children(
++        watch: &Watch,
+         builder: &mut Builder,
+         boxes: &mut Vec<InlineLayoutBox>,
+         nodes: &crate::NodeTree,
+         node: &crate::Node,
+     ) {
+         if let Some(before_id) = node.before() {
+-            build_inline_layout_recursive(builder, boxes, nodes, before_id);
++            build_inline_layout_recursive(watch, builder, boxes, nodes, before_id);
+         }
+         for &child_id in node.children.iter() {
+-            build_inline_layout_recursive(builder, boxes, nodes, child_id);
++            build_inline_layout_recursive(watch, builder, boxes, nodes, child_id);
+         }
+         if let Some(after_id) = node.after() {
+-            build_inline_layout_recursive(builder, boxes, nodes, after_id);
++            build_inline_layout_recursive(watch, builder, boxes, nodes, after_id);
+         }
+     }
+ 
+     fn build_inline_layout_recursive(
++        watch: &Watch,
+         builder: &mut Builder,
+         boxes: &mut Vec<InlineLayoutBox>,
+         nodes: &crate::NodeTree,
+         node_id: NodeId,
+     ) {
++        if watch.over() {
++            return;
++        }
+         let node = &nodes[node_id];
+ 
+         let style = node.primary_styles();
+@@ -170,7 +181,7 @@ pub(crate) fn build_inline_layout_into(
+                         });
+                         builder
+                             .push_modified_span(properties.into_iter().flatten(), text_transform);
+-                        build_inline_children(builder, boxes, nodes, node);
++                        build_inline_children(watch, builder, boxes, nodes, node);
+                         builder.pop_span();
+                     }
+                     (DisplayOutside::Inline, DisplayInside::Flow)
+@@ -190,7 +201,7 @@ pub(crate) fn build_inline_layout_into(
+                                     ..Default::default()
+                                 });
+                             builder.push_span(style, text_transform);
+-                            build_inline_children(builder, boxes, nodes, node);
++                            build_inline_children(watch, builder, boxes, nodes, node);
+                             builder.pop_span();
+                         }
+                     }
+diff --git a/src/layout/inline/layout.rs b/src/layout/inline/layout.rs
+index e083856..6824086 100644
+--- a/src/layout/inline/layout.rs
++++ b/src/layout/inline/layout.rs
+@@ -892,6 +892,10 @@ impl LayoutPassState<'_> {
+             let mut line_start_state = has_active_floats.then(|| breaker.state().clone());
+ 
+             while let Some(yield_data) = breaker.break_next() {
++                // Picacho patch: a paragraph of very many lines or floats.
++                if self.doc.watch.over() {
++                    break;
++                }
+                 match yield_data {
+                     YieldData::LineBreak(line_break_data) => {
+                         if let Some(saved_state) = line_start_state.take()
+diff --git a/src/layout/list.rs b/src/layout/list.rs
+index 71d6bc4..d967640 100644
+--- a/src/layout/list.rs
++++ b/src/layout/list.rs
+@@ -44,6 +44,10 @@ pub(super) fn collect_list_item_children(
+ ) {
+     let step = if reversed { -1 } else { 1 };
+     for child in doc.nodes[node_id].children.clone() {
++        // Picacho patch: each marker is shaped.
++        if doc.ask_watch() {
++            return;
++        }
+         // What the marker being replaced held is free again.
+         if let Some(element_data) = doc.nodes[child].element_data_mut()
+             && let Some(old) = element_data.list_item_data.take()
+diff --git a/src/layout/mod.rs b/src/layout/mod.rs
+index 198f9f9..ccf12f0 100644
+--- a/src/layout/mod.rs
++++ b/src/layout/mod.rs
+@@ -789,6 +789,11 @@ impl taffy::CacheTree for LayoutPassState<'_> {
+         node_id: NodeId,
+         inputs: &taffy::LayoutInput,
+     ) -> Option<taffy::LayoutOutput> {
++        // Picacho patch: given up, every box left gets no size, its layout
++        // algorithm never run.
++        if self.watch.over() {
++            return Some(taffy::LayoutOutput::HIDDEN);
++        }
+         self.node_from_id(node_id)
+             .try_layout_data()?
+             .cache
+@@ -802,6 +807,10 @@ impl taffy::CacheTree for LayoutPassState<'_> {
+         inputs: &taffy::LayoutInput,
+         layout_output: taffy::LayoutOutput,
+     ) {
++        // What was worked out from boxes given no size isn't kept.
++        if self.given_up() {
++            return;
++        }
+         self.node_from_id_mut(node_id)
+             .cache_mut()
+             .store(inputs, layout_output);
+diff --git a/src/lib.rs b/src/lib.rs
+index a8b51b5..fd4889c 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -69,6 +69,8 @@ pub mod traversal;
+ /// Versioned storage for the nodes of the DOM tree.
+ mod tree;
+ 
++mod watch;
++
+ mod url;
+ 
+ pub use cssom::{CssRuleInfo, CssomError};
+@@ -108,6 +110,7 @@ pub use parley::FontContext;
+ pub use scrolling::{ScrollBehavior, ScrollLogicalPosition};
+ pub use stylo::UserAgentStylesheet;
+ pub use tree::NodeTree;
++pub use watch::WatchFn;
+ 
+ /// Convert a Blitz [`NodeId`] into a [`taffy::NodeId`] (which wraps a `u64`).
+ #[inline]
+diff --git a/src/resolve.rs b/src/resolve.rs
+index bff9449..3ea909d 100644
+--- a/src/resolve.rs
++++ b/src/resolve.rs
+@@ -64,6 +64,10 @@ impl BaseDocument {
+     /// style and layout queries made between frames see the same animation state as the
+     /// frame's paint.
+     pub fn resolve_at_frame_time(&mut self) {
++        // Picacho patch: a document given up is only good to be dropped.
++        if self.given_up() {
++            return;
++        }
+         let current_time_for_animations = self.animation_time();
+         if self.root_node().first_element_child().is_none() {
+             #[cfg(feature = "tracing")]
+@@ -105,6 +109,10 @@ impl BaseDocument {
+         // we need to resolve stylist first since it will need to drive our layout bits
+         self.resolve_stylist(current_time_for_animations);
+         timer.record_time("style");
++        // Picacho patch: nothing is built from styles only half worked out.
++        if self.ask_watch() {
++            return;
++        }
+ 
+         // Non-incremental mode is "every node is damaged every frame": mark the
+         // whole tree and let the same damage pipeline reconstruct and relayout
+@@ -120,6 +128,9 @@ impl BaseDocument {
+ 
+         // Fix up tree for layout (insert anonymous blocks as necessary, etc)
+         self.resolve_layout_children();
++        if self.given_up() {
++            return;
++        }
+         #[cfg(debug_assertions)]
+         self.assert_layout_parents_consistent();
+         timer.record_time("construct");
+@@ -130,9 +141,15 @@ impl BaseDocument {
+         // pseudo-element box construction), fetching any not-yet-loaded images.
+         self.flush_pending_style_images();
+         timer.record_time("pconstruct");
++        if self.ask_watch() {
++            return;
++        }
+ 
+         // Next we resolve layout with the data resolved by stlist
+         self.resolve_layout();
++        if self.given_up() {
++            return;
++        }
+         self.clamp_viewport_scroll();
+         self.clamp_scroll_animation();
+         self.queue_scrollend_events();
+@@ -289,7 +306,7 @@ impl BaseDocument {
+         fn resolve_layout_children_recursive(doc: &mut BaseDocument, node_id: NodeId) {
+             // Anonymous blocks and pseudo-elements can be removed from the slab
+             // between render passes. Bail out rather than panicking on a stale key.
+-            if doc.nodes.get(node_id).is_none() {
++            if doc.nodes.get(node_id).is_none() || doc.ask_watch() {
+                 return;
+             }
+ 
+@@ -426,6 +443,7 @@ impl BaseDocument {
+ 
+                     layout.content_widths = None;
+                     build_inline_layout_into(
++                        &self.watch,
+                         &self.nodes,
+                         layout_ctx_mut,
+                         font_ctx_mut,
+@@ -497,6 +515,10 @@ impl BaseDocument {
+             }
+         };
+         taffy::compute_root_layout(&mut state, root_element_id, available_space);
++        // Picacho patch: a layout given up has nothing to round.
++        if state.given_up() {
++            return;
++        }
+         #[cfg(feature = "writing-mode")]
+         state.physicalise_and_round_layout(root_element_id);
+         #[cfg(not(feature = "writing-mode"))]
+diff --git a/src/stylo/traversal.rs b/src/stylo/traversal.rs
+index e78f2d0..26b1586 100644
+--- a/src/stylo/traversal.rs
++++ b/src/stylo/traversal.rs
+@@ -5,6 +5,7 @@ use std::sync::Mutex;
+ 
+ use crate::StyleThreading;
+ use crate::node::Node;
++use crate::watch::Watch;
+ use style::global_style_data::STYLE_THREAD_POOL;
+ use style::properties::ComputedValues;
+ use style::selector_parser::RestyleDamage;
+@@ -76,7 +77,7 @@ impl crate::document::BaseDocument {
+         let mut nodes_needing_style_image_flush = Vec::new();
+         if token.should_traverse() {
+             // Style the elements, resolving their data
+-            let mut traverser = RecalcStyle::new(context);
++            let mut traverser = RecalcStyle::new(context).watched(&self.watch);
+             // `Sequential` bypasses Stylo's global pool. See `StyleThreading`.
+             let parallel = matches!(self.style_threading, StyleThreading::Parallel);
+             let _traversal_lock = parallel.then(|| {
+@@ -198,14 +199,22 @@ pub struct RecalcStyle<'a> {
+     /// because their style changed during this traversal.
+     nodes_needing_style_image_flush: Mutex<Vec<NodeId>>,
+     newly_hidden_nodes: Mutex<Vec<NodeId>>,
++    watch: Option<&'a Watch>,
+ }
+ 
+ impl<'a> RecalcStyle<'a> {
++    /// Picacho patch: the document's watch, asked at each element.
++    fn watched(mut self, watch: &'a Watch) -> Self {
++        self.watch = Some(watch);
++        self
++    }
++
+     pub fn new(context: SharedStyleContext<'a>) -> Self {
+         RecalcStyle {
+             context,
+             nodes_needing_style_image_flush: Mutex::new(Vec::new()),
+             newly_hidden_nodes: Mutex::new(Vec::new()),
++            watch: None,
+         }
+     }
+ }
+@@ -218,6 +227,11 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
+         node: BlitzNode<'dom>,
+         note_child: F,
+     ) {
++        // Picacho patch: given up, neither the element is styled nor are its
++        // children visited.
++        if self.watch.is_some_and(Watch::over) {
++            return;
++        }
+         if let Some(el) = node.as_element() {
+             // let mut data = el.mutate_data().unwrap();
+             let mut data = unsafe { el.ensure_data() };
+diff --git b/src/watch.rs b/src/watch.rs
+new file mode 100644
+index 0000000..ed013c6
+--- /dev/null
++++ b/src/watch.rs
+@@ -0,0 +1,56 @@
++//! Picacho patch: an embedder's watch over one document's work.
++
++use std::sync::atomic::{AtomicBool, Ordering};
++
++use crate::BaseDocument;
++
++/// Asked between pieces of work whether to stop. Cheap: it is asked for each
++/// element, box and line.
++pub type WatchFn = Box<dyn Fn() -> bool + Send + Sync>;
++
++#[derive(Default)]
++pub(crate) struct Watch {
++    ask: Option<WatchFn>,
++    given_up: AtomicBool,
++}
++
++impl Watch {
++    /// Whether to stop. Once it says so, the document stays given up: what
++    /// was made of it is incomplete.
++    #[inline]
++    pub(crate) fn over(&self) -> bool {
++        let Some(ask) = &self.ask else {
++            return false;
++        };
++        if self.given_up.load(Ordering::Relaxed) {
++            return true;
++        }
++        let over = ask();
++        if over {
++            self.given_up.store(true, Ordering::Relaxed);
++        }
++        over
++    }
++}
++
++impl BaseDocument {
++    /// Has `watch` asked while the document is styled, laid out and painted.
++    /// Once it answers `true` the calls under way return early, leaving what
++    /// is left without styles, boxes or size, and the document is
++    /// [`given_up`](Self::given_up): it neither resolves nor paints again,
++    /// and is only good to be dropped.
++    pub fn set_watch(&mut self, watch: Option<WatchFn>) {
++        self.watch.ask = watch;
++    }
++
++    /// Asks the watch now, for an embedder's own long loops.
++    #[inline]
++    pub fn ask_watch(&self) -> bool {
++        self.watch.over()
++    }
++
++    /// Whether the watch ended this document's work.
++    pub fn given_up(&self) -> bool {
++        self.watch.given_up.load(Ordering::Relaxed)
++    }
++}

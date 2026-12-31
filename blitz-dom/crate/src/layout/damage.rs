@@ -541,6 +541,10 @@ impl BaseDocument {
         pending.sort_unstable();
         pending.dedup();
         for node_id in pending {
+            // Picacho patch: each may decode its pictures.
+            if self.ask_watch() {
+                break;
+            }
             // Anonymous boxes (including pseudo-elements) can be removed from
             // the slab between queueing and flushing; skip stale IDs.
             if !self.nodes.contains_key(node_id) {

@@ -892,6 +892,10 @@ impl LayoutPassState<'_> {
             let mut line_start_state = has_active_floats.then(|| breaker.state().clone());
 
             while let Some(yield_data) = breaker.break_next() {
+                // Picacho patch: a paragraph of very many lines or floats.
+                if self.doc.watch.over() {
+                    break;
+                }
                 match yield_data {
                     YieldData::LineBreak(line_break_data) => {
                         if let Some(saved_state) = line_start_state.take()

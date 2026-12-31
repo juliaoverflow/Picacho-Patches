@@ -64,6 +64,10 @@ impl BaseDocument {
     /// style and layout queries made between frames see the same animation state as the
     /// frame's paint.
     pub fn resolve_at_frame_time(&mut self) {
+        // Picacho patch: a document given up is only good to be dropped.
+        if self.given_up() {
+            return;
+        }
         let current_time_for_animations = self.animation_time();
         if self.root_node().first_element_child().is_none() {
             #[cfg(feature = "tracing")]
@@ -105,6 +109,10 @@ impl BaseDocument {
         // we need to resolve stylist first since it will need to drive our layout bits
         self.resolve_stylist(current_time_for_animations);
         timer.record_time("style");
+        // Picacho patch: nothing is built from styles only half worked out.
+        if self.ask_watch() {
+            return;
+        }
 
         // Non-incremental mode is "every node is damaged every frame": mark the
         // whole tree and let the same damage pipeline reconstruct and relayout
@@ -120,6 +128,9 @@ impl BaseDocument {
 
         // Fix up tree for layout (insert anonymous blocks as necessary, etc)
         self.resolve_layout_children();
+        if self.given_up() {
+            return;
+        }
         #[cfg(debug_assertions)]
         self.assert_layout_parents_consistent();
         timer.record_time("construct");
@@ -130,9 +141,15 @@ impl BaseDocument {
         // pseudo-element box construction), fetching any not-yet-loaded images.
         self.flush_pending_style_images();
         timer.record_time("pconstruct");
+        if self.ask_watch() {
+            return;
+        }
 
         // Next we resolve layout with the data resolved by stlist
         self.resolve_layout();
+        if self.given_up() {
+            return;
+        }
         self.clamp_viewport_scroll();
         self.clamp_scroll_animation();
         self.queue_scrollend_events();
@@ -289,7 +306,7 @@ impl BaseDocument {
         fn resolve_layout_children_recursive(doc: &mut BaseDocument, node_id: NodeId) {
             // Anonymous blocks and pseudo-elements can be removed from the slab
             // between render passes. Bail out rather than panicking on a stale key.
-            if doc.nodes.get(node_id).is_none() {
+            if doc.nodes.get(node_id).is_none() || doc.ask_watch() {
                 return;
             }
 
@@ -426,6 +443,7 @@ impl BaseDocument {
 
                     layout.content_widths = None;
                     build_inline_layout_into(
+                        &self.watch,
                         &self.nodes,
                         layout_ctx_mut,
                         font_ctx_mut,
@@ -497,6 +515,10 @@ impl BaseDocument {
             }
         };
         taffy::compute_root_layout(&mut state, root_element_id, available_space);
+        // Picacho patch: a layout given up has nothing to round.
+        if state.given_up() {
+            return;
+        }
         #[cfg(feature = "writing-mode")]
         state.physicalise_and_round_layout(root_element_id);
         #[cfg(not(feature = "writing-mode"))]

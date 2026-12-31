@@ -222,6 +222,16 @@ Picacho's `display/html/long_text_tests.rs` checks this.
 
 Remove when upstream paints a block's lines only where they show.
 
+### 0016 A watch over painting
+
+`render_element` and `paint_scene` in `src/render.rs`: a document's watch
+(blitz-dom's 0021) is asked at each element painted, and a document given up,
+whose boxes have no layout, isn't painted.
+
+Picacho's `display/html/watch_tests.rs` checks this.
+
+Remove with blitz-dom's 0021.
+
 ## Upgrading
 
 ```sh
