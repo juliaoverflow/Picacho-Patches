@@ -12,6 +12,7 @@ patched here.
 | Software | Patches |
 | --- | --- |
 | [accesskit_android](accesskit_android) 0.7.5 | Android: turning the last accessibility service off no longer ends the app |
+| [anyrender_svg](anyrender_svg) 0.17.0 | Recording an SVG into a scene is charged to a budget |
 | [blitz-dom](blitz-dom) 0.3.0-beta.8 | Tables restacked for narrow screens; text selection hit where it is painted; blocks in tables; email legacy attributes; media device pixel ratio; reduced motion and contrast preferences; SVG images stay inside; inline SVG text stays text, and an SVG's pictures share a pixel budget; huge table spans no longer panic; pictures kept no larger than shown, and shrunk by the area each pixel covers; 16 picture layers for an element; a budget for the text a style sheet writes; a node's place among its siblings looked up, not searched |
 | [blitz-paint](blitz-paint) 0.3.0-beta.8 | Inline gradient backgrounds; anonymous table rows; SVG image layers; a budget for gradients, shadows, text decorations and repeated SVG pictures, clip paths and filters; shrunk pictures; inline `background-clip: text` |
 | [boa_engine](boa_engine) 0.22.0 | ICU4X 2.4 accepted |
@@ -39,8 +40,11 @@ patched here.
 | [parley_engine](parley_engine) 0.14.0 | A very long joined or kerned word is no longer shaped again for each of its lines |
 | [pgp](pgp) 0.23.1 | Curve25519 secrets with leading zeros; Ed25519 keys from GnuPG whose secret starts with zeros; LibrePGP, GnuPG's OpenPGP: version 5 keys and signatures, Kyber, and messages to them; DSA keys with a short generator no longer panic |
 | [reqwest](reqwest) 0.13.5 | The negotiated TLS version and cipher suite in `TlsInfo` with native-tls; Extended CONNECT (RFC 8441) and blocking upgrades; connector layers can connect again; HTTP/3 with TLS settings for each connection, used where the client's owner chooses, also through SOCKS5 proxies (a reset one ends the connection) |
+| [resvg](resvg) 0.51.0 | Drawing an SVG is charged to a budget |
 | [schannel](schannel) 0.1.31 | The negotiated protocol and cipher suite, for native-tls |
+| [simplecss](simplecss) 0.2.2 | Parsing takes time in proportion to the text; selectors and declaration copies bounded |
 | [stylo_derive](stylo_derive) 0.26.0 | ToCss explicit error type |
+| [usvg](usvg) 0.51.0 | A budget for what reading and drawing an SVG take; a font fallback that reads each face once |
 | [wasm_thread](wasm_thread) 0.3.3 | No `eval` (strict content security policies) |
 | [webauthn-authenticator-rs](webauthn-authenticator-rs) 0.6.3 | The `hmac-secret` extension on makeCredential and getAssertion, also through Windows' WebAuthn API; cancellable Windows Hello operations |
 
