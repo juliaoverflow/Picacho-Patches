@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "mail-auth"
-version = "0.17.5"
+version = "0.17.7"
 authors = ["Stalwart Labs <hello@stalw.art>"]
 build = false
 autolib = false

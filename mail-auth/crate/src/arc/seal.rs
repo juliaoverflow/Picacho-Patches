@@ -139,7 +139,9 @@ struct SignableSet<'a> {
 impl Writable for SignableSet<'_> {
     fn write(self, writer: &mut impl Writer) {
         self.headers.write(writer);
-        self.set.signature.write(writer, false);
+        self.set
+            .signature
+            .write(writer, Some(self.set.signature.ch));
     }
 }
 
@@ -164,7 +166,9 @@ impl Writable for SignableChain<'_> {
         }
 
         self.set.results.write(writer, self.set.seal.i, false);
-        self.set.signature.write(writer, false);
+        self.set
+            .signature
+            .write(writer, Some(Canonicalization::Relaxed));
         writer.write(b"\r\n");
         self.set.seal.write(writer, false);
     }
@@ -208,9 +212,10 @@ impl Signature {
 #[allow(unused)]
 mod test {
     use crate::{
-        AuthenticatedMessage, AuthenticationResults, DkimResult, Error, MessageAuthenticator,
+        AuthenticatedMessage, AuthenticationResults, DkimResult, DnsError, Error,
+        MessageAuthenticator,
         arc::{ArcError, ArcSealer, ChainValidation},
-        crypto::{Ed25519Key, HashAlgorithm, RsaKey, Sha256, SigningKey},
+        crypto::{CryptoError, Ed25519Key, HashAlgorithm, RsaKey, Sha256, SigningKey},
         digests::BodyHashKey,
         dkim::{Canonicalization, DkimSigner, DomainKey, verify::Verifier},
         dns::cache::test::DummyCaches,
@@ -412,6 +417,93 @@ mod test {
                     assert_eq!(sealed.signature.bh, expected.as_ref());
                     assert_eq!(message.digests.len(), 1);
                 }
+            }
+        }
+    }
+
+    // The seal covers the relaxed form of the message signature, whatever its c= tag and h= lengths.
+    #[tokio::test]
+    async fn sealed_message_verifies_with_each_header_canonicalization() {
+        let resolver = MessageAuthenticator::new_system_conf().unwrap();
+        let caches = ed25519_caches();
+        let results = AuthenticationResults::new("scamorza.org");
+        let raw = "From: a@manchego.org\r\nTo: b@scamorza.org\r\n\r\nbody\r\n";
+        for ch in [Canonicalization::Relaxed, Canonicalization::Simple] {
+            for len in 1..=80 {
+                for headers in [
+                    vec!["From".to_string(), "x".repeat(len)],
+                    vec!["x".repeat(len)],
+                ] {
+                    let message = AuthenticatedMessage::parse(raw.as_bytes()).unwrap();
+                    let output = resolver.verify_arc(caches.parameters(&message)).await;
+                    let sealed = ArcSealer::from_key(ed25519_key())
+                        .domain("scamorza.org")
+                        .selector("ed")
+                        .headers(headers)
+                        .header_canonicalization(ch)
+                        .seal(&message, &results, &output)
+                        .unwrap();
+                    let raw = sealed.to_header() + raw;
+                    let message = AuthenticatedMessage::parse(raw.as_bytes()).unwrap();
+                    let output = resolver.verify_arc(caches.parameters(&message)).await;
+                    assert_eq!(output.result(), &DkimResult::Pass, "{raw}");
+                }
+            }
+        }
+    }
+
+    // A key limited to another service or hash verifies neither the message signature nor the seal.
+    #[tokio::test]
+    async fn arc_honours_key_restrictions() {
+        let resolver = MessageAuthenticator::new_system_conf().unwrap();
+        let caches = ed25519_caches();
+        let results = AuthenticationResults::new("scamorza.org");
+        let raw = "From: a@manchego.org\r\nTo: b@scamorza.org\r\n\r\nbody\r\n";
+        let message = AuthenticatedMessage::parse(raw.as_bytes()).unwrap();
+        let output = resolver.verify_arc(caches.parameters(&message)).await;
+        let mut sealer = ArcSealer::from_key(ed25519_key())
+            .domain("scamorza.org")
+            .selector("ed")
+            .headers(["From", "To"]);
+        sealer.seal.s = "seal".to_string();
+        let sealed = sealer.seal(&message, &results, &output).unwrap();
+        let raw = sealed.to_header() + raw;
+        let message = AuthenticatedMessage::parse(raw.as_bytes()).unwrap();
+        for (tags, expected) in [
+            ("", DkimResult::Pass),
+            ("s=email; h=sha256; ", DkimResult::Pass),
+            (
+                "s=tlsrpt; ",
+                DkimResult::PermError(Error::Dns(DnsError::InvalidRecordType)),
+            ),
+            (
+                "h=sha1; ",
+                DkimResult::PermError(Error::Crypto(CryptoError::IncompatibleAlgorithms)),
+            ),
+        ] {
+            let limited = ED25519_PUBLIC_KEY.replace("p=", &format!("{tags}p="));
+            for (signature_record, seal_record) in [
+                (limited.as_str(), ED25519_PUBLIC_KEY),
+                (ED25519_PUBLIC_KEY, limited.as_str()),
+            ] {
+                let valid_until = Instant::now() + Duration::new(3600, 0);
+                let caches = DummyCaches::new()
+                    .with_txt(
+                        "ed._domainkey.scamorza.org.".to_string(),
+                        DomainKey::parse(signature_record.as_bytes()).unwrap(),
+                        valid_until,
+                    )
+                    .with_txt(
+                        "seal._domainkey.scamorza.org.".to_string(),
+                        DomainKey::parse(seal_record.as_bytes()).unwrap(),
+                        valid_until,
+                    );
+                let output = resolver.verify_arc(caches.parameters(&message)).await;
+                assert_eq!(
+                    output.result(),
+                    &expected,
+                    "{signature_record} {seal_record}"
+                );
             }
         }
     }

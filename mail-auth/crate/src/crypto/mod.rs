@@ -40,7 +40,8 @@ pub enum CryptoError {
     FailedVerification,
     /// The signature algorithm does not match the public key type (for
     /// example, an `ed25519-sha256` signature checked against an RSA key
-    /// published with `k=rsa`).
+    /// published with `k=rsa`), or the `h=` tag of the key record does not list
+    /// its hash algorithm.
     IncompatibleAlgorithms,
     /// The public key cannot be decoded: an RSA key that is not a valid
     /// SubjectPublicKeyInfo or RSAPublicKey, or a key that does not have the
@@ -498,6 +499,8 @@ pub enum Algorithm {
     /// without hashing it first. DKIM2 only.
     MlDsa44,
 }
+
+pub(crate) const MIN_RSA_BITS: usize = 1024;
 
 pub(crate) const R_HASH_SHA1: u64 = 0x01;
 pub(crate) const R_HASH_SHA256: u64 = 0x02;
