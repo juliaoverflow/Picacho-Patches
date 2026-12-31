@@ -1,0 +1,1479 @@
+Reading an SVG is charged to a budget the caller enters
+
+diff --git b/src/budget.rs b/src/budget.rs
+new file mode 100644
+index 0000000..d02590d
+--- /dev/null
++++ b/src/budget.rs
+@@ -0,0 +1,273 @@
++// SPDX-License-Identifier: Apache-2.0 OR MIT
++
++//! How much reading and drawing an SVG may take.
++//!
++//! What an SVG takes to read and draw needn't be in proportion to its size. A
++//! caller that reads files it can't trust makes a [`Budget`] and
++//! [enters](Budget::enter) it. Until the scope is dropped, what usvg, resvg and
++//! `anyrender_svg` do on this thread is paid for from it, where the work is done.
++//! Once it is spent, parsing returns
++//! [`Error::BudgetExceeded`](crate::Error::BudgetExceeded) and rendering stops.
++//! Without a budget nothing is counted or bounded.
++//!
++//! One budget may be entered again, for the next file of the same whole (the
++//! pictures of one document): it stays spent.
++
++use std::cell::{Cell, RefCell};
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++
++/// What a [`Budget`] allows.
++#[derive(Clone, Copy, Debug)]
++pub struct Limits {
++    /// Units of work. One is roughly a node visited or some hundred bytes made.
++    pub work: u64,
++    /// Pixels of raster pictures referred to by a tree or decoded to draw it.
++    pub pictures: u64,
++    /// Pixels drawn, filtered and composited while rendering, weighted by what
++    /// is done with each.
++    pub pixels: u64,
++    /// Pixels of the pixmaps held at the same time while rendering.
++    pub held: u64,
++    /// How deep elements, and the resources they name, may nest.
++    pub depth: u32,
++}
++
++/// What a [`Budget`] has been charged so far.
++#[derive(Clone, Copy, Debug, Default)]
++pub struct Spent {
++    /// See [`Limits::work`].
++    pub work: u64,
++    /// See [`Limits::pictures`].
++    pub pictures: u64,
++    /// See [`Limits::pixels`].
++    pub pixels: u64,
++}
++
++/// A budget shared by everything read and drawn while it is entered.
++#[derive(Debug)]
++pub struct Budget {
++    limits: Limits,
++    work: AtomicU64,
++    pictures: AtomicU64,
++    pixels: AtomicU64,
++    held: AtomicU64,
++    exceeded: AtomicBool,
++}
++
++#[derive(Default)]
++struct Depths {
++    now: Cell<u32>,
++    peak: Cell<u32>,
++}
++
++thread_local! {
++    static CURRENT: RefCell<Option<Arc<Budget>>> = const { RefCell::new(None) };
++    static DEPTHS: Depths = Depths::default();
++}
++
++/// Keeps a budget entered on this thread. See [`Budget::enter`].
++#[derive(Debug)]
++pub struct Scope {
++    previous: Option<Arc<Budget>>,
++    // Of this thread alone.
++    _thread: std::marker::PhantomData<*const ()>,
++}
++
++impl Drop for Scope {
++    fn drop(&mut self) {
++        CURRENT.with(|c| *c.borrow_mut() = self.previous.take());
++    }
++}
++
++impl Budget {
++    /// A budget with nothing spent.
++    pub fn new(limits: Limits) -> Arc<Self> {
++        Arc::new(Self {
++            limits,
++            work: AtomicU64::new(0),
++            pictures: AtomicU64::new(0),
++            pixels: AtomicU64::new(0),
++            held: AtomicU64::new(0),
++            exceeded: AtomicBool::new(false),
++        })
++    }
++
++    /// Charges what is done on this thread to this budget until the scope is dropped.
++    pub fn enter(self: &Arc<Self>) -> Scope {
++        let previous = CURRENT.with(|c| c.borrow_mut().replace(Arc::clone(self)));
++        Scope {
++            previous,
++            _thread: std::marker::PhantomData,
++        }
++    }
++
++    /// Whether it is spent: something was refused.
++    pub fn exceeded(&self) -> bool {
++        self.exceeded.load(Ordering::Relaxed)
++    }
++
++    /// What was charged.
++    pub fn spent(&self) -> Spent {
++        Spent {
++            work: self.work.load(Ordering::Relaxed),
++            pictures: self.pictures.load(Ordering::Relaxed),
++            pixels: self.pixels.load(Ordering::Relaxed),
++        }
++    }
++
++    fn take(&self, meter: &AtomicU64, amount: u64, limit: u64) -> bool {
++        let before = meter.fetch_add(amount, Ordering::Relaxed);
++        if before.saturating_add(amount) > limit || before > limit {
++            // Kept at the limit, so that it can't wrap around.
++            meter.store(limit.saturating_add(1), Ordering::Relaxed);
++            self.exceeded.store(true, Ordering::Relaxed);
++        }
++        !self.exceeded()
++    }
++}
++
++fn with<T>(without: T, f: impl FnOnce(&Budget) -> T) -> T {
++    CURRENT.with(|c| match c.borrow().as_deref() {
++        Some(budget) => f(budget),
++        None => without,
++    })
++}
++
++/// Whether a budget is entered.
++pub fn active() -> bool {
++    with(false, |_| true)
++}
++
++/// Whether the entered budget is spent.
++pub fn exceeded() -> bool {
++    with(false, Budget::exceeded)
++}
++
++/// Charges units of work. `false` once the budget is spent.
++pub fn work(units: u64) -> bool {
++    with(true, |b| b.take(&b.work, units, b.limits.work))
++}
++
++/// Charges the pixels of a raster picture. `false` once the budget is spent.
++pub fn pictures(pixels: u64) -> bool {
++    with(true, |b| b.take(&b.pictures, pixels, b.limits.pictures))
++}
++
++/// Charges pixels drawn. `false` once the budget is spent.
++pub fn pixels(pixels: u64) -> bool {
++    with(true, |b| b.take(&b.pixels, pixels, b.limits.pixels))
++}
++
++/// Marks the budget spent.
++pub fn exceed() {
++    with((), |b| b.exceeded.store(true, Ordering::Relaxed));
++}
++
++/// Pixels counted as held until dropped.
++#[derive(Debug)]
++pub struct Held(Option<(Arc<Budget>, u64)>);
++
++impl Drop for Held {
++    fn drop(&mut self) {
++        if let Some((budget, pixels)) = self.0.take() {
++            budget.held.fetch_sub(pixels, Ordering::Relaxed);
++        }
++    }
++}
++
++/// Counts a pixmap about to be made: its pixels as drawn, and as held until the
++/// returned guard is dropped. `None` if the budget doesn't allow it.
++pub fn pixmap(width: u32, height: u32) -> Option<Held> {
++    let size = u64::from(width).saturating_mul(u64::from(height));
++    let Some(budget) = CURRENT.with(|c| c.borrow().clone()) else {
++        return Some(Held(None));
++    };
++    if !budget.take(&budget.pixels, size, budget.limits.pixels) {
++        return None;
++    }
++    let held = budget.held.fetch_add(size, Ordering::Relaxed);
++    let guard = Held(Some((Arc::clone(&budget), size)));
++    if held.saturating_add(size) > budget.limits.held {
++        budget.exceeded.store(true, Ordering::Relaxed);
++        return None;
++    }
++    Some(guard)
++}
++
++/// One level further down, until dropped.
++#[derive(Debug)]
++pub struct Depth(bool);
++
++impl Drop for Depth {
++    fn drop(&mut self) {
++        if self.0 {
++            DEPTHS.with(|d| d.now.set(d.now.get().saturating_sub(1)));
++        }
++    }
++}
++
++/// Goes one level down. `None` if that is deeper than allowed, or the budget is
++/// spent already: the caller stops there.
++pub fn descend() -> Option<Depth> {
++    let Some((limit, spent)) = with(None, |b| Some((b.limits.depth, b.exceeded()))) else {
++        return Some(Depth(false));
++    };
++    if spent {
++        return None;
++    }
++    DEPTHS.with(|d| {
++        let now = d.now.get() + 1;
++        if now > limit {
++            exceed();
++            return None;
++        }
++        d.now.set(now);
++        d.peak.set(d.peak.get().max(now));
++        Some(Depth(true))
++    })
++}
++
++/// How deep the tree of a resource made now goes below this level.
++///
++/// A resource shared by several elements is converted once but drawn under each,
++/// so its height counts again wherever it is used.
++#[derive(Debug, Clone, Copy)]
++pub struct Height {
++    outer_peak: u32,
++    base: u32,
++}
++
++/// Starts measuring a height. Finish it with [`Height::finish`].
++pub fn measure() -> Height {
++    DEPTHS.with(|d| Height {
++        outer_peak: d.peak.replace(d.now.get()),
++        base: d.now.get(),
++    })
++}
++
++impl Height {
++    /// The levels reached since [`measure`].
++    pub fn finish(self) -> u32 {
++        DEPTHS.with(|d| {
++            let peak = d.peak.get();
++            d.peak.set(peak.max(self.outer_peak));
++            peak.saturating_sub(self.base)
++        })
++    }
++}
++
++/// Whether a tree `height` levels high may be used here.
++pub fn reuse(height: u32) -> bool {
++    with(true, |b| {
++        let fits = DEPTHS.with(|d| {
++            let reached = d.now.get().saturating_add(height);
++            d.peak.set(d.peak.get().max(reached));
++            reached <= b.limits.depth
++        });
++        if !fits {
++            b.exceeded.store(true, Ordering::Relaxed);
++        }
++        !b.exceeded()
++    })
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 66292d8..bc9d62b 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -51,6 +51,7 @@ and can focus just on the rendering part.
+ #![warn(missing_debug_implementations)]
+ #![warn(missing_copy_implementations)]
+ 
++pub mod budget;
+ mod parser;
+ #[cfg(feature = "text")]
+ mod text;
+diff --git a/src/parser/clippath.rs b/src/parser/clippath.rs
+index 1dc1b43..e79308c 100644
+--- a/src/parser/clippath.rs
++++ b/src/parser/clippath.rs
+@@ -29,7 +29,7 @@ pub(crate) fn convert(
+     let cacheable = units == Units::UserSpaceOnUse;
+     if cacheable {
+         if let Some(clip) = cache.clip_paths.get(node.element_id()) {
+-            return Some(clip.clone());
++            return cache.reuse(clip).then(|| clip.clone());
+         }
+     }
+ 
+@@ -46,6 +46,9 @@ pub(crate) fn convert(
+         transform = transform.pre_concat(ts);
+     }
+ 
++    let _depth = crate::budget::descend()?;
++    let height = crate::budget::measure();
++
+     // Resolve linked clip path.
+     let mut clip_path = None;
+     if let Some(link) = node
+@@ -80,6 +83,7 @@ pub(crate) fn convert(
+ 
+     if clip.root.has_children() {
+         let clip = Arc::new(clip);
++        cache.measured(&clip, height);
+         cache.clip_paths.insert(id_copy, clip.clone());
+         Some(clip)
+     } else {
+diff --git a/src/parser/converter.rs b/src/parser/converter.rs
+index c5b6250..1431acc 100644
+--- a/src/parser/converter.rs
++++ b/src/parser/converter.rs
+@@ -43,6 +43,8 @@ pub struct Cache<'a> {
+     pub masks: HashMap<String, Arc<Mask>>,
+     pub filters: HashMap<String, Arc<filter::Filter>>,
+     pub paint: HashMap<String, Paint>,
++    /// How many levels each shared clip path, mask, filter and pattern holds.
++    pub(crate) heights: HashMap<*const (), u32>,
+ 
+     /// Generated IDs must not collide with the IDs of this document's elements.
+     svg_doc: &'a svgtree::Document<'a>,
+@@ -68,6 +70,7 @@ impl<'a> Cache<'a> {
+             masks: HashMap::new(),
+             filters: HashMap::new(),
+             paint: HashMap::new(),
++            heights: HashMap::new(),
+ 
+             svg_doc,
+             linear_gradient_index: 0,
+@@ -81,6 +84,18 @@ impl<'a> Cache<'a> {
+         }
+     }
+ 
++    /// Whether the shared resource at `resource` may be used this far down.
++    pub(crate) fn reuse<T>(&self, resource: &Arc<T>) -> bool {
++        let height = self.heights.get(&Arc::as_ptr(resource).cast::<()>());
++        crate::budget::reuse(height.copied().unwrap_or(0))
++    }
++
++    pub(crate) fn measured<T>(&mut self, resource: &Arc<T>, height: crate::budget::Height) {
++        let height = height.finish();
++        self.heights
++            .insert(Arc::as_ptr(resource).cast::<()>(), height);
++    }
++
+     // TODO: macros?
+     pub(crate) fn gen_linear_gradient_id(&mut self) -> NonEmptyString {
+         loop {
+@@ -528,6 +543,13 @@ pub(crate) fn convert_element(node: SvgNode, state: &State, cache: &mut Cache, p
+         return;
+     }
+ 
++    let Some(_depth) = crate::budget::descend() else {
++        return;
++    };
++    if !crate::budget::work(8) {
++        return;
++    }
++
+     if tag_name == EId::Use {
+         super::use_node::convert(node, state, cache, parent);
+         return;
+@@ -624,6 +646,13 @@ pub(crate) fn convert_clip_path_elements(
+             continue;
+         }
+ 
++        let Some(_depth) = crate::budget::descend() else {
++            return;
++        };
++        if !crate::budget::work(8) {
++            return;
++        }
++
+         if tag_name == EId::Use {
+             super::use_node::convert(node, state, cache, parent);
+             continue;
+@@ -826,6 +855,10 @@ fn convert_path(
+         return;
+     }
+ 
++    if !crate::budget::work(8 + tiny_skia_path.len() as u64) {
++        return;
++    }
++
+     let visibility: Visibility = node.find_attribute(AId::Visibility).unwrap_or_default();
+     if state.parent_clip_path.is_some() && visibility != Visibility::Visible {
+         return;
+diff --git a/src/parser/filter.rs b/src/parser/filter.rs
+index 87ae155..58a5663 100644
+--- a/src/parser/filter.rs
++++ b/src/parser/filter.rs
+@@ -50,6 +50,9 @@ pub(crate) fn convert(
+     let mut filters = Vec::new();
+ 
+     for func in svgtypes::FilterValueListParser::from(value) {
++        if !crate::budget::work(8) {
++            return Err(());
++        }
+         let func = match func {
+             Ok(v) => v,
+             Err(e) => {
+@@ -161,7 +164,11 @@ fn convert_url(
+     let cacheable = units == Units::UserSpaceOnUse && primitive_units == Units::UserSpaceOnUse;
+     if cacheable {
+         if let Some(filter) = cache.filters.get(node.element_id()) {
+-            return Ok(Some(filter.clone()));
++            return if cache.reuse(filter) {
++                Ok(Some(filter.clone()))
++            } else {
++                Err(())
++            };
+         }
+     }
+ 
+@@ -218,6 +225,8 @@ fn convert_url(
+         Some(v) => v,
+         None => return Err(()),
+     };
++    let _depth = crate::budget::descend().ok_or(())?;
++    let height = crate::budget::measure();
+     let filter = collect_children(
+         &node_with_primitives,
+         primitive_units,
+@@ -239,6 +248,7 @@ fn convert_url(
+ 
+     let filter = Arc::new(Filter { id, filter });
+ 
++    cache.measured(&filter, height);
+     cache.filters.insert(id_copy, filter.clone());
+ 
+     Ok(Some(filter))
+@@ -288,6 +298,10 @@ fn collect_children(
+             None => continue,
+         };
+ 
++        if !crate::budget::work(16) {
++            break;
++        }
++
+         let subregion = convert_subregion(child, units, state, bbox);
+         let mut node = match tag_name {
+             EId::FeDropShadow => convert_drop_shadow(child, scale, &results),
+@@ -367,6 +381,9 @@ fn transparent_black(fe: SvgNode, results: &[Option<&str>]) -> Node<Group> {
+ 
+ #[inline(never)]
+ fn resolve_input(node: SvgNode, aid: AId, results: &[Option<&str>]) -> Input {
++    // A name is looked for among all the results before it.
++    crate::budget::work(2 + results.len() as u64 / 8);
++
+     // Without `in`, or with an `in` that references an unknown `result`, the input is the result
+     // of the previous primitive, or `SourceGraphic` for the first one.
+     let previous = || {
+diff --git a/src/parser/image.rs b/src/parser/image.rs
+index 3fbba8a..369bbc6 100644
+--- a/src/parser/image.rs
++++ b/src/parser/image.rs
+@@ -216,6 +216,14 @@ pub(crate) fn convert_inner(
+     cache: &mut converter::Cache,
+     parent: &mut Group,
+ ) -> Option<()> {
++    if !matches!(kind, ImageKind::SVG(_))
++        && !crate::budget::pictures(
++            (actual_size.width() as u64).saturating_mul(actual_size.height() as u64),
++        )
++    {
++        return None;
++    }
++
+     let aligned_size = fit_view_box(actual_size, rect, aspect);
+     let (aligned_x, aligned_y) = crate::aligned_pos(
+         aspect.align,
+@@ -310,6 +318,11 @@ pub(crate) fn convert_inner(
+ }
+ 
+ pub(crate) fn get_href_data(href: &str, state: &converter::State) -> Option<ImageKind> {
++    // Decoded again, and kept, for each element that shows it.
++    if !crate::budget::work(16 + href.len() as u64 / 16) {
++        return None;
++    }
++
+     if let Ok(url) = data_url::DataUrl::process(href) {
+         let (data, _) = url.decode_to_vec().ok()?;
+ 
+diff --git a/src/parser/marker.rs b/src/parser/marker.rs
+index 2cde190..6a3d1c5 100644
+--- a/src/parser/marker.rs
++++ b/src/parser/marker.rs
+@@ -135,6 +135,11 @@ fn resolve(
+         None
+     };
+ 
++    // The segments and their angles, for each kind of marker on each shape.
++    if !crate::budget::work(8 + 2 * path.len() as u64) {
++        return None;
++    }
++
+     // TODO: avoid allocation
+     let mut segments: Vec<Segment> = Vec::with_capacity(path.len());
+     let mut prev = Point::zero();
+@@ -175,6 +180,10 @@ fn resolve(
+     };
+ 
+     let draw_marker = |p: tiny_skia_path::Point, idx: usize| {
++        if !crate::budget::work(16) {
++            return;
++        }
++
+         let mut ts = Transform::from_translate(p.x, p.y);
+ 
+         let angle = match orientation {
+diff --git a/src/parser/mask.rs b/src/parser/mask.rs
+index ab11e6c..3a4ad7a 100644
+--- a/src/parser/mask.rs
++++ b/src/parser/mask.rs
+@@ -39,7 +39,7 @@ pub(crate) fn convert(
+     let cacheable = units == Units::UserSpaceOnUse && content_units == Units::UserSpaceOnUse;
+     if cacheable {
+         if let Some(mask) = cache.masks.get(node.element_id()) {
+-            return Some(mask.clone());
++            return cache.reuse(mask).then(|| mask.clone());
+         }
+     }
+ 
+@@ -84,6 +84,9 @@ pub(crate) fn convert(
+         return Some(mask);
+     }
+ 
++    let _depth = crate::budget::descend()?;
++    let height = crate::budget::measure();
++
+     // Resolve linked mask.
+     let mut mask = None;
+     if let Some(link) = node.attribute::<SvgNode>(AId::Mask) {
+@@ -155,6 +158,7 @@ pub(crate) fn convert(
+     );
+ 
+     let mask = Arc::new(mask);
++    cache.measured(&mask, height);
+     cache.masks.insert(id_copy, mask.clone());
+     Some(mask)
+ }
+diff --git a/src/parser/mod.rs b/src/parser/mod.rs
+index e174045..c32536a 100644
+--- a/src/parser/mod.rs
++++ b/src/parser/mod.rs
+@@ -20,6 +20,8 @@ mod use_node;
+ mod text;
+ #[cfg(feature = "text")]
+ pub(crate) use converter::Cache;
++#[cfg(feature = "text")]
++pub(crate) use paint_server::group_weight;
+ pub use image::{ImageHrefDataResolverFn, ImageHrefResolver, ImageHrefStringResolverFn};
+ pub use options::{DEFAULT_MAX_DEPTH, Options, Resolvers};
+ #[cfg(feature = "writer")]
+@@ -49,6 +51,9 @@ pub enum Error {
+ 
+     /// Failed to parse an SVG data.
+     ParsingFailed(roxmltree::Error),
++
++    /// Reading it takes more than the entered [`Budget`](crate::budget::Budget) allows.
++    BudgetExceeded,
+ }
+ 
+ impl From<roxmltree::Error> for Error {
+@@ -78,6 +83,9 @@ impl std::fmt::Display for Error {
+             Error::ParsingFailed(ref e) => {
+                 write!(f, "SVG data parsing failed cause {}", e)
+             }
++            Error::BudgetExceeded => {
++                write!(f, "reading the SVG takes too much work")
++            }
+         }
+     }
+ }
+@@ -161,15 +169,20 @@ impl crate::Tree {
+             ..Default::default()
+         };
+ 
++        // Picacho patch: the XML tree takes several times the text.
++        if !crate::budget::work(text.len() as u64 / 16) {
++            return Err(Error::BudgetExceeded);
++        }
++
+         // The XML document is no longer needed once `svgtree` is built, so drop it
+         // before the conversion to lower the peak memory usage.
+         let doc = {
+             let xml = roxmltree::Document::parse_with_options(text, xml_opt)
+                 .map_err(Error::ParsingFailed)?;
+-            svgtree::Document::parse_tree(&xml, opt.style_sheet.as_deref(), opt.max_depth)?
++            svgtree::Document::parse_tree(&xml, opt.style_sheet.as_deref(), opt.max_depth)
+         };
+ 
+-        self::converter::convert_doc(&doc, opt, resolvers)
++        Self::from_svgtree(doc, opt, resolvers)
+     }
+ 
+     /// Parses `Tree` from `roxmltree::Document`.
+@@ -178,8 +191,25 @@ impl crate::Tree {
+         opt: &Options,
+         resolvers: &Resolvers,
+     ) -> Result<Self, Error> {
+-        let doc = svgtree::Document::parse_tree(doc, opt.style_sheet.as_deref(), opt.max_depth)?;
+-        self::converter::convert_doc(&doc, opt, resolvers)
++        let doc = svgtree::Document::parse_tree(doc, opt.style_sheet.as_deref(), opt.max_depth);
++        Self::from_svgtree(doc, opt, resolvers)
++    }
++
++    // A spent budget leaves the document and the tree cut short, whatever else
++    // they then seem to lack: neither is converted or returned.
++    fn from_svgtree(
++        doc: Result<svgtree::Document, roxmltree::Error>,
++        opt: &Options,
++        resolvers: &Resolvers,
++    ) -> Result<Self, Error> {
++        if crate::budget::exceeded() {
++            return Err(Error::BudgetExceeded);
++        }
++        let tree = self::converter::convert_doc(&doc?, opt, resolvers);
++        if crate::budget::exceeded() {
++            return Err(Error::BudgetExceeded);
++        }
++        tree
+     }
+ }
+ 
+diff --git a/src/parser/paint_server.rs b/src/parser/paint_server.rs
+index c3fee53..1555e25 100644
+--- a/src/parser/paint_server.rs
++++ b/src/parser/paint_server.rs
+@@ -23,6 +23,11 @@ pub(crate) fn convert(
+ ) -> Option<ServerOrColor> {
+     // Check for existing.
+     if let Some(paint) = cache.paint.get(node.element_id()) {
++        if let Paint::Pattern(pattern) = paint {
++            if !cache.reuse(pattern) {
++                return None;
++            }
++        }
+         return Some(ServerOrColor::Server(paint.clone()));
+     }
+ 
+@@ -187,6 +192,9 @@ fn convert_pattern(
+         );
+     })?;
+ 
++    let _depth = crate::budget::descend()?;
++    let height = crate::budget::measure();
++
+     let mut patt = Pattern {
+         id,
+         units,
+@@ -222,7 +230,10 @@ fn convert_pattern(
+ 
+     update_paint_servers(&mut patt.root, Transform::default(), None, None, cache);
+ 
+-    Some(ServerOrColor::Server(Paint::Pattern(Arc::new(patt))))
++    let patt = Arc::new(patt);
++    cache.measured(&patt, height);
++
++    Some(ServerOrColor::Server(Paint::Pattern(patt)))
+ }
+ 
+ pub(crate) fn convert_color_interpolation(node: SvgNode) -> ColorInterpolation {
+@@ -290,6 +301,10 @@ fn convert_stops(grad: SvgNode) -> Vec<Stop> {
+     {
+         let mut prev_offset = Length::zero();
+         for stop in grad.children() {
++            if !crate::budget::work(4) {
++                break;
++            }
++
+             if stop.tag_name() != Some(EId::Stop) {
+                 log::warn!("Invalid gradient child: '{:?}'.", stop.tag_name().unwrap());
+                 continue;
+@@ -330,19 +345,23 @@ fn convert_stops(grad: SvgNode) -> Vec<Stop> {
+     // offset="0.7"
+     // offset="0.9"
+     if stops.len() >= 3 {
+-        let mut i = 0;
+-        while i < stops.len() - 2 {
+-            let offset1 = stops[i + 0].offset.get();
+-            let offset2 = stops[i + 1].offset.get();
+-            let offset3 = stops[i + 2].offset.get();
++        // `stops[..kept]` are the stops so far; `next` is the one looked at
++        // with the last two of them.
++        let mut kept = 2;
++        for next in 2..stops.len() {
++            let offset1 = stops[kept - 2].offset.get();
++            let offset2 = stops[kept - 1].offset.get();
++            let offset3 = stops[next].offset.get();
+ 
+             if offset1.approx_eq_ulps(&offset2, 4) && offset2.approx_eq_ulps(&offset3, 4) {
+                 // Remove offset in the middle.
+-                stops.remove(i + 1);
++                stops[kept - 1] = stops[next];
+             } else {
+-                i += 1;
++                stops[kept] = stops[next];
++                kept += 1;
+             }
+         }
++        stops.truncate(kept);
+     }
+ 
+     // Remove zeros.
+@@ -857,6 +876,10 @@ fn process_context_paint(
+         .pre_concat(path_transform)
+         .invert()?;
+ 
++    if !charge_copy(paint) {
++        return None;
++    }
++
+     match paint {
+         Paint::Color(_) => {}
+         Paint::LinearGradient(lg) => {
+@@ -979,6 +1002,10 @@ impl Paint {
+             .to_non_zero_rect()
+             .log_none(|| log::warn!("{} on zero-sized shapes is not allowed.", name))?;
+ 
++        if !self.is_unique() && !charge_copy(self) {
++            return None;
++        }
++
+         // `Arc::get_mut()` allow us to modify some paint servers in-place.
+         // This reduces the amount of cloning and preserves the original ID as well.
+         match self {
+@@ -1086,6 +1113,46 @@ impl Paint {
+     }
+ }
+ 
++// What a copy of a paint server makes. `false` once the budget is spent.
++fn charge_copy(paint: &Paint) -> bool {
++    let units = match paint {
++        Paint::Color(_) => 0,
++        Paint::LinearGradient(lg) => 16 + lg.stops.len() as u64,
++        Paint::RadialGradient(rg) => 16 + rg.stops.len() as u64,
++        Paint::Pattern(patt) => 16 + group_weight(&patt.root),
++    };
++    crate::budget::work(units)
++}
++
++// What a copy of `group` makes: what it shares with others isn't copied.
++pub(crate) fn group_weight(group: &Group) -> u64 {
++    if !crate::budget::active() {
++        return 0;
++    }
++    group
++        .children
++        .iter()
++        .map(|node| match node {
++            Node::Group(g) => 8 + group_weight(g),
++            Node::Path(path) => {
++                let dashes = |stroke: &Option<Stroke>| {
++                    let dashes = stroke.as_ref().and_then(|s| s.dasharray.as_ref());
++                    dashes.map_or(0, |d| d.len() as u64 / 8)
++                };
++                8 + dashes(&path.stroke)
++            }
++            Node::Image(_) => 8,
++            #[cfg(feature = "text")]
++            Node::Text(text) => {
++                let letters: usize = text.chunks.iter().map(|c| c.text.len()).sum();
++                16 + 4 * letters as u64 + group_weight(&text.flattened)
++            }
++            #[cfg(not(feature = "text"))]
++            Node::Text(text) => 16 + group_weight(&text.flattened),
++        })
++        .fold(0, u64::saturating_add)
++}
++
+ fn push_pattern_transform(root: &mut Group, transform: Transform) {
+     // TODO: we should update abs_transform in all descendants as well
+     let mut g = std::mem::replace(root, Group::empty());
+@@ -1096,6 +1163,15 @@ fn push_pattern_transform(root: &mut Group, transform: Transform) {
+ }
+ 
+ impl Paint {
++    fn is_unique(&mut self) -> bool {
++        match self {
++            Self::Color(_) => true,
++            Self::LinearGradient(lg) => Arc::get_mut(lg).is_some(),
++            Self::RadialGradient(rg) => Arc::get_mut(rg).is_some(),
++            Self::Pattern(patt) => Arc::get_mut(patt).is_some(),
++        }
++    }
++
+     #[inline]
+     pub(crate) fn units(&self) -> Units {
+         match self {
+diff --git a/src/parser/style.rs b/src/parser/style.rs
+index 01909aa..10aeb20 100644
+--- a/src/parser/style.rs
++++ b/src/parser/style.rs
+@@ -288,6 +288,8 @@ fn from_fallback(
+     }
+ }
+ 
++const MOST_DASHES: usize = 1024;
++
+ // Prepare the 'stroke-dasharray' according to:
+ // https://www.w3.org/TR/SVG11/painting.html#StrokeDasharrayProperty
+ fn conv_dasharray(node: SvgNode, state: &converter::State) -> Option<Vec<f32>> {
+@@ -295,6 +297,11 @@ fn conv_dasharray(node: SvgNode, state: &converter::State) -> Option<Vec<f32>> {
+         .ancestors()
+         .find(|n| n.has_attribute(AId::StrokeDasharray))?;
+     let list = super::units::convert_list(node, AId::StrokeDasharray, state)?;
++    // Copied with every stroke it is inherited by and passed on to. Pictures
++    // people make have a few entries: a list this long is drawn solid.
++    if list.len() > MOST_DASHES && crate::budget::active() {
++        return None;
++    }
+ 
+     // `A negative value is an error`
+     if list.iter().any(|n| n.is_sign_negative()) {
+diff --git a/src/parser/svgtree/mod.rs b/src/parser/svgtree/mod.rs
+index 2c8463b..cd65aee 100644
+--- a/src/parser/svgtree/mod.rs
++++ b/src/parser/svgtree/mod.rs
+@@ -293,6 +293,7 @@ impl<'a, 'input: 'a> SvgNode<'a, 'input> {
+             .iter()
+             .find(|a| a.name == aid)
+             .map(|a| a.value.as_str())?;
++        crate::budget::work(value.len() as u64 / 8);
+         // These AId have an initial value of none
+         let is_possible_none = matches!(
+             aid,
+@@ -333,6 +334,7 @@ impl<'a, 'input: 'a> SvgNode<'a, 'input> {
+             .iter()
+             .find(|a| a.name == aid)
+             .map(|a| a.value.as_str())?;
++        crate::budget::work(value.len() as u64 / 8);
+         T::parse(*self, aid, value)
+     }
+ 
+@@ -535,6 +537,7 @@ impl<'a, 'input: 'a> Iterator for Ancestors<'a, 'input> {
+ 
+     #[inline]
+     fn next(&mut self) -> Option<Self::Item> {
++        crate::budget::work(1);
+         let node = self.0.take();
+         self.0 = node.as_ref().and_then(SvgNode::parent);
+         node
+@@ -552,6 +555,7 @@ impl<'a, 'input: 'a> Iterator for Children<'a, 'input> {
+     type Item = SvgNode<'a, 'input>;
+ 
+     fn next(&mut self) -> Option<Self::Item> {
++        crate::budget::work(1);
+         let node = self.front.take();
+         if self.front == self.back {
+             self.back = None;
+@@ -578,6 +582,7 @@ impl<'a, 'input: 'a> Iterator for Traverse<'a, 'input> {
+     type Item = Edge<'a, 'input>;
+ 
+     fn next(&mut self) -> Option<Self::Item> {
++        crate::budget::work(1);
+         match self.edge {
+             Some(Edge::Open(node)) => {
+                 self.edge = Some(match node.first_child() {
+@@ -672,7 +677,7 @@ impl<'a, 'input: 'a> Iterator for HrefIter<'a, 'input> {
+     type Item = SvgNode<'a, 'input>;
+ 
+     fn next(&mut self) -> Option<Self::Item> {
+-        if self.is_finished {
++        if self.is_finished || !crate::budget::work(1) {
+             return None;
+         }
+ 
+diff --git a/src/parser/svgtree/parse.rs b/src/parser/svgtree/parse.rs
+index 0c9fba2..1c6381b 100644
+--- a/src/parser/svgtree/parse.rs
++++ b/src/parser/svgtree/parse.rs
+@@ -106,6 +106,10 @@ fn parse<'input>(
+         &id_map,
+     )?;
+ 
++    if crate::budget::exceeded() {
++        return Err(roxmltree::Error::NodesLimitReached);
++    }
++
+     // Check that the root element is `svg`.
+     match doc.root().first_element_child() {
+         Some(child) => {
+@@ -180,9 +184,12 @@ fn parse_xml_node<'input>(
+     doc: &mut Document<'input>,
+     id_map: &HashMap<&str, roxmltree::Node<'_, 'input>>,
+ ) -> Result<(), Error> {
+-    if depth > max_depth {
++    if depth > max_depth || !crate::budget::work(1) {
+         return Err(Error::NodesLimitReached);
+     }
++    let Some(_depth) = crate::budget::descend() else {
++        return Err(Error::NodesLimitReached);
++    };
+ 
+     let mut tag_name = match parse_tag_name(node) {
+         Some(id) => id,
+@@ -238,6 +245,13 @@ pub(crate) fn parse_svg_element<'input>(
+     ignore_ids: bool,
+     doc: &mut Document<'input>,
+ ) -> Result<NodeId, Error> {
++    // The element, and a pass over its attributes for each copy of it.
++    let attributes = xml_node.attributes();
++    let values: usize = attributes.clone().map(|a| a.value().len()).sum();
++    if !crate::budget::work(8 + 2 * attributes.len() as u64 + values as u64 / 16) {
++        return Err(Error::NodesLimitReached);
++    }
++
+     let attrs_start_idx = doc.attrs.len();
+     let mut href_idx: Option<usize> = None;
+ 
+@@ -306,6 +320,10 @@ pub(crate) fn parse_svg_element<'input>(
+     }
+ 
+     let mut insert_attribute = |aid, value: roxmltree::StringStorage<'input>, important: bool| {
++        if !crate::budget::work(2 + value.len() as u64 / 16) {
++            return;
++        }
++
+         // Check that attribute already exists.
+         let idx = doc.attrs[attrs_start_idx..]
+             .iter_mut()
+@@ -349,6 +367,9 @@ pub(crate) fn parse_svg_element<'input>(
+ 
+     // Apply CSS.
+     for rule in &style_sheet.rules {
++        if !crate::budget::work(1) {
++            break;
++        }
+         if rule.selector.matches(&XmlNode(xml_node)) {
+             for declaration in &rule.declarations {
+                 write_declaration(
+@@ -662,8 +683,14 @@ fn parse_svg_use_element<'input>(
+     for link_child in link
+         .descendants()
+         .skip(1)
++        .inspect(|_| {
++            crate::budget::work(1);
++        })
+         .filter(|n| n.has_tag_name((SVG_NS, "use")))
+     {
++        if !crate::budget::work(1) {
++            return Ok(());
++        }
+         if let Some(link2) = resolve_href(link_child, id_map) {
+             if link2 == node || link2 == link {
+                 is_recursive = true;
+@@ -723,7 +750,12 @@ fn resolve_css<'a>(
+     }
+ 
+     for text in style_texts {
++        if !crate::budget::work(1 + text.len() as u64 / 4) {
++            break;
++        }
+         sheet.parse_more(text);
++        // Each sheet sorts and keeps all the rules before it.
++        crate::budget::work(sheet.rules.len() as u64);
+     }
+ 
+     sheet
+@@ -733,11 +765,24 @@ struct XmlNode<'a, 'input: 'a>(roxmltree::Node<'a, 'input>);
+ 
+ impl simplecss::Element for XmlNode<'_, '_> {
+     fn parent_element(&self) -> Option<Self> {
++        if !crate::budget::work(1) {
++            return None;
++        }
+         self.0.parent_element().map(XmlNode)
+     }
+ 
+     fn prev_sibling_element(&self) -> Option<Self> {
+-        self.0.prev_sibling_element().map(XmlNode)
++        // Comments and text between elements are stepped over one by one.
++        let mut node = self.0;
++        loop {
++            node = node.prev_sibling()?;
++            if !crate::budget::work(1) {
++                return None;
++            }
++            if node.is_element() {
++                return Some(XmlNode(node));
++            }
++        }
+     }
+ 
+     fn has_local_name(&self, local_name: &str) -> bool {
+@@ -745,8 +790,10 @@ impl simplecss::Element for XmlNode<'_, '_> {
+     }
+ 
+     fn attribute_matches(&self, local_name: &str, operator: simplecss::AttributeOperator) -> bool {
++        crate::budget::work(1 + self.0.attributes().len() as u64 / 4);
+         match self.0.attribute(local_name) {
+-            Some(value) => operator.matches(value),
++            Some(value) if crate::budget::work(value.len() as u64 / 32) => operator.matches(value),
++            Some(_) => false,
+             None => false,
+         }
+     }
+@@ -763,6 +810,9 @@ impl simplecss::Element for XmlNode<'_, '_> {
+ fn find_circular_references(doc: &Document) -> HashSet<(NodeId, AId)> {
+     let mut search = CycleSearch::default();
+     for node in doc.descendants().filter(|n| is_resource(*n)) {
++        if crate::budget::exceeded() {
++            break;
++        }
+         search.visit(node);
+     }
+ 
+@@ -793,6 +843,9 @@ impl CycleSearch {
+         self.visits.insert(node.id, Visit::InProgress);
+         let mut stack = vec![(node.id, references(node).into_iter())];
+         while let Some((node_id, references_left)) = stack.last_mut() {
++            if !crate::budget::work(1) {
++                break;
++            }
+             match references_left.next() {
+                 Some((user, aid, target)) => {
+                     let content = self.with_content(target);
+diff --git a/src/parser/svgtree/text.rs b/src/parser/svgtree/text.rs
+index cef703b..c4387cf 100644
+--- a/src/parser/svgtree/text.rs
++++ b/src/parser/svgtree/text.rs
+@@ -44,9 +44,17 @@ fn parse_svg_text_element_impl<'input>(
+     space: XmlSpace,
+     doc: &mut Document<'input>,
+ ) -> Result<(), Error> {
++    let Some(_depth) = crate::budget::descend() else {
++        return Err(Error::NodesLimitReached);
++    };
+     for node in parent.children() {
++        if !crate::budget::work(1) {
++            return Err(Error::NodesLimitReached);
++        }
+         if node.is_text() {
+-            let text = trim_text(node.text().unwrap(), space);
++            let content = node.text().unwrap();
++            crate::budget::work(content.len() as u64 / 4);
++            let text = trim_text(content, space);
+             doc.append(parent_id, NodeKind::Text(text));
+             continue;
+         }
+@@ -104,7 +112,10 @@ fn resolve_tref_text(xml: &roxmltree::Document, href: &str) -> Option<String> {
+     let id = svgtypes::IRI::from_str(href).ok()?.0;
+ 
+     // Find linked element in the original tree.
+-    let node = xml.descendants().find(|n| n.attribute("id") == Some(id))?;
++    let node = xml
++        .descendants()
++        .find(|n| !crate::budget::work(1) || n.attribute("id") == Some(id))
++        .filter(|_| !crate::budget::exceeded())?;
+ 
+     // `tref` should be linked to an SVG element.
+     super::parse::parse_tag_name(node)?;
+@@ -118,8 +129,9 @@ fn resolve_tref_text(xml: &roxmltree::Document, href: &str) -> Option<String> {
+     // for text nodes in element children therefore we will get duplicates.
+     let text: String = node
+         .descendants()
+-        .filter(|n| n.is_text())
++        .filter(|n| crate::budget::work(1) && n.is_text())
+         .filter_map(|n| n.text())
++        .filter(|text| crate::budget::work(text.len() as u64 / 4))
+         .collect();
+     if text.is_empty() { None } else { Some(text) }
+ }
+@@ -216,6 +228,11 @@ fn trim_text_nodes(text_elem_id: NodeId, xmlspace: XmlSpace, doc: &mut Document)
+         while i < len {
+             // Process pairs.
+             let (mut node1_id, depth1) = nodes[i];
++            // A node is read again for each empty one after it.
++            let read = doc.get(last_non_empty.unwrap_or(node1_id)).text().len();
++            if !crate::budget::work(1 + read as u64 / 64) {
++                return;
++            }
+             let (node2_id, depth2) = nodes[i + 1];
+ 
+             if doc.get(node1_id).text().is_empty() {
+diff --git a/src/parser/text.rs b/src/parser/text.rs
+index 34ed40f..ae19b85 100644
+--- a/src/parser/text.rs
++++ b/src/parser/text.rs
+@@ -181,6 +181,9 @@ fn collect_text_chunks_impl(
+     iter_state: &mut IterState,
+ ) {
+     for child in parent.children() {
++        if !crate::budget::work(1) {
++            return;
++        }
+         if child.is_element() {
+             if child.tag_name() == Some(EId::TextPath) {
+                 if parent.tag_name() != Some(EId::Text) {
+@@ -302,6 +305,12 @@ fn collect_text_chunks_impl(
+             length_adjust: parent.find_attribute(AId::LengthAdjust).unwrap_or_default(),
+         };
+ 
++        // What each chunk made of this span's style holds a copy of.
++        let span_weight = 8
++            + span.font.families.len() as u64
++            + span.font.variations.len() as u64
++            + span.baseline_shift.len() as u64;
++
+         let mut is_new_span = true;
+         for c in child.text().chars() {
+             let char_len = c.len_utf8();
+@@ -318,6 +327,11 @@ fn collect_text_chunks_impl(
+ 
+             iter_state.split_chunk = false;
+ 
++            let letter = if is_new_chunk { span_weight + 8 } else { 1 };
++            if !crate::budget::work(letter) {
++                return;
++            }
++
+             if is_new_chunk {
+                 iter_state.chunk_bytes_count = 0;
+ 
+@@ -401,6 +415,9 @@ fn resolve_text_flow_path(
+     // `path` takes precedence over `href`, unless it yields no path data.
+     if let Some(path_data) = node.attribute::<&str>(AId::Path) {
+         if let Some(path) = super::shapes::convert_path_data(path_data) {
++            if !crate::budget::work(4 * path.len() as u64) {
++                return None;
++            }
+             // The writer references text paths by ID, so an inline path needs one too.
+             let id = NonEmptyString::new(node.element_id().to_string())
+                 .unwrap_or_else(|| cache.gen_text_path_id());
+@@ -417,6 +434,10 @@ fn resolve_text_flow_href(
+ ) -> Option<(NonEmptyString, Arc<tiny_skia_path::Path>, Option<f32>)> {
+     let linked_node = node.attribute::<SvgNode>(AId::Href)?;
+     let path = super::shapes::convert(linked_node, state)?;
++    // Copied and measured for each `textPath` naming it.
++    if !crate::budget::work(4 * path.len() as u64) {
++        return None;
++    }
+ 
+     // The reference path's transform needs to be applied
+     let transform = linked_node.resolve_transform(AId::Transform, state);
+diff --git a/src/text/flatten.rs b/src/text/flatten.rs
+index 1962f38..04b5bc2 100644
+--- a/src/text/flatten.rs
++++ b/src/text/flatten.rs
+@@ -75,8 +75,17 @@ pub(crate) fn flatten(text: &mut Text, fonts: &mut FontCache) -> Option<(Group,
+         );
+ 
+         for glyph in &span.positioned_glyphs {
++            if !crate::budget::work(4) {
++                return None;
++            }
++
+             // A (best-effort conversion of a) COLR glyph.
+             if let Some(tree) = fonts.colr(glyph.font, glyph.id, variations.clone()) {
++                // A copy of the glyph's tree for each time it is written.
++                if !crate::budget::work(crate::parser::group_weight(&tree.root)) {
++                    return None;
++                }
++
+                 let mut group = Group {
+                     transform: glyph.colr_transform(),
+                     ..Group::empty()
+@@ -89,6 +98,12 @@ pub(crate) fn flatten(text: &mut Text, fonts: &mut FontCache) -> Option<(Group,
+             }
+             // An SVG glyph. Will return the usvg node containing the glyph descriptions.
+             else if let Some(node) = fonts.svg(glyph.font, glyph.id) {
++                if let Node::Group(group) = &node {
++                    if !crate::budget::work(crate::parser::group_weight(group)) {
++                        return None;
++                    }
++                }
++
+                 push_outline_paths(
+                     span,
+                     &mut span_builder,
+@@ -107,6 +122,11 @@ pub(crate) fn flatten(text: &mut Text, fonts: &mut FontCache) -> Option<(Group,
+             }
+             // A bitmap glyph.
+             else if let Some(img) = fonts.raster(glyph.font, glyph.id) {
++                let size = img.image.size;
++                if !crate::budget::pictures(size.width() as u64 * size.height() as u64) {
++                    return None;
++                }
++
+                 push_outline_paths(
+                     span,
+                     &mut span_builder,
+@@ -138,7 +158,9 @@ pub(crate) fn flatten(text: &mut Text, fonts: &mut FontCache) -> Option<(Group,
+             } else {
+                 let outline = fonts.outline(glyph.font, glyph.id, variations.clone());
+ 
+-                if let Some(outline) = outline.and_then(|p| p.transform(glyph.outline_transform()))
++                if let Some(outline) = outline
++                    .filter(|p| crate::budget::work(p.len() as u64))
++                    .and_then(|p| p.transform(glyph.outline_transform()))
+                 {
+                     span_builder.push_path(&outline);
+                 }
+diff --git a/src/text/layout.rs b/src/text/layout.rs
+index 1038115..74c7800 100644
+--- a/src/text/layout.rs
++++ b/src/text/layout.rs
+@@ -211,6 +211,14 @@ pub(crate) fn layout_text(
+     let mut last_y = 0.0;
+     let mut bbox = BBox::default();
+     for chunk in &text_node.chunks {
++        // The letters are read from the start of the chunk for each of them,
++        // and every span looks through all the clusters.
++        let letters = chunk.text.len() as u64;
++        let styles = chunk.spans.len() as u64;
++        if !crate::budget::work(32 + letters * styles / 8 + letters * letters / 512) {
++            return None;
++        }
++
+         let (x, y) = match chunk.text_flow {
+             TextFlow::Linear => (chunk.x.unwrap_or(last_x), chunk.y.unwrap_or(last_y)),
+             TextFlow::Path(_) => (0.0, 0.0),
+@@ -677,6 +685,12 @@ fn resolve_clusters_positions_path(
+     let start_offset =
+         chunk_offset + path.start_offset + process_anchor(chunk.anchor, clusters_length(clusters));
+ 
++    // Each segment of the path looks at each cluster still to be placed.
++    let steps = (path.path.len() as u64).saturating_mul(clusters.len() as u64);
++    if !crate::budget::work(4 * path.path.len() as u64 + steps / 64) {
++        return (0.0, 0.0);
++    }
++
+     let normals = collect_normals(text, clusters, &shifts, &path.path, start_offset);
+     for ((cluster, normal), (_, dy)) in clusters.iter_mut().zip(normals).zip(shifts) {
+         let (x, y, angle) = match normal {
+@@ -923,6 +937,11 @@ fn process_chunk(
+ 
+     let mut glyphs = Vec::new();
+     for span in &chunk.spans {
++        // The whole chunk is shaped for each span.
++        if !crate::budget::work(64 + 8 * chunk.text.len() as u64) {
++            return Vec::new();
++        }
++
+         let font = match fonts.resolved.get(&span.font) {
+             Some(v) => v.clone(),
+             None => continue,
+@@ -948,6 +967,12 @@ fn process_chunk(
+ 
+         positions.clear();
+ 
++        // Each glyph taken over is looked for among all of them.
++        let steps = (glyphs.len() as u64).saturating_mul(tmp_glyphs.len() as u64);
++        if !crate::budget::work(steps / 64) {
++            return Vec::new();
++        }
++
+         // Overwrite span's glyphs.
+         let mut iter = tmp_glyphs.into_iter();
+         while let Some(new_glyph) = iter.next() {
+@@ -1010,6 +1035,12 @@ fn apply_length_adjust(chunk: &TextChunk, clusters: &mut [GlyphCluster]) {
+             None => continue,
+         };
+ 
++        let steps = (span.end.saturating_sub(span.start) as u64)
++            .saturating_mul(clusters.len() as u64);
++        if !crate::budget::work(steps / 64) {
++            return;
++        }
++
+         let mut width = 0.0;
+         let mut cluster_indexes = Vec::new();
+         for i in span.start..span.end {
+@@ -1350,6 +1381,11 @@ pub(crate) fn shape_text(
+         }
+ 
+         if let Some(c) = missing {
++            // Looked for in every font there is, and the text shaped again.
++            if !crate::budget::work(200 + 8 * text.len() as u64) {
++                break 'outer;
++            }
++
+             let fallback_font = match resolver
+                 .select_fallback(c, span_font, &used_fonts)
+                 .filter(|key| !used_fonts.contains(key))
+diff --git a/src/tree/mod.rs b/src/tree/mod.rs
+index b0ab590..4f24e5e 100644
+--- a/src/tree/mod.rs
++++ b/src/tree/mod.rs
+@@ -5,6 +5,7 @@ pub mod filter;
+ mod geom;
+ mod text;
+ 
++use std::collections::HashSet;
+ use std::fmt::Display;
+ use std::sync::{Arc, OnceLock};
+ 
+@@ -1765,28 +1766,22 @@ impl Tree {
+     }
+ 
+     pub(crate) fn collect_paint_servers(&mut self) {
+-        loop_over_paint_servers(&self.root, &mut |paint| match paint {
++        let mut seen = HashSet::new();
++        let mut walked = HashSet::new();
++        loop_over_paint_servers(&self.root, &mut walked, &mut |paint| match paint {
+             Paint::Color(_) => {}
+             Paint::LinearGradient(lg) => {
+-                if !self
+-                    .linear_gradients
+-                    .iter()
+-                    .any(|other| Arc::ptr_eq(lg, other))
+-                {
++                if seen.insert(Arc::as_ptr(lg).cast::<()>()) {
+                     self.linear_gradients.push(lg.clone());
+                 }
+             }
+             Paint::RadialGradient(rg) => {
+-                if !self
+-                    .radial_gradients
+-                    .iter()
+-                    .any(|other| Arc::ptr_eq(rg, other))
+-                {
++                if seen.insert(Arc::as_ptr(rg).cast::<()>()) {
+                     self.radial_gradients.push(rg.clone());
+                 }
+             }
+             Paint::Pattern(patt) => {
+-                if !self.patterns.iter().any(|other| Arc::ptr_eq(patt, other)) {
++                if seen.insert(Arc::as_ptr(patt).cast::<()>()) {
+                     self.patterns.push(patt.clone());
+                 }
+             }
+@@ -1836,7 +1831,11 @@ fn has_text_nodes(root: &Group) -> bool {
+     false
+ }
+ 
+-fn loop_over_paint_servers(parent: &Group, f: &mut dyn FnMut(&Paint)) {
++fn loop_over_paint_servers(
++    parent: &Group,
++    walked: &mut HashSet<*const Group>,
++    f: &mut dyn FnMut(&Paint),
++) {
+     fn push(paint: Option<&Paint>, f: &mut dyn FnMut(&Paint)) {
+         if let Some(paint) = paint {
+             f(paint);
+@@ -1845,7 +1844,7 @@ fn loop_over_paint_servers(parent: &Group, f: &mut dyn FnMut(&Paint)) {
+ 
+     for node in &parent.children {
+         match node {
+-            Node::Group(group) => loop_over_paint_servers(group, f),
++            Node::Group(group) => loop_over_paint_servers(group, walked, f),
+             Node::Path(path) => {
+                 push(path.fill.as_ref().map(|f| &f.paint), f);
+                 push(path.stroke.as_ref().map(|f| &f.paint), f);
+@@ -1855,73 +1854,76 @@ fn loop_over_paint_servers(parent: &Group, f: &mut dyn FnMut(&Paint)) {
+             Node::Text(_) => {}
+         }
+ 
+-        node.subroots(|subroot| loop_over_paint_servers(subroot, f));
++        node.subroots(|subroot| {
++            if walked.insert(subroot) {
++                loop_over_paint_servers(subroot, walked, f);
++            }
++        });
+     }
+ }
+ 
+ impl Group {
+     pub(crate) fn collect_clip_paths(&self, clip_paths: &mut Vec<Arc<ClipPath>>) {
+-        for node in self.children() {
+-            if let Node::Group(g) = node {
+-                if let Some(clip) = &g.clip_path {
+-                    if !clip_paths.iter().any(|other| Arc::ptr_eq(clip, other)) {
+-                        clip_paths.push(clip.clone());
+-                    }
++        let mut seen = HashSet::new();
++        self.walk_shared(&mut HashSet::new(), &mut |group| {
++            if let Some(clip) = &group.clip_path {
++                if seen.insert(Arc::as_ptr(clip)) {
++                    clip_paths.push(clip.clone());
++                }
+ 
+-                    if let Some(sub_clip) = &clip.clip_path {
+-                        if !clip_paths.iter().any(|other| Arc::ptr_eq(sub_clip, other)) {
+-                            clip_paths.push(sub_clip.clone());
+-                        }
++                if let Some(sub_clip) = &clip.clip_path {
++                    if seen.insert(Arc::as_ptr(sub_clip)) {
++                        clip_paths.push(sub_clip.clone());
+                     }
+                 }
+             }
+-
+-            node.subroots(|subroot| subroot.collect_clip_paths(clip_paths));
+-
+-            if let Node::Group(g) = node {
+-                g.collect_clip_paths(clip_paths);
+-            }
+-        }
++        });
+     }
+ 
+     pub(crate) fn collect_masks(&self, masks: &mut Vec<Arc<Mask>>) {
+-        for node in self.children() {
+-            if let Node::Group(g) = node {
+-                if let Some(mask) = &g.mask {
+-                    if !masks.iter().any(|other| Arc::ptr_eq(mask, other)) {
+-                        masks.push(mask.clone());
+-                    }
++        let mut seen = HashSet::new();
++        self.walk_shared(&mut HashSet::new(), &mut |group| {
++            if let Some(mask) = &group.mask {
++                if seen.insert(Arc::as_ptr(mask)) {
++                    masks.push(mask.clone());
++                }
+ 
+-                    if let Some(sub_mask) = &mask.mask {
+-                        if !masks.iter().any(|other| Arc::ptr_eq(sub_mask, other)) {
+-                            masks.push(sub_mask.clone());
+-                        }
++                if let Some(sub_mask) = &mask.mask {
++                    if seen.insert(Arc::as_ptr(sub_mask)) {
++                        masks.push(sub_mask.clone());
+                     }
+                 }
+             }
++        });
++    }
+ 
+-            node.subroots(|subroot| subroot.collect_masks(masks));
+-
+-            if let Node::Group(g) = node {
+-                g.collect_masks(masks);
++    pub(crate) fn collect_filters(&self, filters: &mut Vec<Arc<filter::Filter>>) {
++        let mut seen = HashSet::new();
++        self.walk_shared(&mut HashSet::new(), &mut |group| {
++            for filter in group.filters() {
++                if seen.insert(Arc::as_ptr(filter)) {
++                    filters.push(filter.clone());
++                }
+             }
+-        }
++        });
+     }
+ 
+-    pub(crate) fn collect_filters(&self, filters: &mut Vec<Arc<filter::Filter>>) {
++    /// Calls `f` for each group under this one, those of clip paths, masks,
++    /// patterns and filter images included, each of which is walked once.
++    fn walk_shared(&self, walked: &mut HashSet<*const Group>, f: &mut dyn FnMut(&Group)) {
+         for node in self.children() {
+             if let Node::Group(g) = node {
+-                for filter in g.filters() {
+-                    if !filters.iter().any(|other| Arc::ptr_eq(filter, other)) {
+-                        filters.push(filter.clone());
+-                    }
+-                }
++                f(g);
+             }
+ 
+-            node.subroots(|subroot| subroot.collect_filters(filters));
++            node.subroots(|subroot| {
++                if walked.insert(subroot) {
++                    subroot.walk_shared(walked, f);
++                }
++            });
+ 
+             if let Node::Group(g) = node {
+-                g.collect_filters(filters);
++                g.walk_shared(walked, f);
+             }
+         }
+     }

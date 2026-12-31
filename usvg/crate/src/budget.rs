@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! How much reading and drawing an SVG may take.
+//!
+//! What an SVG takes to read and draw needn't be in proportion to its size. A
+//! caller that reads files it can't trust makes a [`Budget`] and
+//! [enters](Budget::enter) it. Until the scope is dropped, what usvg, resvg and
+//! `anyrender_svg` do on this thread is paid for from it, where the work is done.
+//! Once it is spent, parsing returns
+//! [`Error::BudgetExceeded`](crate::Error::BudgetExceeded) and rendering stops.
+//! Without a budget nothing is counted or bounded.
+//!
+//! One budget may be entered again, for the next file of the same whole (the
+//! pictures of one document): it stays spent.
+
+use std::cell::{Cell, RefCell};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// What a [`Budget`] allows.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// Units of work. One is roughly a node visited or some hundred bytes made.
+    pub work: u64,
+    /// Pixels of raster pictures referred to by a tree or decoded to draw it.
+    pub pictures: u64,
+    /// Pixels drawn, filtered and composited while rendering, weighted by what
+    /// is done with each.
+    pub pixels: u64,
+    /// Pixels of the pixmaps held at the same time while rendering.
+    pub held: u64,
+    /// How deep elements, and the resources they name, may nest.
+    pub depth: u32,
+}
+
+/// What a [`Budget`] has been charged so far.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Spent {
+    /// See [`Limits::work`].
+    pub work: u64,
+    /// See [`Limits::pictures`].
+    pub pictures: u64,
+    /// See [`Limits::pixels`].
+    pub pixels: u64,
+}
+
+/// A budget shared by everything read and drawn while it is entered.
+#[derive(Debug)]
+pub struct Budget {
+    limits: Limits,
+    work: AtomicU64,
+    pictures: AtomicU64,
+    pixels: AtomicU64,
+    held: AtomicU64,
+    exceeded: AtomicBool,
+}
+
+#[derive(Default)]
+struct Depths {
+    now: Cell<u32>,
+    peak: Cell<u32>,
+}
+
+thread_local! {
+    static CURRENT: RefCell<Option<Arc<Budget>>> = const { RefCell::new(None) };
+    static DEPTHS: Depths = Depths::default();
+}
+
+/// Keeps a budget entered on this thread. See [`Budget::enter`].
+#[derive(Debug)]
+pub struct Scope {
+    previous: Option<Arc<Budget>>,
+    // Of this thread alone.
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        CURRENT.with(|c| *c.borrow_mut() = self.previous.take());
+    }
+}
+
+impl Budget {
+    /// A budget with nothing spent.
+    pub fn new(limits: Limits) -> Arc<Self> {
+        Arc::new(Self {
+            limits,
+            work: AtomicU64::new(0),
+            pictures: AtomicU64::new(0),
+            pixels: AtomicU64::new(0),
+            held: AtomicU64::new(0),
+            exceeded: AtomicBool::new(false),
+        })
+    }
+
+    /// Charges what is done on this thread to this budget until the scope is dropped.
+    pub fn enter(self: &Arc<Self>) -> Scope {
+        let previous = CURRENT.with(|c| c.borrow_mut().replace(Arc::clone(self)));
+        Scope {
+            previous,
+            _thread: std::marker::PhantomData,
+        }
+    }
+
+    /// Whether it is spent: something was refused.
+    pub fn exceeded(&self) -> bool {
+        self.exceeded.load(Ordering::Relaxed)
+    }
+
+    /// What was charged.
+    pub fn spent(&self) -> Spent {
+        Spent {
+            work: self.work.load(Ordering::Relaxed),
+            pictures: self.pictures.load(Ordering::Relaxed),
+            pixels: self.pixels.load(Ordering::Relaxed),
+        }
+    }
+
+    fn take(&self, meter: &AtomicU64, amount: u64, limit: u64) -> bool {
+        let before = meter.fetch_add(amount, Ordering::Relaxed);
+        if before.saturating_add(amount) > limit || before > limit {
+            // Kept at the limit, so that it can't wrap around.
+            meter.store(limit.saturating_add(1), Ordering::Relaxed);
+            self.exceeded.store(true, Ordering::Relaxed);
+        }
+        !self.exceeded()
+    }
+}
+
+fn with<T>(without: T, f: impl FnOnce(&Budget) -> T) -> T {
+    CURRENT.with(|c| match c.borrow().as_deref() {
+        Some(budget) => f(budget),
+        None => without,
+    })
+}
+
+/// Whether a budget is entered.
+pub fn active() -> bool {
+    with(false, |_| true)
+}
+
+/// Whether the entered budget is spent.
+pub fn exceeded() -> bool {
+    with(false, Budget::exceeded)
+}
+
+/// Charges units of work. `false` once the budget is spent.
+pub fn work(units: u64) -> bool {
+    with(true, |b| b.take(&b.work, units, b.limits.work))
+}
+
+/// Charges the pixels of a raster picture. `false` once the budget is spent.
+pub fn pictures(pixels: u64) -> bool {
+    with(true, |b| b.take(&b.pictures, pixels, b.limits.pictures))
+}
+
+/// Charges pixels drawn. `false` once the budget is spent.
+pub fn pixels(pixels: u64) -> bool {
+    with(true, |b| b.take(&b.pixels, pixels, b.limits.pixels))
+}
+
+/// Marks the budget spent.
+pub fn exceed() {
+    with((), |b| b.exceeded.store(true, Ordering::Relaxed));
+}
+
+/// Pixels counted as held until dropped.
+#[derive(Debug)]
+pub struct Held(Option<(Arc<Budget>, u64)>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some((budget, pixels)) = self.0.take() {
+            budget.held.fetch_sub(pixels, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Counts a pixmap about to be made: its pixels as drawn, and as held until the
+/// returned guard is dropped. `None` if the budget doesn't allow it.
+pub fn pixmap(width: u32, height: u32) -> Option<Held> {
+    let size = u64::from(width).saturating_mul(u64::from(height));
+    let Some(budget) = CURRENT.with(|c| c.borrow().clone()) else {
+        return Some(Held(None));
+    };
+    if !budget.take(&budget.pixels, size, budget.limits.pixels) {
+        return None;
+    }
+    let held = budget.held.fetch_add(size, Ordering::Relaxed);
+    let guard = Held(Some((Arc::clone(&budget), size)));
+    if held.saturating_add(size) > budget.limits.held {
+        budget.exceeded.store(true, Ordering::Relaxed);
+        return None;
+    }
+    Some(guard)
+}
+
+/// One level further down, until dropped.
+#[derive(Debug)]
+pub struct Depth(bool);
+
+impl Drop for Depth {
+    fn drop(&mut self) {
+        if self.0 {
+            DEPTHS.with(|d| d.now.set(d.now.get().saturating_sub(1)));
+        }
+    }
+}
+
+/// Goes one level down. `None` if that is deeper than allowed, or the budget is
+/// spent already: the caller stops there.
+pub fn descend() -> Option<Depth> {
+    let Some((limit, spent)) = with(None, |b| Some((b.limits.depth, b.exceeded()))) else {
+        return Some(Depth(false));
+    };
+    if spent {
+        return None;
+    }
+    DEPTHS.with(|d| {
+        let now = d.now.get() + 1;
+        if now > limit {
+            exceed();
+            return None;
+        }
+        d.now.set(now);
+        d.peak.set(d.peak.get().max(now));
+        Some(Depth(true))
+    })
+}
+
+/// How deep the tree of a resource made now goes below this level.
+///
+/// A resource shared by several elements is converted once but drawn under each,
+/// so its height counts again wherever it is used.
+#[derive(Debug, Clone, Copy)]
+pub struct Height {
+    outer_peak: u32,
+    base: u32,
+}
+
+/// Starts measuring a height. Finish it with [`Height::finish`].
+pub fn measure() -> Height {
+    DEPTHS.with(|d| Height {
+        outer_peak: d.peak.replace(d.now.get()),
+        base: d.now.get(),
+    })
+}
+
+impl Height {
+    /// The levels reached since [`measure`].
+    pub fn finish(self) -> u32 {
+        DEPTHS.with(|d| {
+            let peak = d.peak.get();
+            d.peak.set(peak.max(self.outer_peak));
+            peak.saturating_sub(self.base)
+        })
+    }
+}
+
+/// Whether a tree `height` levels high may be used here.
+pub fn reuse(height: u32) -> bool {
+    with(true, |b| {
+        let fits = DEPTHS.with(|d| {
+            let reached = d.now.get().saturating_add(height);
+            d.peak.set(d.peak.get().max(reached));
+            reached <= b.limits.depth
+        });
+        if !fits {
+            b.exceeded.store(true, Ordering::Relaxed);
+        }
+        !b.exceeded()
+    })
+}

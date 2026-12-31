@@ -1,0 +1,59 @@
+# usvg
+
+Upstream: [`usvg`](https://crates.io/crates/usvg) 0.51.0, from
+[linebender/resvg](https://github.com/linebender/resvg).
+License: Apache-2.0 OR MIT (`LICENSE-APACHE`, `LICENSE-MIT`). Copyright belongs
+to the Resvg authors.
+
+`crate/` is the crates.io release with `patches/` applied in order.
+
+## Patches
+
+### 0001 A budget for what reading and drawing take
+
+`src/budget.rs`, and the places in the parser and the text layout that do work.
+A small SVG can ask for any amount of it: elements copied by `<use>`, clip
+paths, masks and patterns used by one another, markers on each point of a path,
+a pattern copied for each letter, style rules tried on each element.
+
+A caller makes a `Budget` with its `Limits` and enters it; what usvg then does
+on that thread is charged where it is done, and resvg's and anyrender_svg's
+patches charge the same budget. Once it is spent, parsing returns
+`Error::BudgetExceeded` and rendering stops. Without a budget nothing is
+counted, and nothing changes.
+
+Charged: each element made or copied, with its attributes and declarations;
+each value parsed, each time; each rule tried on an element and each step the
+matching takes; each step up, down or along the tree; each node converted, each
+path segment, marker, filter primitive, gradient stop and copy of a paint
+server; each letter, span and chunk of text and each look for a fallback font;
+the pixels of each raster picture referred to. Nesting, of elements and of the
+resources they name, is held to `Limits::depth`, also where a shared resource
+is used further down than it was made.
+
+Also, with or without a budget, the same trees come out of less work:
+equal gradient stops are dropped in one pass, and the walks that collect a
+tree's clip paths, masks, filters and paint servers visit a shared one once.
+
+With a budget, a dash list of more than 1024 entries is drawn solid.
+
+Picacho's `sync/svg_budget_tests.rs` checks this.
+
+Remove when usvg bounds what one tree takes.
+
+### 0002 What each face covers
+
+`src/text/fontdb.rs`. For a character its font lacks, `FontdbResolver` opened
+and read every face again, some milliseconds each time. Each face's characters
+are now read once and kept while the resolver is. The same face is chosen.
+
+## Upgrading
+
+```sh
+scripts/vendor.sh rebuild usvg <version>
+```
+
+The budget is charged at many places: after an upgrade, read the new release's
+changes for work that asks nothing, and run Picacho's tests. resvg and
+anyrender_svg must take the same usvg. Then update the version above and in
+Picacho's `Cargo.toml`.

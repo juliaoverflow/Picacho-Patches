@@ -1,0 +1,103 @@
+A missing character is looked for in what each face covers, read once
+
+diff --git a/src/text/fontdb.rs b/src/text/fontdb.rs
+index 619e2be..ba12dba 100644
+--- a/src/text/fontdb.rs
++++ b/src/text/fontdb.rs
+@@ -2,7 +2,8 @@
+ // SPDX-License-Identifier: Apache-2.0 OR MIT
+ 
+ use std::collections::HashMap;
+-use std::sync::{Arc, LazyLock};
++use std::collections::hash_map::Entry;
++use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+ 
+ use fontdb::{Database, ID};
+ use svgtypes::FontFamily;
+@@ -19,6 +20,9 @@ struct FontdbState {
+     db: Arc<Database>,
+     ids: Vec<ID>,
+     keys: HashMap<ID, FontKey>,
++    /// The characters of each face asked about, as ranges: looked up again
++    /// for every character no font so far has, in every face.
++    covered: Mutex<HashMap<ID, Box<[(u32, u32)]>>>,
+ }
+ 
+ impl FontdbState {
+@@ -29,7 +33,32 @@ impl FontdbState {
+             .enumerate()
+             .map(|(i, id)| (*id, FontKey(i as u64)))
+             .collect();
+-        Self { db, ids, keys }
++        let covered = Mutex::default();
++        Self {
++            db,
++            ids,
++            keys,
++            covered,
++        }
++    }
++
++    /// Whether the face `id` has `c`. `None` once the budget is spent.
++    fn has_char(&self, id: ID, c: char) -> Option<bool> {
++        let mut covered = self.covered.lock().unwrap_or_else(PoisonError::into_inner);
++        let ranges = match covered.entry(id) {
++            Entry::Occupied(entry) => {
++                crate::budget::work(2).then_some(())?;
++                entry.into_mut()
++            }
++            // Reading a face's character map takes far longer than asking it.
++            Entry::Vacant(entry) => {
++                crate::budget::work(64).then_some(())?;
++                entry.insert(coverage(&self.db, id))
++            }
++        };
++        let c = u32::from(c);
++        let after = ranges.partition_point(|&(first, _)| first <= c);
++        Some(after > 0 && c <= ranges[after - 1].1)
+     }
+ 
+     fn id(&self, key: FontKey) -> Option<ID> {
+@@ -121,7 +150,7 @@ impl FontResolver for FontdbResolver {
+                 continue;
+             }
+ 
+-            if !has_char(&state.db, face.id, c) {
++            if !state.has_char(face.id, c)? {
+                 continue;
+             }
+ 
+@@ -163,16 +192,27 @@ impl FontResolver for FontdbResolver {
+ }
+ 
+ #[inline(never)]
+-fn has_char(fontdb: &Database, id: ID, c: char) -> bool {
++fn coverage(fontdb: &Database, id: ID) -> Box<[(u32, u32)]> {
+     // Unlike for the main fonts where we use skrifa's owned font abstraction,
+-    // here we just call `with_face_data` repeatedly so we don't need to call `to_vec`
++    // here we just call `with_face_data` so we don't need to call `to_vec`
+     // for all fallback fonts.
+-    // TODO: Cache the charmaps of fallback candidates, building one for every lookup is expensive.
+-    fontdb
++    let mut mapped = fontdb
+         .with_face_data(id, |data, face_index| {
+             let font = skrifa::FontRef::from_index(data, face_index).ok()?;
+-            skrifa::charmap::Charmap::new(&font).map(c)
++            let charmap = skrifa::charmap::Charmap::new(&font);
++            let mapped = charmap.mappings().filter(|(_, glyph)| glyph.to_u32() != 0);
++            // No more than there are characters, however the map is written.
++            Some(mapped.map(|(c, _)| c).take(0x11_0000).collect::<Vec<u32>>())
+         })
+         .flatten()
+-        .is_some()
++        .unwrap_or_default();
++    mapped.sort_unstable();
++    let mut ranges: Vec<(u32, u32)> = Vec::new();
++    for c in mapped {
++        match ranges.last_mut() {
++            Some(range) if c <= range.1.saturating_add(1) => range.1 = range.1.max(c),
++            _ => ranges.push((c, c)),
++        }
++    }
++    ranges.into_boxed_slice()
+ }
