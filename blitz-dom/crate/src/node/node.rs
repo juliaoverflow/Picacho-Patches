@@ -97,6 +97,9 @@ pub struct Node {
     pub id: NodeId,
     /// Our parent's ID
     pub parent: Option<NodeId>,
+    /// Where we were last found among our parent's children (see
+    /// `child_index`).
+    position: AtomicUsize,
     // What are our children?
     pub children: ThinVec<NodeId>,
     /// Our parent in the layout hierachy: a separate list that includes anonymous collections of inline elements
@@ -468,6 +471,7 @@ impl Node {
 
             id,
             parent: None,
+            position: AtomicUsize::new(0),
             children: ThinVec::new(),
             layout_parent: Cell::new(None),
             oof_containing_block: Cell::new(None),
@@ -1100,11 +1104,21 @@ impl Node {
     }
 
     // Get the index of the current node in the parents child list
+    ///
+    /// Selector matching asks at every step from a node to its sibling, so
+    /// the place is kept, and checked against the list: when it no longer
+    /// holds, every sibling's is noted again.
     pub fn child_index(&self) -> Option<usize> {
-        self.tree()[self.parent?]
-            .children
-            .iter()
-            .position(|id| *id == self.id)
+        let children = &self.tree()[self.parent?].children;
+        let kept = self.position.load(Ordering::Relaxed);
+        if children.get(kept) == Some(&self.id) {
+            return Some(kept);
+        }
+        for (at, id) in children.iter().enumerate() {
+            self.with(*id).position.store(at, Ordering::Relaxed);
+        }
+        let found = self.position.load(Ordering::Relaxed);
+        (children.get(found) == Some(&self.id)).then_some(found)
     }
 
     // Get the nth node in the parents child list

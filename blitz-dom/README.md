@@ -225,6 +225,17 @@ Picacho's `display/html/picture_tests.rs` checks what depends on it.
 
 Remove with 0012.
 
+### 0018 Sibling positions
+
+`Node::child_index` in `src/node/node.rs`, which every step from a node to its
+sibling goes through, searched the parent's child list from the start. Selector
+matching takes such steps for `:first-child`, `:nth-child`, `+` and `~`, so an
+element with many children cost time with their square or cube. A node's place
+is kept and checked against the list, and noted again for all siblings once it
+no longer holds.
+
+Remove when upstream looks places up without searching.
+
 ## Upgrading
 
 ```sh
