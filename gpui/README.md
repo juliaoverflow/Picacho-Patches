@@ -199,6 +199,22 @@ Test: `measured_widths_are_forgotten_when_fonts_change`.
 
 Remove with `cosmic-text` 0002.
 
+### 0009 A long line's carets are kept with it
+
+A line with right-to-left text read all its glyphs and sorted them for one
+position (`LineLayout::x_for_index`, `closest_index_for_x`, a wrapped row's
+carets). gpui-base asks for two on every row in view, on every frame. The
+carets are now made on the first question and kept with the line
+(`src/text_system/line_layout.rs`: on a whole line's first run of glyphs,
+since `LineLayout` is built by name in platform crates that aren't patched;
+on a wrapped line's `BidiRows`, one for each row), and let go with it.
+
+Positions in left-to-right text are found by binary search, in the glyphs and
+in the wrap boundaries, and a line says it is in logical order from the order
+its runs already record.
+
+Test: `the_carets_of_a_line_are_made_once`.
+
 ## Upgrading
 
 ```sh

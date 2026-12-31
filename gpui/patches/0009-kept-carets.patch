@@ -1,0 +1,365 @@
+A long line's carets are kept with it and positions found by search
+
+diff --git a/src/text_system/line_layout.rs b/src/text_system/line_layout.rs
+index 9726cda..e06cb41 100644
+--- a/src/text_system/line_layout.rs
++++ b/src/text_system/line_layout.rs
+@@ -11,7 +11,7 @@ use std::{
+     hash::{Hash, Hasher},
+     ops::Range,
+     sync::{
+-        Arc,
++        Arc, OnceLock,
+         atomic::{AtomicUsize, Ordering},
+     },
+ };
+@@ -49,6 +49,16 @@ pub struct ShapedRun {
+ pub struct ShapedGlyphs {
+     glyphs: Vec<ShapedGlyph>,
+     order: GlyphIndexOrder,
++    /// On a line's first run, the line's [`LineCarets`], once asked for.
++    carets: OnceLock<Arc<LineCarets>>,
++}
++
++/// The caret positions of a whole line with right-to-left text.
++#[derive(Debug)]
++struct LineCarets {
++    /// The width, length and glyph count of the line they were made for.
++    of: (Pixels, usize, usize),
++    carets: BidiCarets,
+ }
+ 
+ /// Order of source byte indices when visiting glyphs in paint order.
+@@ -97,7 +107,11 @@ impl ShapedGlyphs {
+                 break;
+             }
+         }
+-        Self { glyphs, order }
++        Self {
++            glyphs,
++            order,
++            carets: OnceLock::new(),
++        }
+     }
+ 
+     /// Create an empty sequence with room for at least `capacity` glyphs.
+@@ -105,6 +119,7 @@ impl ShapedGlyphs {
+         Self {
+             glyphs: Vec::with_capacity(capacity),
+             order: GlyphIndexOrder::Constant,
++            carets: OnceLock::new(),
+         }
+     }
+ 
+@@ -114,6 +129,7 @@ impl ShapedGlyphs {
+     }
+ 
+     pub(crate) fn positions_mut(&mut self) -> impl Iterator<Item = &mut Point<Pixels>> {
++        self.carets.take();
+         self.glyphs.iter_mut().map(|glyph| &mut glyph.position)
+     }
+ 
+@@ -124,6 +140,7 @@ impl ShapedGlyphs {
+                 .order
+                 .combine(GlyphIndexOrder::between(last.index, glyph.index));
+         }
++        self.carets.take();
+         self.glyphs.push(glyph);
+     }
+ 
+@@ -135,11 +152,14 @@ impl ShapedGlyphs {
+                 .combine(GlyphIndexOrder::between(last.index, first.index));
+         }
+         self.order = self.order.combine(std::mem::take(&mut other.order));
++        self.carets.take();
++        other.carets.take();
+         self.glyphs.append(&mut other.glyphs);
+     }
+ 
+     /// Move a segment's glyphs into the coordinate space of its containing line.
+     pub fn translate(&mut self, text_offset: usize, x_offset: Pixels) {
++        self.carets.take();
+         for glyph in &mut self.glyphs {
+             glyph.index += text_offset;
+             glyph.position.x += x_offset;
+@@ -185,10 +205,12 @@ impl ShapedGlyphs {
+             Self {
+                 glyphs: left.to_vec(),
+                 order: order(left),
++                carets: OnceLock::new(),
+             },
+             Self {
+                 glyphs: right.iter().map(rebase).collect(),
+                 order: order(right),
++                carets: OnceLock::new(),
+             },
+         )
+     }
+@@ -268,10 +290,7 @@ impl LineLayout {
+     /// (e.g. to handle aligning up/down arrow keys)
+     pub fn closest_index_for_x(&self, x: Pixels) -> usize {
+         if !self.is_in_logical_order() {
+-            let glyphs = self.glyphs().collect::<Vec<_>>();
+-            let rtl = infer_right_to_left(&glyphs);
+-            return BidiCarets::new(&glyphs, Pixels::ZERO, self.width, self.len, rtl)
+-                .closest_index_for_x(x);
++            return self.carets().carets.closest_index_for_x(x);
+         }
+         let mut prev_index = 0;
+         let mut prev_x = px(0.);
+@@ -304,21 +323,39 @@ impl LineLayout {
+     /// The x position of the character at the given index
+     pub fn x_for_index(&self, index: usize) -> Pixels {
+         if !self.is_in_logical_order() {
+-            let glyphs = self.glyphs().collect::<Vec<_>>();
+-            let rtl = infer_right_to_left(&glyphs);
+-            return BidiCarets::new(&glyphs, Pixels::ZERO, self.width, self.len, rtl)
+-                .x_for_index(index);
++            return self.carets().carets.x_for_index(index);
+         }
+         for run in &self.runs {
+-            for glyph in &run.glyphs {
+-                if glyph.index >= index {
+-                    return glyph.position.x;
+-                }
++            if run.glyphs.last().is_some_and(|glyph| glyph.index >= index) {
++                let found = run.glyphs.partition_point(|glyph| glyph.index < index);
++                return run.glyphs[found].position.x;
+             }
+         }
+         self.width
+     }
+ 
++    /// Making these reads and sorts the whole line, so they are kept: a
++    /// long paragraph is asked for two positions on every row in view, on
++    /// every frame.
++    fn carets(&self) -> Arc<LineCarets> {
++        let count = self.runs.iter().map(|run| run.glyphs.len()).sum();
++        let of = (self.width, self.len, count);
++        let make = || {
++            let glyphs = self.glyphs().collect::<Vec<_>>();
++            let rtl = infer_right_to_left(&glyphs);
++            let carets = BidiCarets::new(&glyphs, Pixels::ZERO, self.width, self.len, rtl);
++            Arc::new(LineCarets { of, carets })
++        };
++        if let Some(first) = self.runs.first() {
++            let kept = first.glyphs.carets.get_or_init(make);
++            // `runs` is public: a line put together differently has its own.
++            if kept.of == of {
++                return kept.clone();
++            }
++        }
++        make()
++    }
++
+     /// The glyphs of every run, in the order they're laid out (left to
+     /// right, as painted).
+     pub fn glyphs(&self) -> impl Iterator<Item = &ShapedGlyph> {
+@@ -329,9 +366,15 @@ impl LineLayout {
+     /// false where right-to-left text was reordered for display.
+     fn is_in_logical_order(&self) -> bool {
+         let mut previous = 0;
+-        self.glyphs().all(|glyph| {
+-            let in_order = glyph.index >= previous;
+-            previous = glyph.index;
++        self.runs.iter().all(|run| {
++            let (Some(first), Some(last)) = (run.glyphs.first(), run.glyphs.last()) else {
++                return true;
++            };
++            let in_order = matches!(
++                run.glyphs.order,
++                GlyphIndexOrder::Constant | GlyphIndexOrder::Ascending
++            ) && first.index >= previous;
++            previous = last.index;
+             in_order
+         })
+     }
+@@ -530,6 +573,8 @@ pub(crate) struct BidiRows {
+     starts: SmallVec<[usize; 1]>,
+     /// Whether the paragraph reads right to left.
+     rtl: bool,
++    /// Each row's caret positions, once asked for.
++    carets: OnceLock<Box<[OnceLock<BidiCarets>]>>,
+ }
+ 
+ /// One row of a wrapped line: the text it shows, and where it starts and
+@@ -699,32 +744,28 @@ impl WrappedLineLayout {
+             let x = carets.x_for_index(index) - carets.start_x;
+             return Some(point(x, row as f32 * line_height));
+         }
+-        let mut line_start_ix = 0;
+-        let line_end_indices = self
+-            .wrap_boundaries
+-            .iter()
+-            .map(|wrap_boundary| {
+-                let run = &self.unwrapped_layout.runs[wrap_boundary.run_ix];
+-                let glyph = &run.glyphs[wrap_boundary.glyph_ix];
+-                glyph.index
+-            })
+-            .chain([self.len()])
+-            .enumerate();
+-        for (ix, line_end_ix) in line_end_indices {
+-            let line_y = ix as f32 * line_height;
+-            if index < line_start_ix {
+-                break;
+-            } else if index > line_end_ix {
+-                line_start_ix = line_end_ix;
+-                continue;
+-            } else {
+-                let line_start_x = self.unwrapped_layout.x_for_index(line_start_ix);
+-                let x = self.unwrapped_layout.x_for_index(index) - line_start_x;
+-                return Some(point(x, line_y));
+-            }
++        let boundaries = &self.wrap_boundaries;
++        let index_at = |boundary: &WrapBoundary| {
++            self.unwrapped_layout.runs[boundary.run_ix].glyphs[boundary.glyph_ix].index
++        };
++        // The first row ending at or after `index`.
++        let row = if self.unwrapped_layout.is_in_logical_order() {
++            boundaries.partition_point(|boundary| index_at(boundary) < index)
++        } else {
++            boundaries
++                .iter()
++                .position(|boundary| index_at(boundary) >= index)
++                .unwrap_or(boundaries.len())
++        };
++        if row == boundaries.len() && index > self.len() {
++            return None;
+         }
+-
+-        None
++        let line_start_ix = row
++            .checked_sub(1)
++            .map_or(0, |previous| index_at(&boundaries[previous]));
++        let line_start_x = self.unwrapped_layout.x_for_index(line_start_ix);
++        let x = self.unwrapped_layout.x_for_index(index) - line_start_x;
++        Some(point(x, row as f32 * line_height))
+     }
+ 
+     /// The rows this line is shown in, top to bottom. Right-to-left text
+@@ -798,6 +839,7 @@ impl WrappedLineLayout {
+     }
+ 
+     /// The glyph at `boundary`, counted over every run.
++    #[cfg(test)]
+     fn flat_glyph_index(&self, boundary: WrapBoundary) -> usize {
+         self.unwrapped_layout.runs[..boundary.run_ix]
+             .iter()
+@@ -828,29 +870,40 @@ impl WrappedLineLayout {
+         (start, end.max(start))
+     }
+ 
+-    /// Caret positions within row `row` of a line with right-to-left text.
+-    fn row_carets(&self, bidi: &BidiRows, row: usize) -> BidiCarets {
+-        let total = self.unwrapped_layout.glyphs().count();
+-        let first = match row.checked_sub(1) {
+-            Some(previous) => self
++    /// Caret positions within row `row` of a line with right-to-left text,
++    /// kept with the line.
++    fn row_carets<'a>(&self, bidi: &'a BidiRows, row: usize) -> &'a BidiCarets {
++        let rows = bidi.carets.get_or_init(|| {
++            (0..=self.wrap_boundaries.len())
++                .map(|_| OnceLock::new())
++                .collect()
++        });
++        rows[row].get_or_init(|| {
++            let runs = &self.unwrapped_layout.runs;
++            let from = row.checked_sub(1).map_or((0, 0), |previous| {
++                let boundary = self.wrap_boundaries[previous];
++                (boundary.run_ix, boundary.glyph_ix)
++            });
++            let to = self
+                 .wrap_boundaries
+-                .get(previous)
+-                .map_or(total, |b| self.flat_glyph_index(*b)),
+-            None => 0,
+-        };
+-        let end = self
+-            .wrap_boundaries
+-            .get(row)
+-            .map_or(total, |b| self.flat_glyph_index(*b));
+-        let glyphs = self
+-            .unwrapped_layout
+-            .glyphs()
+-            .skip(first)
+-            .take(end.saturating_sub(first))
+-            .collect::<Vec<_>>();
+-        let (start_x, end_x) = self.row_x_range(row);
+-        let logical_end = bidi.starts.get(row).copied().unwrap_or(self.len());
+-        BidiCarets::new(&glyphs, start_x, end_x, logical_end, bidi.rtl)
++                .get(row)
++                .map_or((runs.len(), 0), |b| (b.run_ix, b.glyph_ix));
++            // Only the row's runs are read: a long line has many rows.
++            let glyphs = runs
++                .iter()
++                .enumerate()
++                .take(to.0 + 1)
++                .skip(from.0)
++                .flat_map(|(ix, run)| {
++                    let start = if ix == from.0 { from.1 } else { 0 };
++                    let end = if ix == to.0 { to.1 } else { run.glyphs.len() };
++                    &run.glyphs[start..end.max(start)]
++                })
++                .collect::<Vec<_>>();
++            let (start_x, end_x) = self.row_x_range(row);
++            let logical_end = bidi.starts.get(row).copied().unwrap_or(self.len());
++            BidiCarets::new(&glyphs, start_x, end_x, logical_end, bidi.rtl)
++        })
+     }
+ 
+     fn bidi_index_for_position(
+@@ -891,6 +944,7 @@ impl WrappedLineLayout {
+ /// Where a caret goes between the characters of text laid out in visual
+ /// order, which right-to-left runs reverse: a character's leading edge is
+ /// its left in left-to-right runs and its right in right-to-left runs.
++#[derive(Clone, Debug)]
+ struct BidiCarets {
+     /// Each character (cluster) laid out, by its index in the text.
+     clusters: Vec<Cluster>,
+@@ -1587,6 +1641,7 @@ impl LineLayoutCache {
+         let mut rows = BidiRows {
+             starts: SmallVec::new(),
+             rtl,
++            carets: OnceLock::new(),
+         };
+         let mut shaped = String::new();
+         let ends = row_starts.iter().copied().chain([text.len()]);
+@@ -2380,6 +2435,38 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn the_carets_of_a_line_are_made_once() {
++        let line = |indices: &[usize]| {
++            make_layout(
++                indices
++                    .iter()
++                    .enumerate()
++                    .map(|(column, &index)| ShapedGlyph {
++                        id: GlyphId(0),
++                        position: point(px(column as f32 * 10.), px(0.)),
++                        index,
++                        is_emoji: false,
++                    })
++                    .collect(),
++            )
++        };
++        let mut layout = line(&[2, 1, 0]);
++        layout.len = 3;
++        layout.width = px(30.);
++        assert!(!layout.is_in_logical_order());
++        let carets = layout.carets();
++        assert!(Arc::ptr_eq(&carets, &layout.carets()));
++        assert_eq!(layout.x_for_index(0), px(30.));
++        // A line changed since is measured as it is now.
++        for position in layout.runs[0].glyphs.positions_mut() {
++            position.x += px(5.);
++        }
++        assert!(!Arc::ptr_eq(&carets, &layout.carets()));
++        // Its leading edge, on the right.
++        assert_eq!(layout.x_for_index(2), px(15.));
++    }
++
+     #[test]
+     fn unwrapped_right_to_left_carets() {
+         let text = "אבג";
