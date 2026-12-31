@@ -1,0 +1,117 @@
+/*!
+# Keyring-compatible Android-native credential store
+
+This crate uses two Android-native features---SharedPreferences and the
+Keystore---to provide secure storage of passwords and other sensitive data
+for the
+[keyring ecosystem](https://github.com/open-source-cooperative/keyring-rs/wiki/Keyring).
+
+# Named Credential Stores
+
+This crate supports multiple, named credential stores, each
+backed by a dedicated SharedPreferences file and a dedicated Android
+Keystore entry. The implementation, found in
+the [by_store] module, supports search and doesn't allow for ambiguity
+or provide any attributes on credentials.
+
+# Upgrading from 0.5 or Earlier
+
+Versions 0.5 and earlier stored credentials in one SharedPreferences file and Keystore entry
+_per service name_. This version no longer reads that layout, so migrate any such credentials
+to a named store with a 1.x release first, as its
+[Migration Guide](https://docs.rs/android-native-keyring-store/1.0.0/android_native_keyring_store/by_service/index.html#migration-guide)
+describes.
+
+## Application Requirements
+
+Named stores accept an owned [AndroidContext] through [Store::new_with_context], without initializing `ndk-context`. Constructors without an explicit context require the framework or application to initialize `ndk-context` before use.
+
+ */
+
+use std::ffi::c_void;
+use std::sync::OnceLock;
+
+use jni::{
+    JNIEnv, JavaVM,
+    objects::{GlobalRef, JObject},
+};
+
+pub mod by_store;
+pub use by_store::Cred;
+pub use by_store::Store;
+pub use context::AndroidContext;
+
+#[cfg(feature = "android-log")]
+mod android_log;
+mod cipher;
+mod context;
+mod crypto;
+mod error;
+mod keystore;
+#[cfg(any(feature = "android-log", feature = "compile-tests"))]
+mod logcat;
+mod methods;
+mod shared_preferences;
+mod throwable;
+
+#[cfg(feature = "compile-tests")]
+pub mod tests;
+
+/// Initialize the NDK context.
+///
+/// This JNI function can be called from your application's Java
+/// code to prepare the NDK context for use by this crate.
+/// (Some Android application frameworks do this for you, and calling it again aborts.)
+///
+/// You can invoke this function automatically by defining it as
+/// a companion object's `init` function, as shown in the example
+/// below.
+/// ```java
+/// package io.crates.keyring
+/// import android.content.Context
+/// class Keyring {
+///     companion object {
+///         init {
+///             System.loadLibrary("android_native_keyring_store")
+///         }
+///         external fun initializeNdkContext(context: Context);
+///     }
+/// }
+/// ```
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_crates_keyring_Keyring_00024Companion_initializeNdkContext(
+    env: JNIEnv,
+    _class: JObject,
+    context: JObject,
+) {
+    static REF: OnceLock<Option<GlobalRef>> = OnceLock::new();
+    REF.get_or_init(|| match env.new_global_ref(&context) {
+        Ok(ref_) => {
+            let vm = env.get_java_vm().unwrap();
+            let vm = vm.get_java_vm_pointer() as *mut c_void;
+            // SAFETY: both pointers live for the process, and the app calls this before any store
+            // and only when no framework initialized ndk-context.
+            unsafe {
+                ndk_context::initialize_android_context(vm, ref_.as_obj().as_raw() as _);
+            }
+            Some(ref_)
+        }
+        Err(e) => {
+            tracing::error!(%e, "error creating global reference for context");
+            tracing::debug!(?e);
+            None
+        }
+    });
+}
+
+/// Retains the application storage domain supplied by `ndk-context`.
+fn android_context() -> error::AndroidKeyringResult<AndroidContext> {
+    let ctx = ndk_context::android_context();
+    // SAFETY: ndk-context hands out the process's `JavaVM`.
+    let java_vm = unsafe { JavaVM::from_raw(ctx.vm().cast())? };
+    let mut env = java_vm.attach_current_thread()?;
+    // SAFETY: `ndk-context` holds this reference while `AndroidContext::new` takes its own.
+    let context = unsafe { JObject::from_raw(ctx.context().cast()) };
+    Ok(AndroidContext::new(&mut env, &context)?)
+}

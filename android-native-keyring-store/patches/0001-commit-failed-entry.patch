@@ -1,0 +1,61 @@
+Return an error when SharedPreferences commit fails
+Upstream commit db5b200922a5043802763cce3e1a1ecfff615737 by Meriç Aşkın,
+merged as open-source-cooperative/android-native-keyring-store#80.
+
+diff --git a/src/by_store/cred.rs b/src/by_store/cred.rs
+index 8650241..b1fda01 100644
+--- a/src/by_store/cred.rs
++++ b/src/by_store/cred.rs
+@@ -3,6 +3,7 @@ use std::sync::Arc;
+ use keyring_core::{Credential, api::CredentialApi};
+ 
+ use crate::crypto::{decrypt, encrypt};
++use crate::error::AndroidKeyringError;
+ 
+ use super::vault::AtomicVault;
+ 
+@@ -55,7 +56,9 @@ impl CredentialApi for Cred {
+         vault.with_key_and_file(|env, key, file| {
+             let ciphertext = encrypt(env, key, secret)?;
+             let edit = file.edit(env)?;
+-            edit.put_binary(env, &self.id, &ciphertext)?.commit(env)?;
++            if !edit.put_binary(env, &self.id, &ciphertext)?.commit(env)? {
++                return Err(AndroidKeyringError::CommitFailed);
++            }
+             Ok(())
+         })?;
+         Ok(())
+@@ -96,7 +99,9 @@ impl CredentialApi for Cred {
+             }
+             log::debug!("Deleting credential for id {:?}", self.id);
+             let editor = file.edit(env)?;
+-            editor.remove(env, &self.id)?.commit(env)?;
++            if !editor.remove(env, &self.id)?.commit(env)? {
++                return Err(AndroidKeyringError::CommitFailed);
++            }
+             Ok(())
+         })?;
+         Ok(())
+diff --git a/src/error.rs b/src/error.rs
+index 967b438..092fd4e 100644
+--- a/src/error.rs
++++ b/src/error.rs
+@@ -8,6 +8,8 @@ pub enum AndroidKeyringError {
+     CorruptedData(Vec<u8>, CorruptedData),
+     #[error("User authentication required but not provided")]
+     UserNotAuthenticated,
++    #[error("SharedPreferences commit failed to write to persistent storage")]
++    CommitFailed,
+     #[error(transparent)]
+     KeyringError(#[from] keyring_core::Error),
+ }
+@@ -24,6 +26,9 @@ impl From<AndroidKeyringError> for keyring_core::Error {
+             AndroidKeyringError::CorruptedData(data, error) => {
+                 keyring_core::Error::BadDataFormat(data, Box::new(error))
+             }
++            e @ AndroidKeyringError::CommitFailed => {
++                keyring_core::Error::PlatformFailure(Box::new(e))
++            }
+             e @ AndroidKeyringError::UserNotAuthenticated => {
+                 keyring_core::Error::NoStorageAccess(Box::new(e))
+             }
