@@ -84,6 +84,15 @@ Remove when GPUI's own renderer does the same.
 
 Remove with `gpui` 0008.
 
+### 0006 A line of many paragraphs
+
+`shape_segment` in `src/cosmic_text_system.rs`. A line with paragraph
+separators is shaped segment by segment, and each segment cut its font runs out
+of the line's from the first, so a line with many of both cost time with their
+product. The runs that end before a segment are now left behind.
+
+Remove when GPUI's own renderer does the same.
+
 ## Upgrading
 
 ```sh

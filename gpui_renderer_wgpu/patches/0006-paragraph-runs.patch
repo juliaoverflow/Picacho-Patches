@@ -1,0 +1,160 @@
+A line of many paragraphs is shaped in proportion to its runs
+
+diff --git a/src/cosmic_text_system.rs b/src/cosmic_text_system.rs
+index 0e503b9..6f85cc2 100644
+--- a/src/cosmic_text_system.rs
++++ b/src/cosmic_text_system.rs
+@@ -618,6 +618,7 @@ impl CosmicTextSystemState {
+             ..Default::default()
+         };
+         let mut paragraph_start = 0;
++        let mut runs = RunCursor::default();
+ 
+         for (separator_start, separator) in text
+             .char_indices()
+@@ -629,6 +630,7 @@ impl CosmicTextSystemState {
+                 paragraph_start..separator_start,
+                 font_size,
+                 font_runs,
++                &mut runs,
+                 &mut layout,
+             );
+             self.shape_segment(
+@@ -636,6 +638,7 @@ impl CosmicTextSystemState {
+                 separator_start..separator_end,
+                 font_size,
+                 font_runs,
++                &mut runs,
+                 &mut layout,
+             );
+             paragraph_start = separator_end;
+@@ -646,6 +649,7 @@ impl CosmicTextSystemState {
+             paragraph_start..text.len(),
+             font_size,
+             font_runs,
++            &mut runs,
+             &mut layout,
+         );
+ 
+@@ -658,13 +662,14 @@ impl CosmicTextSystemState {
+         range: Range<usize>,
+         font_size: Pixels,
+         font_runs: &[FontRun],
++        runs: &mut RunCursor,
+         layout: &mut LineLayout,
+     ) {
+         if range.is_empty() {
+             return;
+         }
+ 
+-        let segment_font_runs = clip_font_runs(font_runs, range.clone());
++        let segment_font_runs = clip_font_runs(font_runs, runs, range.clone());
+         let segment =
+             self.layout_line_no_separators(&text[range.clone()], font_size, &segment_font_runs);
+ 
+@@ -933,13 +938,37 @@ fn contains_paragraph_separator(text: &str) -> bool {
+     !text.is_ascii() && text.chars().any(is_paragraph_separator)
+ }
+ 
+-fn clip_font_runs(font_runs: &[FontRun], range: Range<usize>) -> SmallVec<[FontRun; 4]> {
++/// The font runs that end before the segment being shaped, which later
++/// segments needn't look at: a line can have as many runs as segments.
++#[derive(Default)]
++struct RunCursor {
++    passed: usize,
++    /// Where the next one starts.
++    offset: usize,
++}
++
++#[cfg(test)]
++thread_local! {
++    static RUNS_LOOKED_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
++}
++
++/// The parts of `font_runs` within `range`, which starts no earlier than the
++/// one `cursor` was last used for.
++fn clip_font_runs(
++    font_runs: &[FontRun],
++    cursor: &mut RunCursor,
++    range: Range<usize>,
++) -> SmallVec<[FontRun; 4]> {
+     let mut clipped = SmallVec::new();
+-    let mut offs = 0;
+-    for run in font_runs {
++    let mut offs = cursor.offset;
++    for run in &font_runs[cursor.passed..] {
++        #[cfg(test)]
++        RUNS_LOOKED_AT.set(RUNS_LOOKED_AT.get() + 1);
+         let run_start = offs;
+         offs += run.len;
+         if offs <= range.start {
++            cursor.passed += 1;
++            cursor.offset = offs;
+             continue;
+         }
+         if run_start >= range.end {
+@@ -1667,6 +1696,27 @@ mod tests {
+         Ok(())
+     }
+ 
++    #[test]
++    fn a_line_of_many_paragraphs_doesnt_start_over_for_each() -> Result<()> {
++        let text_system = text_system()?;
++        let font_id = text_system.font_id(&gpui::font("IBM Plex Sans"))?;
++        let text = "ab\u{2029}".repeat(500);
++        let runs: Vec<_> = text
++            .char_indices()
++            .map(|(_, character)| FontRun {
++                len: character.len_utf8(),
++                font_id,
++            })
++            .collect();
++
++        RUNS_LOOKED_AT.set(0);
++        let layout = text_system.layout_line(&text, gpui::px(14.0), &runs);
++        assert_eq!(layout.len, text.len());
++        // Each run at most twice, and the one after each segment.
++        assert!(RUNS_LOOKED_AT.get() <= 2 * runs.len() + 1000);
++        Ok(())
++    }
++
+     /// Lines with no separator take the fast path and must be shaped exactly as
+     /// they were before paragraph splitting existed.
+     #[test]
+@@ -1762,9 +1812,10 @@ mod tests {
+             },
+         ];
+ 
+-        assert_eq!(clip_font_runs(&runs, 0..7).as_slice(), &runs);
++        let clip = |range| clip_font_runs(&runs, &mut RunCursor::default(), range);
++        assert_eq!(clip(0..7).as_slice(), &runs);
+         assert_eq!(
+-            clip_font_runs(&runs, 2..5).as_slice(),
++            clip(2..5).as_slice(),
+             &[
+                 FontRun {
+                     len: 1,
+@@ -1777,13 +1828,21 @@ mod tests {
+             ]
+         );
+         assert_eq!(
+-            clip_font_runs(&runs, 3..7).as_slice(),
++            clip(3..7).as_slice(),
+             &[FontRun {
+                 len: 4,
+                 font_id: fid(2)
+             }]
+         );
+-        assert!(clip_font_runs(&runs, 5..5).is_empty());
++        assert!(clip(5..5).is_empty());
++
++        let mut cursor = RunCursor::default();
++        for range in [0..2, 2..3, 3..5, 5..7] {
++            assert_eq!(
++                clip_font_runs(&runs, &mut cursor, range.clone()),
++                clip(range)
++            );
++        }
+     }
+ 
+     #[test]
