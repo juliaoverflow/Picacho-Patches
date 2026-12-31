@@ -1,0 +1,54 @@
+An arc is cut into a bounded number of curves
+
+diff --git a/src/path.rs b/src/path.rs
+index 1b4af7c..1330f52 100644
+--- a/src/path.rs
++++ b/src/path.rs
+@@ -747,6 +747,18 @@ impl<'a> From<&'a str> for SimplifyingPathParser<'a> {
+     }
+ }
+ 
++/// Whether cutting `arc` to the tolerance below takes more than 1,024 curves.
++///
++/// The number made of one arc has no bound of its own: an arc far larger than
++/// any drawing is drawn as the line between its ends instead.
++fn too_many_curves(arc: &kurbo::Arc) -> bool {
++    let turns = arc.sweep_angle.abs() / core::f64::consts::TAU;
++    let squared = turns * turns;
++    // `(1.1163 * radius / tolerance)^(1/6) * turns > 1024`, without roots.
++    let radius = arc.radii.x.abs().max(arc.radii.y.abs());
++    11.163 * radius * squared * squared * squared > (1u64 << 60) as f64
++}
++
+ impl Iterator for SimplifyingPathParser<'_> {
+     type Item = Result<SimplePathSegment, Error>;
+ 
+@@ -981,7 +993,7 @@ impl Iterator for SimplifyingPathParser<'_> {
+                     sweep,
+                 };
+ 
+-                match kurbo::Arc::from_svg_arc(&svg_arc) {
++                match kurbo::Arc::from_svg_arc(&svg_arc).filter(|arc| !too_many_curves(arc)) {
+                     Some(arc) => {
+                         arc.to_cubic_beziers(0.1, |p1, p2, p| {
+                             self.buffer.push(SimplePathSegment::CurveTo {
+@@ -1217,3 +1229,19 @@ mod simple_tests {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod arc_tests {
++    use super::*;
++
++    #[test]
++    fn a_huge_arc_is_a_line() {
++        let count = |d: &str| SimplifyingPathParser::from(d).count();
++        let radius = 1e60_f64;
++        let arc = alloc::format!("M0 0A{radius} {radius} 0 1 1 {radius} 0");
++        assert_eq!(count(&arc), 2);
++        assert_eq!(count("M0 0A1e-300 1 0 0 1 1e300 1"), 2);
++        // What drawings have is still cut into curves.
++        assert!(count("M0 0A1000 1000 0 1 1 1 1") > 4);
++    }
++}
