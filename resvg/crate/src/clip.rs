@@ -104,6 +104,12 @@ fn clip_group(
     );
     apply(clip, transform, &mut clip_pixmap);
 
+    // Laid on the clip's canvas, all of it.
+    let area = u64::from(pixmap.width()) * u64::from(pixmap.height());
+    if !usvg::budget::pixels(area.saturating_mul(8)) {
+        return None;
+    }
+
     let mut paint = tiny_skia::PixmapPaint::default();
     paint.blend_mode = tiny_skia::BlendMode::Xor;
     pixmap.draw_pixmap(

@@ -25,6 +25,13 @@ Picacho's `svg_budget_tests.rs` checks this.
 
 Remove when resvg bounds what one render takes.
 
+### 0002 What the first patch charged too little or not at all
+
+Curves as the stroker and dasher cut them, lines a pixel wide, gradients by
+their stops, filter steps by what each takes to set up, a picture's data each
+time it is decoded, and the rasterizer's own steps, through tiny-skia's 0001,
+which resvg needs from here on. `filtra` 0.1.1 is required, for `Plan`.
+
 ## Upgrading
 
 ```sh

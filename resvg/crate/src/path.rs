@@ -77,6 +77,7 @@ pub fn fill_path(
     paint.anti_alias = path.rendering_mode().use_shape_antialiasing();
     paint.blend_mode = blend_mode;
 
+    let _walk = crate::cost::Walk::start(path.data());
     pixmap.fill_path(path.data(), &paint, rule, transform, None);
     Some(())
 }
@@ -124,6 +125,7 @@ fn stroke_path(
     paint.anti_alias = path.rendering_mode().use_shape_antialiasing();
     paint.blend_mode = blend_mode;
 
+    let _walk = crate::cost::Walk::start(path.data());
     pixmap.stroke_path(path.data(), &paint, &stroke.to_tiny_skia(), transform, None);
 
     Some(())

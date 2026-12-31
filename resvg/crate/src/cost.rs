@@ -31,6 +31,20 @@ fn covered(
     side(rect.left(), rect.right(), width).max(16) * side(rect.top(), rect.bottom(), height)
 }
 
+/// What stroking a path's curves costs: each is offset to both sides and cut
+/// until the offsets fit.
+fn curves(path: &tiny_skia::Path) -> u64 {
+    use tiny_skia::PathSegment;
+
+    path.segments()
+        .map(|segment| match segment {
+            PathSegment::QuadTo(..) => 256,
+            PathSegment::CubicTo(..) => 1024,
+            PathSegment::MoveTo(_) | PathSegment::LineTo(_) | PathSegment::Close => 0,
+        })
+        .sum()
+}
+
 /// The lengths of a path's control polygons on the canvas, and in its own
 /// units: no curve is longer than its polygon. A segment counts for no more
 /// than the canvas is wide and high on the canvas.
@@ -85,13 +99,36 @@ fn lengths(
     (shown, own)
 }
 
+fn gradient(paint: &usvg::Paint) -> Option<&usvg::BaseGradient> {
+    match paint {
+        usvg::Paint::LinearGradient(g) => Some(g),
+        usvg::Paint::RadialGradient(g) => Some(g),
+        usvg::Paint::Color(_) | usvg::Paint::Pattern(_) => None,
+    }
+}
+
 fn paint_weight(paint: &usvg::Paint) -> u64 {
+    // The rasterizer goes through a gradient's stops for each pixel.
+    let stops = gradient(paint).map_or(0, |g| g.stops().len() as u64 / 4);
     match paint {
         usvg::Paint::Color(_) => 1,
-        usvg::Paint::LinearGradient(g) => 8 + g.stops().len() as u64 / 64,
-        usvg::Paint::RadialGradient(g) => 10 + g.stops().len() as u64 / 64,
+        usvg::Paint::LinearGradient(_) => 8 + stops,
+        usvg::Paint::RadialGradient(_) => 10 + stops,
         usvg::Paint::Pattern(_) => 8,
     }
+}
+
+/// What making a gradient's shader costs, each time it is drawn with.
+fn shader(paint: &usvg::Paint) -> u64 {
+    gradient(paint).map_or(0, |g| {
+        // In linear RGB up to 256 stops are made between each two.
+        let each = if g.color_interpolation() == usvg::ColorInterpolation::LinearRGB {
+            2048
+        } else {
+            16
+        };
+        g.stops().len() as u64 * each
+    })
 }
 
 /// Charges a fill: the pixels of its box, and its edges.
@@ -113,6 +150,7 @@ pub(crate) fn fill(
     let (shown, _) = lengths(data, transform, width, height);
     budget::pixels(
         (area * paint_weight(paint))
+            .saturating_add(shader(paint))
             .saturating_add(32 * data.len() as u64)
             .saturating_add(16 * shown as u64),
     )
@@ -133,6 +171,12 @@ pub(crate) fn stroke(
     if !budget::work(1 + data.len() as u64 / 2) {
         return false;
     }
+    // Huge curves are cut into any number of pieces, each held.
+    let pieces = budget::curve_pieces(data, stroke.width().get(), transform);
+    if pieces > budget::MOST_PIECES {
+        budget::exceed();
+        return false;
+    }
     let (sx, sy) = transform.get_scale();
     // How far joins and caps reach past the path.
     let reach = stroke.width().get() / 2.0 * stroke.miterlimit().get().max(1.5);
@@ -143,12 +187,57 @@ pub(crate) fn stroke(
         let period: f64 = dashes.iter().map(|d| f64::from(*d)).sum();
         own / period * dashes.len() as f64 / 2.0
     });
+    // A line a pixel wide or less is blended pixel by pixel along its length.
+    let along = if stroke.width().get() * sx.abs().max(sy.abs()) <= 1.0 {
+        64
+    } else {
+        16
+    };
     budget::pixels(
         (area * paint_weight(stroke.paint()))
+            .saturating_add(shader(stroke.paint()))
+            .saturating_add(128 * pieces)
             .saturating_add(64 * data.len() as u64)
-            .saturating_add(16 * shown as u64)
+            .saturating_add(curves(data))
+            .saturating_add(along * shown as u64)
             .saturating_add((dashes.min(1e18) as u64).saturating_mul(128)),
     )
+}
+
+/// The pixels one step of the rasterizer costs as much as: it follows an edge
+/// from where it lies to where it belongs. Dearer among many edges, which are
+/// no longer all at hand.
+fn step(segments: usize) -> u64 {
+    if segments > 4096 { 16 } else { 4 }
+}
+
+/// Lets the rasterizer go as far as the budget allows until dropped, then
+/// charges how far it went. It alone finds out how the edges of a path cross.
+pub(crate) struct Walk(Option<(u64, u64, u64)>);
+
+impl Walk {
+    /// For filling or stroking `path`.
+    pub(crate) fn start(path: &tiny_skia::Path) -> Self {
+        Walk(budget::active().then(|| {
+            let step = step(path.len());
+            let allowed = budget::pixels_left() / step;
+            (step, allowed, tiny_skia::steps::set_limit(allowed))
+        }))
+    }
+}
+
+impl Drop for Walk {
+    fn drop(&mut self) {
+        if let Some((step, allowed, before)) = self.0.take() {
+            let left = tiny_skia::steps::left();
+            tiny_skia::steps::set_limit(before);
+            budget::pixels((allowed - left.min(allowed)).saturating_mul(step));
+            // Stopped short of the end.
+            if left == 0 {
+                budget::exceed();
+            }
+        }
+    }
 }
 
 /// Charges drawing something of `bounds` over the canvas, `weight` a pixel.
@@ -172,7 +261,27 @@ pub(crate) fn filter(filter: &usvg::filter::Filter, pixels: u64) -> bool {
         return true;
     }
     let mut each: u64 = 4;
+    // What a step takes however few the pixels.
+    let mut steps: u64 = 0;
+    let mut setup: u64 = 0;
     for node in filter.nodes() {
+        steps = steps.saturating_add(8 + node.inputs.len() as u64);
+        match &node.primitive {
+            // A table of noise is made first.
+            Primitive::Turbulence(_) => setup = setup.saturating_add(16_384),
+            Primitive::ComponentTransfer(t) => {
+                for function in [&t.red, &t.green, &t.blue, &t.alpha] {
+                    use usvg::filtra_types::TransferFunction;
+                    if let TransferFunction::Table(v) | TransferFunction::Discrete(v) = function {
+                        steps = steps.saturating_add(v.len() as u64 / 8);
+                    }
+                }
+            }
+            Primitive::ConvolveMatrix(c) => {
+                steps = steps.saturating_add(c.kernel.len() as u64 / 8)
+            }
+            _ => {}
+        }
         let weight = match &node.primitive {
             Primitive::ConvolveMatrix(c) => 4 + 2 * c.kernel.len() as u64,
             Primitive::Merge(_) => 2 + 2 * node.inputs.len() as u64,
@@ -186,5 +295,5 @@ pub(crate) fn filter(filter: &usvg::filter::Filter, pixels: u64) -> bool {
         // A step may also convert between color spaces.
         each = each.saturating_add(weight + 2);
     }
-    budget::work(filter.nodes().len() as u64) && budget::pixels(pixels.saturating_mul(each))
+    budget::work(steps) && budget::pixels(pixels.saturating_mul(each).saturating_add(setup))
 }

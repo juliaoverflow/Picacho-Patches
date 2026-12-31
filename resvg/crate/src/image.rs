@@ -16,8 +16,16 @@ pub fn render(
         let pixels = (size.width() as u64).saturating_mul(size.height() as u64);
         let rect = size.to_rect(0.0, 0.0);
         let (width, height) = (pixmap.width(), pixmap.height());
+        // The data is gone through too, however few the pixels.
+        let data = match image.kind() {
+            usvg::ImageKind::SVG(_) => 0,
+            usvg::ImageKind::JPEG(d)
+            | usvg::ImageKind::PNG(d)
+            | usvg::ImageKind::GIF(d)
+            | usvg::ImageKind::WEBP(d) => d.len() as u64,
+        };
         if !usvg::budget::pictures(pixels)
-            || !usvg::budget::pixels(pixels.saturating_mul(4))
+            || !usvg::budget::pixels(pixels.saturating_mul(4).saturating_add(data / 4))
             || rect.is_some_and(|rect| !crate::cost::draw(rect, transform, 12, width, height))
         {
             return;
