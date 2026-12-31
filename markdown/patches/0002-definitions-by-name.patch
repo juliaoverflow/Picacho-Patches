@@ -1,0 +1,281 @@
+diff --git a/src/parser.rs b/src/parser.rs
+index 67f8f1f..52ffee9 100644
+--- a/src/parser.rs
++++ b/src/parser.rs
+@@ -7,7 +7,7 @@ use crate::subtokenize::subtokenize;
+ use crate::tokenizer::Tokenizer;
+ use crate::util::location::Location;
+ use crate::ParseOptions;
+-use alloc::{string::String, vec, vec::Vec};
++use alloc::{collections::BTreeSet, string::String, vec::Vec};
+ 
+ /// Info needed, in all content types, when parsing markdown.
+ ///
+@@ -22,9 +22,9 @@ pub struct ParseState<'a> {
+     /// List of chars.
+     pub bytes: &'a [u8],
+     /// Set of defined definition identifiers.
+-    pub definitions: Vec<String>,
++    pub definitions: BTreeSet<String>,
+     /// Set of defined GFM footnote definition identifiers.
+-    pub gfm_footnote_definitions: Vec<String>,
++    pub gfm_footnote_definitions: BTreeSet<String>,
+ }
+ 
+ /// Turn a string of markdown into events.
+@@ -44,8 +44,8 @@ pub fn parse<'a>(
+         } else {
+             None
+         },
+-        definitions: vec![],
+-        gfm_footnote_definitions: vec![],
++        definitions: BTreeSet::new(),
++        gfm_footnote_definitions: BTreeSet::new(),
+     };
+ 
+     let start = Point {
+@@ -67,8 +67,8 @@ pub fn parse<'a>(
+     loop {
+         let fn_defs = &mut parse_state.gfm_footnote_definitions;
+         let defs = &mut parse_state.definitions;
+-        fn_defs.append(&mut result.gfm_footnote_definitions);
+-        defs.append(&mut result.definitions);
++        fn_defs.extend(result.gfm_footnote_definitions);
++        defs.extend(result.definitions);
+ 
+         if result.done {
+             return Ok((events, parse_state));
+diff --git a/src/to_html.rs b/src/to_html.rs
+index b50ec91..1af1d2c 100644
+--- a/src/to_html.rs
++++ b/src/to_html.rs
+@@ -14,6 +14,7 @@ use crate::util::{
+ };
+ use crate::{CompileOptions, LineEnding};
+ use alloc::{
++    collections::BTreeMap,
+     format,
+     string::{String, ToString},
+     vec,
+@@ -59,8 +60,6 @@ struct Media {
+ /// Representation of a definition.
+ #[derive(Debug)]
+ struct Definition {
+-    /// Identifier.
+-    id: String,
+     /// The destination (url).
+     ///
+     /// Interpreted string content.
+@@ -104,11 +103,14 @@ struct CompileContext<'a> {
+     media_stack: Vec<Media>,
+     /// Stack of containers.
+     tight_stack: Vec<bool>,
+-    /// List of definitions.
+-    definitions: Vec<Definition>,
+-    /// List of definitions.
+-    gfm_footnote_definitions: Vec<(String, String)>,
++    /// Definitions by identifier: the first of each, as later ones don't count.
++    definitions: BTreeMap<String, Definition>,
++    /// What footnote definitions compiled to, by identifier: the first of each.
++    gfm_footnote_definitions: BTreeMap<String, String>,
++    /// Footnotes in the order of their first calls, and how often each is called.
+     gfm_footnote_definition_calls: Vec<(String, usize)>,
++    /// Where a footnote is in `gfm_footnote_definition_calls`.
++    gfm_footnote_definition_call_indices: BTreeMap<String, usize>,
+     gfm_footnote_definition_stack: Vec<(usize, usize)>,
+     /// Whether we are in a GFM table head.
+     gfm_table_in_head: bool,
+@@ -150,9 +152,10 @@ impl<'a> CompileContext<'a> {
+             character_reference_marker: None,
+             list_expect_first_marker: None,
+             media_stack: vec![],
+-            definitions: vec![],
+-            gfm_footnote_definitions: vec![],
++            definitions: BTreeMap::new(),
++            gfm_footnote_definitions: BTreeMap::new(),
+             gfm_footnote_definition_calls: vec![],
++            gfm_footnote_definition_call_indices: BTreeMap::new(),
+             gfm_footnote_definition_stack: vec![],
+             gfm_table_in_head: false,
+             gfm_table_align: None,
+@@ -952,8 +955,7 @@ fn on_exit_definition(context: &mut CompileContext) {
+     let id =
+         normalize_identifier(Slice::from_indices(context.bytes, indices.0, indices.1).as_str());
+ 
+-    context.definitions.push(Definition {
+-        id,
++    context.definitions.entry(id).or_insert(Definition {
+         destination: media.destination,
+         title: media.title,
+     });
+@@ -1069,18 +1071,19 @@ fn on_exit_gfm_footnote_call(context: &mut CompileContext) {
+     let id =
+         normalize_identifier(Slice::from_indices(context.bytes, indices.0, indices.1).as_str());
+     let safe_id = sanitize(&id.to_lowercase());
+-    let mut call_index = 0;
+ 
+     // See if this has been called before.
+-    while call_index < context.gfm_footnote_definition_calls.len() {
+-        if context.gfm_footnote_definition_calls[call_index].0 == id {
+-            break;
+-        }
+-        call_index += 1;
+-    }
++    let known = context
++        .gfm_footnote_definition_call_indices
++        .get(&id)
++        .copied();
++    let call_index = known.unwrap_or(context.gfm_footnote_definition_calls.len());
+ 
+     // New.
+-    if call_index == context.gfm_footnote_definition_calls.len() {
++    if known.is_none() {
++        context
++            .gfm_footnote_definition_call_indices
++            .insert(id.clone(), call_index);
+         context.gfm_footnote_definition_calls.push((id, 0));
+     }
+ 
+@@ -1143,10 +1146,12 @@ fn on_exit_gfm_footnote_definition(context: &mut CompileContext) {
+     let value = context.resume();
+     let indices = context.gfm_footnote_definition_stack.pop().unwrap();
+     context.tight_stack.pop();
+-    context.gfm_footnote_definitions.push((
+-        normalize_identifier(Slice::from_indices(context.bytes, indices.0, indices.1).as_str()),
+-        value,
+-    ));
++    context
++        .gfm_footnote_definitions
++        .entry(normalize_identifier(
++            Slice::from_indices(context.bytes, indices.0, indices.1).as_str(),
++        ))
++        .or_insert(value);
+ }
+ 
+ /// Handle [`Exit`][Kind::Exit]:[`GfmStrikethrough`][Name::GfmStrikethrough].
+@@ -1425,23 +1430,17 @@ fn on_exit_media(context: &mut CompileContext) {
+         normalize_identifier(Slice::from_indices(context.bytes, indices.0, indices.1).as_str())
+     });
+ 
+-    let definition_index = if media.destination.is_none() {
+-        id.map(|id| {
+-            let mut index = 0;
+-
+-            while index < context.definitions.len() && context.definitions[index].id != id {
+-                index += 1;
+-            }
+-
+-            debug_assert!(
+-                index < context.definitions.len(),
+-                "expected defined definition"
+-            );
+-            index
+-        })
++    let definition_id = if media.destination.is_none() {
++        id
+     } else {
+         None
+     };
++    debug_assert!(
++        definition_id
++            .as_ref()
++            .map_or(true, |id| context.definitions.contains_key(id)),
++        "expected defined definition"
++    );
+ 
+     if !is_in_image {
+         if media.image {
+@@ -1450,8 +1449,8 @@ fn on_exit_media(context: &mut CompileContext) {
+             context.push("<a href=\"");
+         }
+ 
+-        let destination = if let Some(index) = definition_index {
+-            context.definitions[index].destination.as_ref()
++        let destination = if let Some(ref id) = definition_id {
++            context.definitions[id].destination.as_ref()
+         } else {
+             media.destination.as_ref()
+         };
+@@ -1487,8 +1486,8 @@ fn on_exit_media(context: &mut CompileContext) {
+     if !is_in_image {
+         context.push("\"");
+ 
+-        let title = if let Some(index) = definition_index {
+-            context.definitions[index].title.clone()
++        let title = if let Some(ref id) = definition_id {
++            context.definitions[id].title.clone()
+         } else {
+             media.title
+         };
+@@ -1611,19 +1610,7 @@ fn generate_footnote_item(context: &mut CompileContext, index: usize) {
+     let safe_id = sanitize(&id.to_lowercase());
+ 
+     // Find definition: we’ll always find it.
+-    let mut definition_index = 0;
+-    while definition_index < context.gfm_footnote_definitions.len() {
+-        if &context.gfm_footnote_definitions[definition_index].0 == id {
+-            break;
+-        }
+-        definition_index += 1;
+-    }
+-
+-    debug_assert_ne!(
+-        definition_index,
+-        context.gfm_footnote_definitions.len(),
+-        "expected definition"
+-    );
++    let value = context.gfm_footnote_definitions[id].clone();
+ 
+     context.line_ending();
+     context.push("<li id=\"");
+@@ -1673,7 +1660,6 @@ fn generate_footnote_item(context: &mut CompileContext, index: usize) {
+         reference_index += 1;
+     }
+ 
+-    let value = context.gfm_footnote_definitions[definition_index].1.clone();
+     let bytes = value.as_bytes();
+     let mut byte_index = bytes.len();
+     // Move back past EOL.
+@@ -1749,3 +1735,42 @@ fn generate_autolink(
+         context.push("</a>");
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use crate::{to_html_with_options, Options};
++    use alloc::{format, string::String};
++
++    #[test]
++    fn the_first_of_several_definitions_counts() {
++        assert_eq!(
++            to_html_with_options("[A]: x \"one\"\n[a]: y\n\n[a] ![A]", &Options::gfm()).unwrap(),
++            "<p><a href=\"x\" title=\"one\">a</a> <img src=\"x\" alt=\"A\" title=\"one\" /></p>"
++        );
++    }
++
++    #[test]
++    fn footnotes_are_numbered_by_their_first_call() {
++        let html = to_html_with_options(
++            "[^b] [^a] [^b]\n\n[^a]: first\n\n[^b]: second\n\n[^a]: third",
++            &Options::gfm(),
++        )
++        .unwrap();
++        let at = |text: &str| html.find(text).unwrap();
++        assert!(at("fnref-b\"") < at("fnref-a\"") && at("fnref-a\"") < at("fnref-b-2\""));
++        assert!(at("second") < at("first"));
++        assert!(!html.contains("third"));
++        assert_eq!(html.matches("<li id=").count(), 2);
++    }
++
++    #[test]
++    fn many_definitions_each_find_their_own() {
++        let text: String = (0..300)
++            .map(|i| format!("[a{i}]\n\n[a{i}]: /{i}\n\n"))
++            .collect();
++        let html = to_html_with_options(&text, &Options::gfm()).unwrap();
++        for i in 0..300 {
++            assert!(html.contains(&format!("<a href=\"/{i}\">a{i}</a>")));
++        }
++    }
++}

@@ -21,6 +21,20 @@ without them runs it).
 
 Small enough to offer upstream; not yet offered.
 
+### 0002 Definitions and footnotes are found by name
+
+Each use of a definition or a footnote was compared with all of them, once
+while parsing and again while compiling, so a text with many of both took
+quadratic time. They are now kept in sets and maps (`src/parser.rs`,
+`src/to_html.rs`). The first definition of a name still counts, and footnotes
+are still numbered by their first call.
+
+1.5 million short random texts compiled to the same HTML as with the release.
+200,000 definitions, each used once (4 MB): 3 s, 113 s before.
+Tests: `cargo test -q --lib to_html`, as above.
+
+Not yet offered upstream.
+
 ## Upgrading
 
 ```sh
