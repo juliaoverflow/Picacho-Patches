@@ -18,7 +18,7 @@ stops, each filter and each picture decoded is charged to usvg's budget (its
 0001) before the scene grows; once it is spent nothing more is added, which
 `Budget::exceeded` says. Without a budget nothing changes.
 
-Picacho's `display/html/svg_budget_tests.rs` checks this.
+Picacho's `display/html/svg_limits_tests.rs` checks this.
 
 Remove when anyrender_svg bounds what one SVG records.
 

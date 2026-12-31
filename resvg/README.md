@@ -21,7 +21,7 @@ nothing changes.
 
 The unit is about a pixel filled with a plain color.
 
-Picacho's `sync/svg_budget_tests.rs` checks this.
+Picacho's `svg_budget_tests.rs` checks this.
 
 Remove when resvg bounds what one render takes.
 

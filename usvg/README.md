@@ -38,7 +38,7 @@ tree's clip paths, masks, filters and paint servers visit a shared one once.
 
 With a budget, a dash list of more than 1024 entries is drawn solid.
 
-Picacho's `sync/svg_budget_tests.rs` checks this.
+Picacho's `svg_budget_tests.rs` checks this.
 
 Remove when usvg bounds what one tree takes.
 
