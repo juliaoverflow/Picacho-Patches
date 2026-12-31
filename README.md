@@ -12,10 +12,10 @@ patched here.
 | Software | Patches |
 | --- | --- |
 | [accesskit_android](accesskit_android) 0.7.5 | Android: turning the last accessibility service off no longer ends the app |
-| [anyrender_svg](anyrender_svg) 0.17.0 | Recording an SVG into a scene is charged to a budget |
 | [android-native-keyring-store](android-native-keyring-store) 2.0.0 | A secret Android couldn't write to storage is an error, not a save (upstream's fix, until its next release) |
-| [blitz-dom](blitz-dom) 0.3.0-beta.8 | Tables restacked for narrow screens; text selection hit where it is painted; blocks in tables; email legacy attributes; media device pixel ratio; reduced motion and contrast preferences; SVG images stay inside; inline SVG text stays text, and an SVG's pictures share a pixel budget; huge table spans no longer panic; pictures kept no larger than shown, and shrunk by the area each pixel covers; 16 picture layers for an element; a budget for the text a style sheet writes; a node's place among its siblings looked up, not searched |
-| [blitz-paint](blitz-paint) 0.3.0-beta.8 | Inline gradient backgrounds; anonymous table rows; SVG image layers; a budget for gradients, shadows, text decorations and repeated SVG pictures, clip paths and filters; shrunk pictures; inline `background-clip: text` |
+| [anyrender_svg](anyrender_svg) 0.17.0 | Recording an SVG into a scene is charged to a budget |
+| [blitz-dom](blitz-dom) 0.3.0-beta.8 | Tables restacked for narrow screens; text selection hit where it is painted; blocks in tables; email legacy attributes; media device pixel ratio; reduced motion and contrast preferences; SVG images stay inside; inline SVG text stays text, and an SVG's pictures share a pixel budget; huge table spans no longer panic; pictures kept no larger than shown, and shrunk by the area each pixel covers; 16 picture layers for an element; a budget for the text a style sheet writes; a node's place among its siblings looked up, not searched; numbered items in one another laid out once, and lists starting before 1 don't overflow |
+| [blitz-paint](blitz-paint) 0.3.0-beta.8 | Inline gradient backgrounds; anonymous table rows; SVG image layers; a budget for gradients, shadows, text decorations and repeated SVG pictures, clip paths and filters; shrunk pictures; inline `background-clip: text`; lines far from what is painted passed over |
 | [boa_engine](boa_engine) 0.22.0 | ICU4X 2.4 accepted |
 | [boa_parser](boa_parser) 0.22.0 | ICU4X 2.4 accepted |
 | [cosmic-text](cosmic-text) 0.19.0 | Font fallback linear in a word's length; a missing character looked for only in faces that have it; a shape cache that tells directions apart and stays bounded; text in separate letters drawn with fonts that have only whole characters |
@@ -28,16 +28,16 @@ patched here.
 | [gpui-mobile](gpui-mobile) `a6d4262` | Password keyboard; iOS strings; iOS multiple windows (iPad scenes); iOS launch window; Android's text system says when fonts are read |
 | [hayro](hayro) 0.10.0 | Soft mask, glyph and outline caches kept to a number of entries (soft masks also to 64 MiB); a page can be held to a budget or given up on |
 | [hayro-interpret](hayro-interpret) 0.10.0 | Images over the pixel limit aren't decoded; a page can be held to a budget or given up on |
-| [hayro-syntax](hayro-syntax) 0.10.0 | Limits on decoded stream sizes and image pixels (and hayro-jbig2's memory limit), and a watch that ends a page, or the opening of a document, that holds too much or is no longer wanted; a bound on pages |
+| [hayro-syntax](hayro-syntax) 0.10.0 | Limits on decoded stream sizes and image pixels (and hayro-jbig2's memory limit), and a watch that ends a page, or the opening of a document, that holds too much or is no longer wanted; a bound on pages; inline images read within the watch, without nesting |
 | [hickory-net](hickory-net) 0.26.4 | DNS over QUIC: queries padded, DoQ's error codes, new sessions after an address change, silent servers left alone, connections about to idle out replaced; DNS over HTTPS with an IPv6 address or another port in the URI |
 | [imap-codec](imap-codec) 2.0.0-alpha.10 | Gmail FETCH items; OBJECTID's EMAILID, THREADID and STATUS MAILBOXID; PREVIEW and SAVEDATE; FETCH ANNOTATION; STATUS APPENDLIMIT; LIST-EXTENDED data after the name; UIDONLY's UIDFETCH; BINARY's origin; bounded lists; a large message's room is let go of |
 | [imap-next](imap-next) 0.3.4 | Commands encoded by the caller; a literal refused with NO ends its command; each response's bytes as received |
 | [imap-types](imap-types) 2.0.0-alpha.8 | The types for imap-codec's patches: Gmail FETCH items, object ids, PREVIEW, SAVEDATE, ANNOTATION, STATUS APPENDLIMIT, BINARY's origin |
-| [mail-auth](mail-auth) 0.17.5 | Authentication-Results entries for methods the crate doesn't build (Picacho Server's `bimi`), also in ARC seals |
+| [mail-auth](mail-auth) 0.17.7 | Authentication-Results entries for methods the crate doesn't build (Picacho Server's `bimi`), also in ARC seals |
 | [markdown](markdown) 1.0.0 | Parsing takes time in proportion to a paragraph's lines, not to their square |
 | [native-tls](native-tls) 0.2.18 | The negotiated TLS version and cipher suite (`negotiated_protocol`, `negotiated_cipher`); the peer's certificate chain; Encrypted ClientHello with OpenSSL 4 (RFC 9849); the tls-exporter channel binding (RFC 9266) |
 | [outlook-pst](outlook-pst) 1.2.0 | Limits on what reading a PST file takes, so that hostile ones end in an error; GUID lists, stale heap free counts and messages without sub-nodes read |
-| [parley](parley) 0.14.0 | A line holding a very long grapheme is no longer walked once for each of its clusters |
+| [parley](parley) 0.14.0 | A line holding a very long grapheme is no longer walked once for each of its clusters; more styles than it numbers no longer panic |
 | [parley_engine](parley_engine) 0.14.0 | A very long joined or kerned word is no longer shaped again for each of its lines |
 | [pgp](pgp) 0.23.1 | Curve25519 secrets with leading zeros; Ed25519 keys from GnuPG whose secret starts with zeros; LibrePGP, GnuPG's OpenPGP: version 5 keys and signatures, Kyber, and messages to them; DSA keys with a short generator no longer panic |
 | [reqwest](reqwest) 0.13.5 | The negotiated TLS version and cipher suite in `TlsInfo` with native-tls; Extended CONNECT (RFC 8441) and blocking upgrades; connector layers can connect again; HTTP/3 with TLS settings for each connection, used where the client's owner chooses, also through SOCKS5 proxies (a reset one ends the connection) |
