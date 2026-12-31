@@ -1,0 +1,83 @@
+Past the 65,536 styles a layout numbers, the last one is used again instead of panicking.
+
+diff --git a/src/builder.rs b/src/builder.rs
+index 586247d..49b0b21 100644
+--- a/src/builder.rs
++++ b/src/builder.rs
+@@ -182,8 +182,8 @@ impl<'b, B: Brush> StyleRunBuilder<'b, B> {
+     ///
+     /// # Panics
+     ///
+-    /// Panics if `parent` is `Some(i)` where `i` is not the index of a previously pushed style,
+-    /// or if more than `u16::MAX` styles have been pushed.
++    /// Panics if `parent` is `Some(i)` where `i` is not the index of a previously pushed style.
++    /// Past `u16::MAX` styles, the last one's index is returned.
+     pub fn push_style<'family, 'settings>(
+         &mut self,
+         style: TextStyle<'family, 'settings, B>,
+@@ -201,7 +201,10 @@ impl<'b, B: Brush> StyleRunBuilder<'b, B> {
+             resolved.parent = parent_style_index;
+         }
+         let style_index = self.lcx.style_table.len();
+-        assert!(style_index <= u16::MAX as usize, "too many styles");
++        // Picacho patch: past the limit the last style is used again.
++        if style_index > u16::MAX as usize {
++            return u16::MAX;
++        }
+         self.lcx.style_table.push(resolved);
+         style_index as u16
+     }
+@@ -224,7 +227,7 @@ impl<'b, B: Brush> StyleRunBuilder<'b, B> {
+     /// # Panics
+     ///
+     /// Panics if `base_style_index` or `parent` (when `Some`) is not the index of a previously
+-    /// pushed style, or if more than `u16::MAX` styles have been pushed.
++    /// pushed style. Past `u16::MAX` styles, the last one's index is returned.
+     pub fn push_modified_style<'a>(
+         &mut self,
+         base_style_index: u16,
+@@ -273,7 +276,10 @@ impl<'b, B: Brush> StyleRunBuilder<'b, B> {
+             return base_style_index;
+         };
+         let style_index = self.lcx.style_table.len();
+-        assert!(style_index <= u16::MAX as usize, "too many styles");
++        // Picacho patch: past the limit the last style is used again.
++        if style_index > u16::MAX as usize {
++            return u16::MAX;
++        }
+         self.lcx.style_table.push(resolved);
+         style_index as u16
+     }
+diff --git a/src/resolve/range.rs b/src/resolve/range.rs
+index 28a651b..c0ea31c 100644
+--- a/src/resolve/range.rs
++++ b/src/resolve/range.rs
+@@ -165,8 +165,10 @@ impl<B: Brush> RangedStyleBuilder<B> {
+             let style_index = if style.style == style_table[0] {
+                 0
+             } else {
+-                assert!(style_table.len() <= u16::MAX as usize, "too many styles");
+-                style_table.push(style.style);
++                // Picacho patch: past the limit the last style is used again.
++                if style_table.len() <= u16::MAX as usize {
++                    style_table.push(style.style);
++                }
+                 (style_table.len() - 1) as u16
+             };
+             style_runs.push(StyleRun {
+diff --git a/src/resolve/tree.rs b/src/resolve/tree.rs
+index 8082bfb..13a0723 100644
+--- a/src/resolve/tree.rs
++++ b/src/resolve/tree.rs
+@@ -249,7 +249,10 @@ impl<B: Brush> TreeStyleBuilder<B> {
+ 
+     fn push_style(&mut self, style: ResolvedStyle<B>) -> u16 {
+         let style_id = self.style_table.len();
+-        assert!(style_id <= u16::MAX as usize, "too many styles");
++        // Picacho patch: past the limit the last style is used again.
++        if style_id > u16::MAX as usize {
++            return u16::MAX;
++        }
+         self.style_table.push(style);
+         style_id as u16
+     }

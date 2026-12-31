@@ -23,6 +23,14 @@ Picacho's `display/html/long_word_tests.rs` checks how painting grows.
 
 Remove when upstream bounds this.
 
+### 0002 More styles than are numbered
+
+Styles are numbered with 16 bits and one more panicked. Past the limit the
+last style is used again, so the text is laid out, its end styled as the
+65,536th piece is.
+
+Remove when upstream bounds this without a panic.
+
 ## Upgrading
 
 ```sh

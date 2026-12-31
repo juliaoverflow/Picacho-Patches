@@ -182,8 +182,8 @@ impl<'b, B: Brush> StyleRunBuilder<'b, B> {
     ///
     /// # Panics
     ///
-    /// Panics if `parent` is `Some(i)` where `i` is not the index of a previously pushed style,
-    /// or if more than `u16::MAX` styles have been pushed.
+    /// Panics if `parent` is `Some(i)` where `i` is not the index of a previously pushed style.
+    /// Past `u16::MAX` styles, the last one's index is returned.
     pub fn push_style<'family, 'settings>(
         &mut self,
         style: TextStyle<'family, 'settings, B>,
@@ -201,7 +201,10 @@ impl<'b, B: Brush> StyleRunBuilder<'b, B> {
             resolved.parent = parent_style_index;
         }
         let style_index = self.lcx.style_table.len();
-        assert!(style_index <= u16::MAX as usize, "too many styles");
+        // Picacho patch: past the limit the last style is used again.
+        if style_index > u16::MAX as usize {
+            return u16::MAX;
+        }
         self.lcx.style_table.push(resolved);
         style_index as u16
     }
@@ -224,7 +227,7 @@ impl<'b, B: Brush> StyleRunBuilder<'b, B> {
     /// # Panics
     ///
     /// Panics if `base_style_index` or `parent` (when `Some`) is not the index of a previously
-    /// pushed style, or if more than `u16::MAX` styles have been pushed.
+    /// pushed style. Past `u16::MAX` styles, the last one's index is returned.
     pub fn push_modified_style<'a>(
         &mut self,
         base_style_index: u16,
@@ -273,7 +276,10 @@ impl<'b, B: Brush> StyleRunBuilder<'b, B> {
             return base_style_index;
         };
         let style_index = self.lcx.style_table.len();
-        assert!(style_index <= u16::MAX as usize, "too many styles");
+        // Picacho patch: past the limit the last style is used again.
+        if style_index > u16::MAX as usize {
+            return u16::MAX;
+        }
         self.lcx.style_table.push(resolved);
         style_index as u16
     }

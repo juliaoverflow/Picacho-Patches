@@ -249,7 +249,10 @@ impl<B: Brush> TreeStyleBuilder<B> {
 
     fn push_style(&mut self, style: ResolvedStyle<B>) -> u16 {
         let style_id = self.style_table.len();
-        assert!(style_id <= u16::MAX as usize, "too many styles");
+        // Picacho patch: past the limit the last style is used again.
+        if style_id > u16::MAX as usize {
+            return u16::MAX;
+        }
         self.style_table.push(style);
         style_id as u16
     }
