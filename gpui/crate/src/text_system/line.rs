@@ -5,7 +5,7 @@ use crate::{
 };
 use derive_more::{Deref, DerefMut};
 use smallvec::SmallVec;
-use std::{ops::Range, sync::Arc};
+use std::{ops::Range, slice, sync::Arc};
 
 /// Pre-computed glyph data for efficient painting without per-glyph cache lookups.
 ///
@@ -633,12 +633,16 @@ fn paint_line(
                     None;
                 let mut finished_strikethrough: Option<(Point<Pixels>, StrikethroughStyle)> = None;
                 // Right-to-left text is laid out with its characters in
-                // reverse: a glyph before the current style run looks for
-                // its run from the first.
+                // reverse: a glyph before the current style run goes back
+                // to its own.
                 if glyph.index < run_start {
-                    decoration_runs = all_decoration_runs.iter();
-                    run_start = 0;
-                    run_end = 0;
+                    rewind(
+                        all_decoration_runs,
+                        &mut decoration_runs,
+                        &mut run_end,
+                        glyph.index,
+                    );
+                    run_start = run_end;
                 }
                 if glyph.index >= run_end {
                     let mut style_run = decoration_runs.next();
@@ -648,6 +652,8 @@ fn paint_line(
                         if glyph.index < run_end + (run.len as usize) {
                             break;
                         }
+                        #[cfg(test)]
+                        count_run_step();
                         run_end += run.len as usize;
                         style_run = decoration_runs.next();
                     }
@@ -696,8 +702,7 @@ fn paint_line(
                         run_end += style_run.len as usize;
                         color = style_run.color;
                     } else {
-                        run_start = layout.len;
-                        run_end = layout.len;
+                        run_start = run_end;
                         finished_underline = current_underline.take();
                         finished_strikethrough = current_strikethrough.take();
                     }
@@ -882,9 +887,13 @@ fn paint_line_background(
                 let mut finished_background: Option<(Point<Pixels>, Hsla)> = None;
                 // As in `paint_line`, for right-to-left text.
                 if glyph.index < run_start {
-                    decoration_runs = all_decoration_runs.iter();
-                    run_start = 0;
-                    run_end = 0;
+                    rewind(
+                        all_decoration_runs,
+                        &mut decoration_runs,
+                        &mut run_end,
+                        glyph.index,
+                    );
+                    run_start = run_end;
                 }
                 if glyph.index >= run_end {
                     let mut style_run = decoration_runs.next();
@@ -894,6 +903,8 @@ fn paint_line_background(
                         if glyph.index < run_end + (run.len as usize) {
                             break;
                         }
+                        #[cfg(test)]
+                        count_run_step();
                         run_end += run.len as usize;
                         style_run = decoration_runs.next();
                     }
@@ -913,8 +924,7 @@ fn paint_line_background(
                         }
                         run_end += style_run.len as usize;
                     } else {
-                        run_start = layout.len;
-                        run_end = layout.len;
+                        run_start = run_end;
                         finished_background = current_background.take();
                     }
                 }
@@ -957,6 +967,37 @@ fn paint_line_background(
 
         Ok(())
     })
+}
+
+/// Takes `rest` back to the decoration run holding `index`. `end`, the length
+/// of the runs before `rest`, becomes that of the runs before the one found.
+/// Step by step from where it is: from the first each time takes the square of
+/// a line's runs.
+fn rewind<'a>(
+    all: &'a [DecorationRun],
+    rest: &mut slice::Iter<'a, DecorationRun>,
+    end: &mut usize,
+    index: usize,
+) {
+    let mut at = all.len() - rest.len();
+    while index < *end {
+        at -= 1;
+        *end -= all[at].len as usize;
+        #[cfg(test)]
+        count_run_step();
+    }
+    *rest = all[at..].iter();
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The runs painting and wrapping have stepped over.
+    pub(super) static RUN_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn count_run_step() {
+    RUN_STEPS.set(RUN_STEPS.get() + 1);
 }
 
 fn aligned_origin_x(
@@ -1988,5 +2029,308 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    /// `NoopTextSystem` with glyphs that have pixels, so the scene records them.
+    struct InkedTextSystem;
+
+    impl crate::PlatformTextSystem for InkedTextSystem {
+        fn add_fonts(&self, _: Vec<std::borrow::Cow<'static, [u8]>>) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn all_font_names(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn font_id(&self, font: &crate::Font) -> anyhow::Result<FontId> {
+            crate::NoopTextSystem.font_id(font)
+        }
+        fn font_metrics(&self, font_id: FontId) -> crate::FontMetrics {
+            crate::NoopTextSystem.font_metrics(font_id)
+        }
+        fn typographic_bounds(
+            &self,
+            font_id: FontId,
+            glyph_id: GlyphId,
+        ) -> anyhow::Result<Bounds<f32>> {
+            crate::NoopTextSystem.typographic_bounds(font_id, glyph_id)
+        }
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> anyhow::Result<crate::Size<f32>> {
+            crate::NoopTextSystem.advance(font_id, glyph_id)
+        }
+        fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+            crate::NoopTextSystem.glyph_for_char(font_id, ch)
+        }
+        fn glyph_raster_bounds(
+            &self,
+            _: &RenderGlyphParams,
+        ) -> anyhow::Result<Bounds<DevicePixels>> {
+            Ok(Bounds {
+                origin: Default::default(),
+                size: size(DevicePixels(1), DevicePixels(1)),
+            })
+        }
+        fn rasterize_glyph(
+            &self,
+            _: &RenderGlyphParams,
+            bounds: Bounds<DevicePixels>,
+        ) -> anyhow::Result<(crate::Size<DevicePixels>, Vec<u8>)> {
+            Ok((bounds.size, vec![0]))
+        }
+        fn layout_line(
+            &self,
+            text: &str,
+            font_size: Pixels,
+            runs: &[crate::FontRun],
+        ) -> LineLayout {
+            crate::NoopTextSystem.layout_line(text, font_size, runs)
+        }
+        fn recommended_rendering_mode(&self, _: FontId, _: Pixels) -> crate::TextRenderingMode {
+            crate::TextRenderingMode::Grayscale
+        }
+    }
+
+    fn paint_inked(paint: impl Fn(&mut Window) + 'static) {
+        let mut app = crate::TestApp::with_text_system(Arc::new(InkedTextSystem));
+        let painted = Rc::new(std::cell::Cell::new(false));
+        let done = painted.clone();
+        let mut window = app.open_window(move |_, _| {
+            UnderlineHandlerTestView(Rc::new(move |window, _| {
+                paint(window);
+                done.set(true);
+            }))
+        });
+        window.draw();
+        assert!(painted.get());
+    }
+
+    /// The glyphs of a line of `order.len()` bytes, placed left to right 8
+    /// pixels apart, each of the byte `order` says.
+    fn visual_line(order: &[usize]) -> ShapedLine {
+        let glyphs: Vec<(usize, f32)> = order
+            .iter()
+            .enumerate()
+            .map(|(k, &index)| (index, 8. * k as f32))
+            .collect();
+        make_shaped_line(
+            &"a".repeat(order.len()),
+            &glyphs,
+            8. * order.len() as f32,
+            &[],
+        )
+    }
+
+    /// Stretches of glyphs with the same value: where each starts, its width,
+    /// and the value.
+    fn stretches<T: PartialEq + Copy>(
+        values: impl Iterator<Item = Option<T>>,
+    ) -> Vec<(f32, f32, T)> {
+        let mut found: Vec<(f32, f32, T)> = Vec::new();
+        let mut last = None;
+        for (k, value) in values.enumerate() {
+            if let Some(value) = value {
+                match found.last_mut() {
+                    Some(stretch) if last == Some(value) => stretch.1 += 8.,
+                    _ => found.push((8. * k as f32, 8., value)),
+                }
+            }
+            last = value;
+        }
+        found
+    }
+
+    #[test]
+    fn a_mixed_line_is_painted_as_its_runs_say() {
+        paint_inked(|window| {
+            let mut seed = 7_u64;
+            let mut random = move |below: usize| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (seed >> 33) as usize % below
+            };
+            let colors = [hsla(0., 1., 0.5, 1.), hsla(0.3, 1., 0.5, 1.), black()];
+            for case in 0..300 {
+                let len = 2 + random(60);
+                // Reversed stretches, as right-to-left text has them, or
+                // any order at all.
+                let mut order: Vec<usize> = (0..len).collect();
+                for k in 0..len {
+                    if case % 2 == 0 {
+                        order.swap(k, k + random(len - k));
+                    } else if random(4) == 0 {
+                        let end = k + random(len - k);
+                        order[k..=end].reverse();
+                    }
+                }
+                let mut runs = Vec::new();
+                let mut covered = 0;
+                while covered < len {
+                    let run_len = (1 + random(3)).min(len - covered);
+                    covered += run_len;
+                    runs.push(DecorationRun {
+                        len: run_len as u32,
+                        color: colors[random(3)],
+                        background_color: [None, Some(colors[0]), Some(colors[1])][random(3)],
+                        underline: [None, Some(colors[0]), Some(colors[1])][random(3)].map(
+                            |color| UnderlineStyle {
+                                color: Some(color),
+                                thickness: px(1.),
+                                wavy: false,
+                            },
+                        ),
+                        strikethrough: [None, Some(colors[0]), Some(colors[1])][random(3)].map(
+                            |color| StrikethroughStyle {
+                                color: Some(color),
+                                thickness: px(1.),
+                            },
+                        ),
+                    });
+                }
+                let run_of = |index: usize| {
+                    let mut end = 0;
+                    runs.iter()
+                        .find(|run| {
+                            end += run.len as usize;
+                            index < end
+                        })
+                        .unwrap()
+                };
+
+                let line = visual_line(&order);
+                let scale = window.scale_factor();
+                window.next_frame.scene.clear();
+                let mut underlines = Vec::new();
+                paint_line(
+                    point(px(0.), px(0.)),
+                    &line.layout,
+                    px(20.),
+                    TextAlign::Left,
+                    None,
+                    &runs,
+                    &[],
+                    window,
+                    &mut |_, origin, width, style, _| {
+                        underlines.push((f32::from(origin.x), f32::from(width), style.color));
+                    },
+                )
+                .unwrap();
+                paint_line_background(
+                    point(px(0.), px(0.)),
+                    &line.layout,
+                    px(20.),
+                    TextAlign::Left,
+                    None,
+                    &runs,
+                    &[],
+                    window,
+                )
+                .unwrap();
+                let scene = &window.next_frame.scene;
+
+                // Hue and saturation: the window dims what it paints.
+                let tint = |color: Hsla| (color.h, color.s, color.l);
+                assert_eq!(
+                    scene
+                        .monochrome_sprites
+                        .iter()
+                        .map(|sprite| tint(sprite.color))
+                        .collect::<Vec<_>>(),
+                    order
+                        .iter()
+                        .map(|&i| tint(run_of(i).color))
+                        .collect::<Vec<_>>(),
+                    "colors, case {case}"
+                );
+                let underlines: Vec<_> = underlines
+                    .into_iter()
+                    .map(|(x, width, color)| (x, width, color.map(tint)))
+                    .collect();
+                assert_eq!(
+                    underlines,
+                    stretches(
+                        order
+                            .iter()
+                            .map(|&i| run_of(i).underline.and_then(|style| style.color))
+                    )
+                    .into_iter()
+                    .map(|(x, width, color)| (x, width, Some(tint(color))))
+                    .collect::<Vec<_>>(),
+                    "underlines, case {case}"
+                );
+                assert_eq!(
+                    scene
+                        .underlines
+                        .iter()
+                        .map(|line| (
+                            line.bounds.origin.x.0 / scale,
+                            line.bounds.size.width.0 / scale,
+                            tint(line.color)
+                        ))
+                        .collect::<Vec<_>>(),
+                    stretches(order.iter().map(|&i| {
+                        run_of(i)
+                            .strikethrough
+                            .and_then(|style| style.color)
+                            .map(tint)
+                    })),
+                    "strikethrough, case {case}"
+                );
+                assert_eq!(
+                    scene
+                        .quads
+                        .iter()
+                        .map(|quad| (
+                            quad.bounds.origin.x.0 / scale,
+                            quad.bounds.size.width.0 / scale,
+                            tint(quad.background.solid)
+                        ))
+                        .collect::<Vec<_>>(),
+                    stretches(order.iter().map(|&i| run_of(i).background_color.map(tint))),
+                    "backgrounds, case {case}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn a_right_to_left_line_doesnt_start_over_for_each_run() {
+        paint_inked(|window| {
+            const LEN: usize = 1000;
+            let line = visual_line(&(0..LEN).rev().collect::<Vec<_>>());
+            let runs: Vec<DecorationRun> = (0..LEN)
+                .map(|k| DecorationRun {
+                    len: 1,
+                    color: black(),
+                    background_color: Some(hsla(k as f32 / LEN as f32, 1., 0.5, 1.)),
+                    underline: None,
+                    strikethrough: None,
+                })
+                .collect();
+            RUN_STEPS.set(0);
+            paint_line(
+                point(px(0.), px(0.)),
+                &line.layout,
+                px(20.),
+                TextAlign::Left,
+                None,
+                &runs,
+                &[],
+                window,
+                &mut |_, _, _, _, _| {},
+            )
+            .unwrap();
+            assert!(RUN_STEPS.get() < 4 * LEN, "{} steps", RUN_STEPS.get());
+            RUN_STEPS.set(0);
+            paint_line_background(
+                point(px(0.), px(0.)),
+                &line.layout,
+                px(20.),
+                TextAlign::Left,
+                None,
+                &runs,
+                &[],
+                window,
+            )
+            .unwrap();
+            assert!(RUN_STEPS.get() < 4 * LEN, "{} steps", RUN_STEPS.get());
+        });
     }
 }

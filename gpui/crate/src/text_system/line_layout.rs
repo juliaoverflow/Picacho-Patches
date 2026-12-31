@@ -1232,6 +1232,8 @@ fn clip_font_runs(runs: &[FontRun], range: Range<usize>) -> SmallVec<[FontRun; 4
     let mut clipped = SmallVec::new();
     let mut offset = 0;
     for run in runs {
+        #[cfg(test)]
+        super::line::count_run_step();
         let run_start = offset;
         offset += run.len;
         let start = run_start.max(range.start);
@@ -1649,8 +1651,22 @@ impl LineLayoutCache {
             .chain(row_starts.iter().copied())
             .zip(ends)
             .collect::<SmallVec<[(usize, usize); 4]>>();
+        // The rows follow one another: each looks for its font runs from where
+        // the last one's began, not from the first.
+        let (mut first_run_ix, mut first_run_start) = (0, 0);
         for (row, &(start, end)) in row_ranges.iter().enumerate() {
-            let mut row_runs = clip_font_runs(runs, start..end);
+            while let Some(run) = runs.get(first_run_ix)
+                && first_run_start + run.len <= start
+            {
+                #[cfg(test)]
+                super::line::count_run_step();
+                first_run_start += run.len;
+                first_run_ix += 1;
+            }
+            let mut row_runs = clip_font_runs(
+                &runs[first_run_ix..],
+                start - first_run_start..end - first_run_start,
+            );
             let Some(first_run) = row_runs.first_mut() else {
                 continue;
             };
@@ -2276,6 +2292,24 @@ mod tests {
             len: text.len(),
             font_id: FontId(0),
         }]
+    }
+
+    #[test]
+    fn wrapping_many_runs_doesnt_start_over_for_each_row() {
+        const WORDS: usize = 200;
+        let word = "אבג ";
+        let text = word.repeat(WORDS);
+        let runs: Vec<FontRun> = (0..WORDS)
+            .map(|k| FontRun {
+                len: word.len(),
+                font_id: FontId(k % 2),
+            })
+            .collect();
+        super::super::line::RUN_STEPS.set(0);
+        let layout = bidi_cache().layout_wrapped_line(&text, px(16.), &runs, Some(px(45.)), None);
+        assert_eq!(layout.wrap_boundaries.len(), WORDS - 1);
+        let steps = super::super::line::RUN_STEPS.get();
+        assert!(steps < 4 * WORDS, "{steps} steps");
     }
 
     #[test]

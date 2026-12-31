@@ -215,6 +215,18 @@ its runs already record.
 
 Test: `the_carets_of_a_line_are_made_once`.
 
+### 0010 Mixed text doesn't start over for each style run
+
+Painting a line went back to its first style run whenever a glyph lay before
+the current one, as right-to-left text does (`paint_line`,
+`paint_line_background`), and wrapping such text read the line's font runs from
+the first for each row (`wrap_bidi`). Both now go on from where they are: time
+grows in proportion to the line, and what is painted is the same.
+
+Tests: `a_mixed_line_is_painted_as_its_runs_say`,
+`a_right_to_left_line_doesnt_start_over_for_each_run`,
+`wrapping_many_runs_doesnt_start_over_for_each_row`.
+
 ## Upgrading
 
 ```sh
