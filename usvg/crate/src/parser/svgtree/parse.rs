@@ -190,6 +190,10 @@ fn parse_xml_node<'input>(
     let Some(_depth) = crate::budget::descend() else {
         return Err(Error::NodesLimitReached);
     };
+    // The name is looked up, byte by byte, for each copy.
+    if !crate::budget::work(node.tag_name().name().len() as u64 / 64) {
+        return Err(Error::NodesLimitReached);
+    }
 
     let mut tag_name = match parse_tag_name(node) {
         Some(id) => id,
@@ -247,7 +251,10 @@ pub(crate) fn parse_svg_element<'input>(
 ) -> Result<NodeId, Error> {
     // The element, and a pass over its attributes for each copy of it.
     let attributes = xml_node.attributes();
-    let values: usize = attributes.clone().map(|a| a.value().len()).sum();
+    let values: usize = attributes
+        .clone()
+        .map(|a| a.name().len() + a.value().len())
+        .sum();
     if !crate::budget::work(8 + 2 * attributes.len() as u64 + values as u64 / 16) {
         return Err(Error::NodesLimitReached);
     }
@@ -431,6 +438,17 @@ fn write_declaration<'a, 'input>(
     let imp = declaration.important;
     let val = declaration.value;
 
+    // Read whether it sets anything or not: the name is looked up, and a
+    // shorthand's value parsed.
+    let shorthand = if declaration.name == "font" {
+        val.len() as u64 / 8
+    } else {
+        0
+    };
+    if !crate::budget::work(1 + declaration.name.len() as u64 / 64 + shorthand) {
+        return;
+    }
+
     if declaration.name == "marker" {
         insert(AId::MarkerStart, storage(val), imp);
         insert(AId::MarkerMid, storage(val), imp);
@@ -471,6 +489,8 @@ fn write_declaration<'a, 'input>(
             insert(AId::FontSize, storage(shorthand.font_size), imp);
             insert(AId::FontFamily, storage(shorthand.font_family), imp);
         } else {
+            // Saying so costs more than reading it did.
+            crate::budget::work(8);
             log::warn!(
                 "Failed to parse {} value: '{}'",
                 AId::Font,
@@ -688,7 +708,13 @@ fn parse_svg_use_element<'input>(
         })
         .filter(|n| n.has_tag_name((SVG_NS, "use")))
     {
-        if !crate::budget::work(1) {
+        // Its attributes are searched for the link, which is then parsed.
+        let read: usize = if crate::budget::active() {
+            link_child.attributes().map(|a| 8 + a.value().len()).sum()
+        } else {
+            0
+        };
+        if !crate::budget::work(1 + read as u64 / 64) {
             return Ok(());
         }
         if let Some(link2) = resolve_href(link_child, id_map) {
@@ -786,11 +812,14 @@ impl simplecss::Element for XmlNode<'_, '_> {
     }
 
     fn has_local_name(&self, local_name: &str) -> bool {
+        // Names of the same length are compared byte by byte.
+        crate::budget::work(local_name.len() as u64 / 64);
         self.0.tag_name().name() == local_name
     }
 
     fn attribute_matches(&self, local_name: &str, operator: simplecss::AttributeOperator) -> bool {
-        crate::budget::work(1 + self.0.attributes().len() as u64 / 4);
+        let compared = self.0.attributes().len() as u64;
+        crate::budget::work(1 + compared / 4 + compared * local_name.len() as u64 / 256);
         match self.0.attribute(local_name) {
             Some(value) if crate::budget::work(value.len() as u64 / 32) => operator.matches(value),
             Some(_) => false,
@@ -799,6 +828,10 @@ impl simplecss::Element for XmlNode<'_, '_> {
     }
 
     fn pseudo_class_matches(&self, class: simplecss::PseudoClass) -> bool {
+        // A first child has no sibling whose stepping over would be counted.
+        if !crate::budget::work(1) {
+            return false;
+        }
         match class {
             simplecss::PseudoClass::FirstChild => self.prev_sibling_element().is_none(),
             // TODO: lang

@@ -365,7 +365,15 @@ impl<'a, 'input: 'a> SvgNode<'a, 'input> {
     #[inline]
     pub fn attributes(&self) -> &'a [Attribute<'input>] {
         match self.d.kind {
-            NodeKind::Element { ref attributes, .. } => &self.doc.attrs[attributes.to_urange()],
+            NodeKind::Element { ref attributes, .. } => {
+                let list = &self.doc.attrs[attributes.to_urange()];
+                // Each look for one goes through them, for each step along the
+                // tree: an element with very many costs its share.
+                if list.len() > 32 {
+                    crate::budget::work(list.len() as u64 / 32);
+                }
+                list
+            }
             _ => &[],
         }
     }

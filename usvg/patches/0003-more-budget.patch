@@ -1,0 +1,751 @@
+The budget is charged where it was missed
+
+diff --git a/src/budget.rs b/src/budget.rs
+index 9f845dd..28af9d0 100644
+--- a/src/budget.rs
++++ b/src/budget.rs
+@@ -176,6 +176,61 @@ pub fn pixels(pixels: u64) -> bool {
+     with(true, |b| b.take(&b.pixels, pixels, b.limits.pixels))
+ }
+ 
++/// What is left of [`Limits::pixels`]; all there is without a budget.
++pub fn pixels_left() -> u64 {
++    with(u64::MAX, |b| {
++        b.limits
++            .pixels
++            .saturating_sub(b.pixels.load(Ordering::Relaxed))
++    })
++}
++
++/// The most pieces the curves of one path may be cut into.
++pub const MOST_PIECES: u64 = 1 << 20;
++
++/// Into how many pieces stroking or dashing `path`, `width` wide and drawn
++/// with `transform`, cuts its curves, beyond the few a curve of an ordinary
++/// size makes. They grow with the square root of the size on the canvas,
++/// without end, and each is held in memory.
++pub fn curve_pieces(path: &tiny_skia_path::Path, width: f32, transform: tiny_skia_path::Transform) -> u64 {
++    use tiny_skia_path::PathSegment;
++
++    let (sx, sy) = transform.get_scale();
++    let scale = f64::from(sx.abs().max(sy.abs()));
++    let pieces = |points: &[tiny_skia_path::Point]| {
++        let mut length = f64::from(width);
++        for pair in points.windows(2) {
++            let dx = f64::from(pair[1].x) - f64::from(pair[0].x);
++            let dy = f64::from(pair[1].y) - f64::from(pair[0].y);
++            length += dx.hypot(dy);
++        }
++        // A cast of what isn't a number is zero.
++        ((length * scale).sqrt() as u64).saturating_sub(8)
++    };
++    let mut total: u64 = 0;
++    let mut last = tiny_skia_path::Point::zero();
++    for segment in path.segments() {
++        total = total.saturating_add(match segment {
++            PathSegment::MoveTo(p) | PathSegment::LineTo(p) => {
++                last = p;
++                0
++            }
++            PathSegment::QuadTo(a, p) => {
++                let n = pieces(&[last, a, p]);
++                last = p;
++                n
++            }
++            PathSegment::CubicTo(a, b, p) => {
++                let n = pieces(&[last, a, b, p]);
++                last = p;
++                n
++            }
++            PathSegment::Close => 0,
++        });
++    }
++    total
++}
++
+ /// Marks the budget spent.
+ pub fn exceed() {
+     with((), |b| b.exceeded.store(true, Ordering::Relaxed));
+diff --git a/src/parser/converter.rs b/src/parser/converter.rs
+index 1431acc..6b4a757 100644
+--- a/src/parser/converter.rs
++++ b/src/parser/converter.rs
+@@ -530,6 +530,11 @@ pub(crate) fn convert_children(
+ 
+ #[inline(never)]
+ pub(crate) fn convert_element(node: SvgNode, state: &State, cache: &mut Cache, parent: &mut Group) {
++    // Looked at again for each use of what holds it, shown or not.
++    if !crate::budget::work(1) {
++        return;
++    }
++
+     let tag_name = match node.tag_name() {
+         Some(v) => v,
+         None => return,
+@@ -633,6 +638,10 @@ pub(crate) fn convert_clip_path_elements(
+     parent: &mut Group,
+ ) {
+     for node in clip_node.children() {
++        if !crate::budget::work(1) {
++            return;
++        }
++
+         let tag_name = match node.tag_name() {
+             Some(v) => v,
+             None => continue,
+diff --git a/src/parser/filter.rs b/src/parser/filter.rs
+index 58a5663..e1b172c 100644
+--- a/src/parser/filter.rs
++++ b/src/parser/filter.rs
+@@ -393,7 +393,12 @@ fn resolve_input(node: SvgNode, aid: AId, results: &[Option<&str>]) -> Input {
+             .map_or(Input::SourceGraphic, Input::Result)
+     };
+ 
+-    match node.attribute(aid) {
++    let name = node.attribute::<&str>(aid);
++    // And compared with each, byte by byte.
++    let long = name.map_or(0, str::len) as u64;
++    crate::budget::work(results.len() as u64 * long / 512);
++
++    match name {
+         Some("SourceGraphic") => Input::SourceGraphic,
+         Some("SourceAlpha") => Input::SourceAlpha,
+         Some(s @ ("BackgroundImage" | "BackgroundAlpha" | "FillPaint" | "StrokePaint")) => {
+@@ -482,6 +487,9 @@ fn convert_component_transfer(fe: SvgNode, results: &[Option<&str>]) -> Node<Gro
+     let mut transfer = ComponentTransfer::default();
+ 
+     for child in fe.children().filter(|n| n.is_element()) {
++        if !crate::budget::work(1) {
++            break;
++        }
+         if let Some(func) = convert_transfer_function(child) {
+             match child.tag_name().unwrap() {
+                 EId::FeFuncR => transfer.red = func,
+@@ -790,6 +798,7 @@ fn convert_color(color: svgtypes::Color) -> filtra_types::Color {
+ #[inline(never)]
+ fn convert_light_source(parent: SvgNode) -> Option<LightSource> {
+     let child = parent.children().find(|n| {
++        crate::budget::work(1);
+         matches!(
+             n.tag_name(),
+             Some(EId::FeDistantLight) | Some(EId::FePointLight) | Some(EId::FeSpotLight)
+diff --git a/src/parser/mod.rs b/src/parser/mod.rs
+index c32536a..bf81526 100644
+--- a/src/parser/mod.rs
++++ b/src/parser/mod.rs
+@@ -22,6 +22,8 @@ mod text;
+ pub(crate) use converter::Cache;
+ #[cfg(feature = "text")]
+ pub(crate) use paint_server::group_weight;
++#[cfg(feature = "text")]
++pub(crate) use shapes::measuring;
+ pub use image::{ImageHrefDataResolverFn, ImageHrefResolver, ImageHrefStringResolverFn};
+ pub use options::{DEFAULT_MAX_DEPTH, Options, Resolvers};
+ #[cfg(feature = "writer")]
+@@ -213,16 +215,30 @@ impl crate::Tree {
+     }
+ }
+ 
++/// The most an SVGZ may inflate to under a budget.
++#[cfg(feature = "svgz")]
++const MOST_INFLATED: u64 = 32 << 20;
++
+ /// Decompresses an SVGZ file.
+ #[cfg(feature = "svgz")]
+ pub fn decompress_svgz(data: &[u8]) -> Result<Vec<u8>, Error> {
+     use std::io::Read;
+ 
+-    let mut decoder = flate2::read::GzDecoder::new(data);
++    // A few bytes can stand for any amount of text.
++    let most = if crate::budget::active() {
++        MOST_INFLATED
++    } else {
++        u64::MAX - 1
++    };
++    let mut decoder = flate2::read::GzDecoder::new(data).take(most + 1);
+     let mut decoded = Vec::with_capacity(data.len() * 2);
+     decoder
+         .read_to_end(&mut decoded)
+         .map_err(|_| Error::MalformedGZip)?;
++    if decoded.len() as u64 > most {
++        crate::budget::exceed();
++        return Err(Error::BudgetExceeded);
++    }
+     Ok(decoded)
+ }
+ 
+diff --git a/src/parser/shapes.rs b/src/parser/shapes.rs
+index 0636edb..2a4bd98 100644
+--- a/src/parser/shapes.rs
++++ b/src/parser/shapes.rs
+@@ -31,7 +31,12 @@ pub(crate) fn convert_path(node: SvgNode) -> Option<Arc<Path>> {
+ 
+ pub(crate) fn convert_path_data(value: &str) -> Option<Arc<Path>> {
+     let mut builder = tiny_skia_path::PathBuilder::new();
+-    for segment in svgtypes::SimplifyingPathParser::from(value) {
++    for (i, segment) in svgtypes::SimplifyingPathParser::from(value).enumerate() {
++        // An arc makes many curves from a few bytes: paid for as they come.
++        if i % 64 == 63 && !crate::budget::work(16) {
++            break;
++        }
++
+         let segment = match segment {
+             Ok(v) => v,
+             Err(e) => {
+@@ -122,7 +127,10 @@ pub(crate) fn path_length(path: &Path) -> f64 {
+             }
+         };
+ 
+-        length += curve.arclen(0.5);
++        let Some(accuracy) = measuring(&curve, 0.5) else {
++            break;
++        };
++        length += curve.arclen(accuracy);
+         prev_x = curve.p3.x as f32;
+         prev_y = curve.p3.y as f32;
+     }
+@@ -130,6 +138,19 @@ pub(crate) fn path_length(path: &Path) -> f64 {
+     length
+ }
+ 
++/// Charges measuring a curve, and returns how closely to: no more closely than
++/// its size allows, or the measuring would cut it without end. `None` once the
++/// budget is spent.
++pub(crate) fn measuring(curve: &kurbo::CubicBez, accuracy: f64) -> Option<f64> {
++    if !crate::budget::work(16) {
++        return None;
++    }
++    let polygon = (curve.p1 - curve.p0).hypot()
++        + (curve.p2 - curve.p1).hypot()
++        + (curve.p3 - curve.p2).hypot();
++    Some(accuracy.max(polygon * 1e-6))
++}
++
+ fn convert_rect(node: SvgNode, state: &converter::State) -> Option<Arc<Path>> {
+     // 'width' and 'height' attributes must be positive and non-zero.
+     let width = node.convert_user_length(AId::Width, state, Length::zero());
+@@ -375,7 +396,15 @@ impl PathBuilderExt for tiny_skia_path::PathBuilder {
+             sweep,
+         };
+ 
+-        match kurbo::Arc::from_svg_arc(&svg_arc) {
++        // The same bound as svgtypes has for the arcs of path data.
++        let few = |arc: &kurbo::Arc| {
++            let turns = arc.sweep_angle.abs() / std::f64::consts::TAU;
++            let squared = turns * turns;
++            let radius = arc.radii.x.abs().max(arc.radii.y.abs());
++            let cubed = squared * squared * squared;
++            !(11.163 * radius * cubed > (1u64 << 60) as f64)
++        };
++        match kurbo::Arc::from_svg_arc(&svg_arc).filter(few) {
+             Some(arc) => {
+                 arc.to_cubic_beziers(0.1, |p1, p2, p| {
+                     self.cubic_to(
+diff --git a/src/parser/svgtree/mod.rs b/src/parser/svgtree/mod.rs
+index 47b2d08..3dc710b 100644
+--- a/src/parser/svgtree/mod.rs
++++ b/src/parser/svgtree/mod.rs
+@@ -365,7 +365,15 @@ impl<'a, 'input: 'a> SvgNode<'a, 'input> {
+     #[inline]
+     pub fn attributes(&self) -> &'a [Attribute<'input>] {
+         match self.d.kind {
+-            NodeKind::Element { ref attributes, .. } => &self.doc.attrs[attributes.to_urange()],
++            NodeKind::Element { ref attributes, .. } => {
++                let list = &self.doc.attrs[attributes.to_urange()];
++                // Each look for one goes through them, for each step along the
++                // tree: an element with very many costs its share.
++                if list.len() > 32 {
++                    crate::budget::work(list.len() as u64 / 32);
++                }
++                list
++            }
+             _ => &[],
+         }
+     }
+diff --git a/src/parser/svgtree/parse.rs b/src/parser/svgtree/parse.rs
+index 1c6381b..721fb4f 100644
+--- a/src/parser/svgtree/parse.rs
++++ b/src/parser/svgtree/parse.rs
+@@ -190,6 +190,10 @@ fn parse_xml_node<'input>(
+     let Some(_depth) = crate::budget::descend() else {
+         return Err(Error::NodesLimitReached);
+     };
++    // The name is looked up, byte by byte, for each copy.
++    if !crate::budget::work(node.tag_name().name().len() as u64 / 64) {
++        return Err(Error::NodesLimitReached);
++    }
+ 
+     let mut tag_name = match parse_tag_name(node) {
+         Some(id) => id,
+@@ -247,7 +251,10 @@ pub(crate) fn parse_svg_element<'input>(
+ ) -> Result<NodeId, Error> {
+     // The element, and a pass over its attributes for each copy of it.
+     let attributes = xml_node.attributes();
+-    let values: usize = attributes.clone().map(|a| a.value().len()).sum();
++    let values: usize = attributes
++        .clone()
++        .map(|a| a.name().len() + a.value().len())
++        .sum();
+     if !crate::budget::work(8 + 2 * attributes.len() as u64 + values as u64 / 16) {
+         return Err(Error::NodesLimitReached);
+     }
+@@ -431,6 +438,17 @@ fn write_declaration<'a, 'input>(
+     let imp = declaration.important;
+     let val = declaration.value;
+ 
++    // Read whether it sets anything or not: the name is looked up, and a
++    // shorthand's value parsed.
++    let shorthand = if declaration.name == "font" {
++        val.len() as u64 / 8
++    } else {
++        0
++    };
++    if !crate::budget::work(1 + declaration.name.len() as u64 / 64 + shorthand) {
++        return;
++    }
++
+     if declaration.name == "marker" {
+         insert(AId::MarkerStart, storage(val), imp);
+         insert(AId::MarkerMid, storage(val), imp);
+@@ -471,6 +489,8 @@ fn write_declaration<'a, 'input>(
+             insert(AId::FontSize, storage(shorthand.font_size), imp);
+             insert(AId::FontFamily, storage(shorthand.font_family), imp);
+         } else {
++            // Saying so costs more than reading it did.
++            crate::budget::work(8);
+             log::warn!(
+                 "Failed to parse {} value: '{}'",
+                 AId::Font,
+@@ -688,7 +708,13 @@ fn parse_svg_use_element<'input>(
+         })
+         .filter(|n| n.has_tag_name((SVG_NS, "use")))
+     {
+-        if !crate::budget::work(1) {
++        // Its attributes are searched for the link, which is then parsed.
++        let read: usize = if crate::budget::active() {
++            link_child.attributes().map(|a| 8 + a.value().len()).sum()
++        } else {
++            0
++        };
++        if !crate::budget::work(1 + read as u64 / 64) {
+             return Ok(());
+         }
+         if let Some(link2) = resolve_href(link_child, id_map) {
+@@ -786,11 +812,14 @@ impl simplecss::Element for XmlNode<'_, '_> {
+     }
+ 
+     fn has_local_name(&self, local_name: &str) -> bool {
++        // Names of the same length are compared byte by byte.
++        crate::budget::work(local_name.len() as u64 / 64);
+         self.0.tag_name().name() == local_name
+     }
+ 
+     fn attribute_matches(&self, local_name: &str, operator: simplecss::AttributeOperator) -> bool {
+-        crate::budget::work(1 + self.0.attributes().len() as u64 / 4);
++        let compared = self.0.attributes().len() as u64;
++        crate::budget::work(1 + compared / 4 + compared * local_name.len() as u64 / 256);
+         match self.0.attribute(local_name) {
+             Some(value) if crate::budget::work(value.len() as u64 / 32) => operator.matches(value),
+             Some(_) => false,
+@@ -799,6 +828,10 @@ impl simplecss::Element for XmlNode<'_, '_> {
+     }
+ 
+     fn pseudo_class_matches(&self, class: simplecss::PseudoClass) -> bool {
++        // A first child has no sibling whose stepping over would be counted.
++        if !crate::budget::work(1) {
++            return false;
++        }
+         match class {
+             simplecss::PseudoClass::FirstChild => self.prev_sibling_element().is_none(),
+             // TODO: lang
+diff --git a/src/parser/svgtree/text.rs b/src/parser/svgtree/text.rs
+index c4387cf..ac5f6b9 100644
+--- a/src/parser/svgtree/text.rs
++++ b/src/parser/svgtree/text.rs
+@@ -114,7 +114,11 @@ fn resolve_tref_text(xml: &roxmltree::Document, href: &str) -> Option<String> {
+     // Find linked element in the original tree.
+     let node = xml
+         .descendants()
+-        .find(|n| !crate::budget::work(1) || n.attribute("id") == Some(id))
++        // Each element's attributes are searched.
++        .find(|n| {
++            !crate::budget::work(1 + n.attributes().len() as u64 / 8)
++                || n.attribute("id") == Some(id)
++        })
+         .filter(|_| !crate::budget::exceeded())?;
+ 
+     // `tref` should be linked to an SVG element.
+diff --git a/src/parser/switch.rs b/src/parser/switch.rs
+index 9b0d892..4778072 100644
+--- a/src/parser/switch.rs
++++ b/src/parser/switch.rs
+@@ -48,7 +48,7 @@ pub(crate) fn convert(
+ ) -> Option<()> {
+     let child = node
+         .children()
+-        .find(|n| is_condition_passed(*n, state.opt))?;
++        .find(|n| crate::budget::work(1) && is_condition_passed(*n, state.opt))?;
+     if let Some(g) = converter::convert_group(node, state, false, cache, parent, &|cache, g| {
+         converter::convert_element(child, state, cache, g);
+     }) {
+diff --git a/src/parser/text.rs b/src/parser/text.rs
+index ae19b85..18d1231 100644
+--- a/src/parser/text.rs
++++ b/src/parser/text.rs
+@@ -306,7 +306,19 @@ fn collect_text_chunks_impl(
+         };
+ 
+         // What each chunk made of this span's style holds a copy of.
++        let decorations = [
++            &span.decoration.underline,
++            &span.decoration.overline,
++            &span.decoration.line_through,
++        ];
++        let dashes = decorations
++            .iter()
++            .filter_map(|d| d.as_ref())
++            .fold(dashes(span.stroke.as_ref()), |n, d| {
++                n + dashes(d.stroke.as_ref())
++            });
+         let span_weight = 8
++            + dashes / 4
+             + span.font.families.len() as u64
+             + span.font.variations.len() as u64
+             + span.baseline_shift.len() as u64;
+@@ -327,7 +339,14 @@ fn collect_text_chunks_impl(
+ 
+             iter_state.split_chunk = false;
+ 
+-            let letter = if is_new_chunk { span_weight + 8 } else { 1 };
++            let letter = if is_new_chunk {
++                span_weight + 8
++            } else if is_new_span {
++                // The span's own copy of the style.
++                1 + dashes / 4
++            } else {
++                1
++            };
+             if !crate::budget::work(letter) {
+                 return;
+             }
+@@ -375,6 +394,12 @@ fn collect_text_chunks_impl(
+     }
+ }
+ 
++fn dashes(stroke: Option<&Stroke>) -> u64 {
++    stroke
++        .and_then(|s| s.dasharray.as_ref())
++        .map_or(0, |d| d.len() as u64)
++}
++
+ fn resolve_text_flow(
+     node: SvgNode,
+     state: &converter::State,
+@@ -533,6 +558,8 @@ fn convert_font(node: SvgNode, state: &converter::State) -> Font {
+     }
+ }
+ 
++const MOST_VARIATIONS: usize = 64;
++
+ /// Parses the `font-variation-settings` CSS property.
+ ///
+ /// Syntax: `normal | [ <string> <number> ]#`
+@@ -554,7 +581,8 @@ fn parse_font_variation_settings(node: SvgNode) -> Vec<FontVariation> {
+         return Vec::new();
+     }
+ 
+-    let mut variations = Vec::new();
++    let mut variations: Vec<FontVariation> = Vec::new();
++    let mut invalid = None;
+ 
+     // Parse comma-separated list of "tag" value pairs
+     for part in value.split(',') {
+@@ -589,10 +617,7 @@ fn parse_font_variation_settings(node: SvgNode) -> Vec<FontVariation> {
+ 
+         // Tag must be exactly 4 characters
+         if tag_str.len() != 4 {
+-            log::warn!(
+-                "Invalid font-variation-settings tag: '{}' (must be 4 characters)",
+-                tag_str
+-            );
++            invalid = Some(part);
+             continue;
+         }
+ 
+@@ -608,7 +633,7 @@ fn parse_font_variation_settings(node: SvgNode) -> Vec<FontVariation> {
+         let value = match value_str.parse::<f32>() {
+             Ok(v) => v,
+             Err(_) => {
+-                log::warn!("Invalid font-variation-settings value: '{}'", value_str);
++                invalid = Some(part);
+                 continue;
+             }
+         };
+@@ -616,7 +641,18 @@ fn parse_font_variation_settings(node: SvgNode) -> Vec<FontVariation> {
+         let tag_bytes = tag_str.as_bytes();
+         let tag = [tag_bytes[0], tag_bytes[1], tag_bytes[2], tag_bytes[3]];
+ 
+-        variations.push(FontVariation::new(tag, value));
++        // The list is gone through for every glyph: the last value of a tag
++        // is the one that counts, and no font has this many axes.
++        if let Some(set) = variations.iter_mut().find(|v| v.tag == tag) {
++            set.value = value;
++        } else if variations.len() < MOST_VARIATIONS {
++            variations.push(FontVariation::new(tag, value));
++        }
++    }
++
++    // Said once, however many there are.
++    if let Some(part) = invalid {
++        log::warn!("Invalid font-variation-settings entry: '{}'", part);
+     }
+ 
+     variations
+@@ -905,7 +941,11 @@ fn convert_baseline_shift(node: SvgNode, state: &converter::State) -> Vec<Baseli
+ fn count_chars(node: SvgNode) -> usize {
+     node.descendants()
+         .filter(|n| n.is_text())
+-        .fold(0, |w, n| w + n.text().chars().count())
++        .fold(0, |w, n| {
++            // Counted again for every element around it.
++            crate::budget::work(n.text().len() as u64 / 64);
++            w + n.text().chars().count()
++        })
+ }
+ 
+ /// Converts the writing mode.
+diff --git a/src/text/cache.rs b/src/text/cache.rs
+index c208dd2..0519bb5 100644
+--- a/src/text/cache.rs
++++ b/src/text/cache.rs
+@@ -25,6 +25,8 @@ use crate::{
+ #[derive(Default)]
+ pub(crate) struct FontCache {
+     pub(crate) resolved: HashMap<Font, Arc<ResolvedFont>>,
++    /// Those no face was found for, so they aren't looked for again.
++    pub(crate) unresolved: HashSet<Font>,
+     // `None` marks faces that failed to load, so they are not requested again.
+     loaded: HashMap<FontKey, Option<LoadedFont>>,
+     used: HashSet<FontKey>,
+@@ -174,6 +176,10 @@ impl LoadedFont {
+         );
+ 
+         if !self.instances.contains_key(key.as_slice()) {
++            // A font set up again for these values, with caches of its own.
++            // The caller finds out from the budget.
++            crate::budget::work(128);
++
+             let font = if key.is_empty() {
+                 self.font.clone()
+             } else {
+diff --git a/src/text/fontdb.rs b/src/text/fontdb.rs
+index ba12dba..8101bfb 100644
+--- a/src/text/fontdb.rs
++++ b/src/text/fontdb.rs
+@@ -23,6 +23,9 @@ struct FontdbState {
+     /// The characters of each face asked about, as ranges: looked up again
+     /// for every character no font so far has, in every face.
+     covered: Mutex<HashMap<ID, Box<[(u32, u32)]>>>,
++    /// The data of each face loaded. Every SVG image inside an SVG has its
++    /// own glyph caches and keeps the fonts it used: all of them share this.
++    loaded: Mutex<HashMap<ID, FontData>>,
+ }
+ 
+ impl FontdbState {
+@@ -33,12 +36,12 @@ impl FontdbState {
+             .enumerate()
+             .map(|(i, id)| (*id, FontKey(i as u64)))
+             .collect();
+-        let covered = Mutex::default();
+         Self {
+             db,
+             ids,
+             keys,
+-            covered,
++            covered: Mutex::default(),
++            loaded: Mutex::default(),
+         }
+     }
+ 
+@@ -120,6 +123,12 @@ impl FontResolver for FontdbResolver {
+         // Use the default font as fallback.
+         name_list.push(fontdb::Family::Serif);
+ 
++        // Each name is compared with every face's.
++        let compared = (name_list.len() as u64).saturating_mul(1 + state.ids.len() as u64 / 64);
++        if !crate::budget::work(compared) {
++            return None;
++        }
++
+         let query = fontdb::Query {
+             families: &name_list,
+             weight: fontdb::Weight(font.weight),
+@@ -177,17 +186,29 @@ impl FontResolver for FontdbResolver {
+         let state = &*self.state;
+         let id = state.id(key)?;
+ 
++        let mut loaded = state.loaded.lock().unwrap_or_else(PoisonError::into_inner);
++        if let Some(data) = loaded.get(&id) {
++            return Some(data.clone());
++        }
++
+         // Share the font data if it is already in memory, otherwise copy it.
+-        match state.db.face_source(id)? {
++        let data = match state.db.face_source(id)? {
+             (fontdb::Source::Binary(data), index) => Some(FontData { data, index }),
+             #[cfg(feature = "memmap-fonts")]
+             (fontdb::Source::SharedFile(_, data), index) => Some(FontData { data, index }),
+             #[allow(unreachable_patterns)]
+-            _ => state.db.with_face_data(id, |data, index| FontData {
+-                data: Arc::new(data.to_vec()),
+-                index,
+-            }),
+-        }
++            _ => state
++                .db
++                .with_face_data(id, |data, index| {
++                    crate::budget::work(data.len() as u64 / 64).then(|| FontData {
++                        data: Arc::new(data.to_vec()),
++                        index,
++                    })
++                })
++                .flatten(),
++        }?;
++        loaded.insert(id, data.clone());
++        Some(data)
+     }
+ }
+ 
+diff --git a/src/text/layout.rs b/src/text/layout.rs
+index 74c7800..def709a 100644
+--- a/src/text/layout.rs
++++ b/src/text/layout.rs
+@@ -184,8 +184,14 @@ pub(crate) fn layout_text(
+ ) -> Option<(Vec<Span>, NonZeroRect)> {
+     for chunk in &text_node.chunks {
+         for span in &chunk.spans {
+-            if !fonts.resolved.contains_key(&span.font) {
++            if !fonts.resolved.contains_key(&span.font) && !fonts.unresolved.contains(&span.font) {
++                // Each name is looked for, and a copy of them all is kept.
++                let names = span.font.families.len() as u64;
++                if !crate::budget::work(8 + 4 * names + span.font.variations.len() as u64) {
++                    return None;
++                }
+                 let Some(key) = resolver.select_font(&span.font) else {
++                    fonts.unresolved.insert(span.font.clone());
+                     log::warn!(
+                         "No match for '{}' font-family.",
+                         span.font
+@@ -225,6 +231,10 @@ pub(crate) fn layout_text(
+         };
+ 
+         let mut clusters = process_chunk(chunk, resolver, fonts);
++        // The resolver may have spent what was left.
++        if crate::budget::exceeded() {
++            return None;
++        }
+         if clusters.is_empty() {
+             char_offset += chunk.text.chars().count();
+             continue;
+@@ -692,6 +702,16 @@ fn resolve_clusters_positions_path(
+     }
+ 
+     let normals = collect_normals(text, clusters, &shifts, &path.path, start_offset);
++    // Looked up once a span: a font's names are all gone through each time.
++    let span_shifts: Vec<f32> = chunk
++        .spans
++        .iter()
++        .map(|span| {
++            fonts_cache
++                .get(&span.font)
++                .map_or(0.0, |font| -resolve_baseline(span, font, writing_mode))
++        })
++        .collect();
+     for ((cluster, normal), (_, dy)) in clusters.iter_mut().zip(normals).zip(shifts) {
+         let (x, y, angle) = match normal {
+             Some(normal) => (normal.x, normal.y, normal.angle),
+@@ -715,15 +735,11 @@ fn resolve_clusters_positions_path(
+ 
+         let cp = char_offset + cluster.byte_idx.code_point_at(&chunk.text);
+ 
+-        let baseline_shift = chunk_span_at(chunk, cluster.byte_idx)
+-            .map(|span| {
+-                let font = match fonts_cache.get(&span.font) {
+-                    Some(v) => v,
+-                    None => return 0.0,
+-                };
+-                -resolve_baseline(span, font, writing_mode)
+-            })
+-            .unwrap_or(0.0);
++        let baseline_shift = chunk
++            .spans
++            .iter()
++            .position(|span| span_contains(span, cluster.byte_idx))
++            .map_or(0.0, |i| span_shifts[i]);
+ 
+         // Shift only by `dy` since we already applied `dx`
+         // during offset along the path calculation.
+@@ -851,11 +867,18 @@ fn collect_normals(
+             base_arclen_accuracy / (sx * sy).sqrt().max(1.0)
+         };
+ 
+-        let curve_len = curve.arclen(arclen_accuracy as f64);
++        let Some(arclen_accuracy) =
++            crate::parser::measuring(&curve, f64::from(arclen_accuracy))
++        else {
++            break;
++        };
++        let curve_len = curve.arclen(arclen_accuracy);
+ 
+         for offset in &offsets[normals.len()..] {
+             if *offset >= length && *offset <= length + curve_len {
+-                let mut offset = curve.inv_arclen(offset - length, arclen_accuracy as f64);
++                // Measured over and over to find the place.
++                crate::budget::work(16);
++                let mut offset = curve.inv_arclen(offset - length, arclen_accuracy);
+                 // some rounding error may occur, so we give offset a little tolerance
+                 debug_assert!((-1.0e-3..=1.0 + 1.0e-3).contains(&offset));
+                 offset = offset.clamp(0.0, 1.0);
+@@ -1513,6 +1536,7 @@ fn shape_text_with_font(
+         let plan = match plans.iter().position(|plan| key.matches(plan)) {
+             Some(index) => &plans[index],
+             None => {
++                crate::budget::work(128);
+                 plans.push(ShapePlan::new(
+                     hr_font,
+                     direction,
+diff --git a/src/tree/mod.rs b/src/tree/mod.rs
+index 4f24e5e..9dca9b5 100644
+--- a/src/tree/mod.rs
++++ b/src/tree/mod.rs
+@@ -1525,6 +1525,30 @@ impl Path {
+ 
+         // TODO: avoid for round and bevel caps
+ 
++        // Picacho patch: huge curves are cut into any number of pieces.
++        if crate::budget::active() {
++            let identity = tiny_skia_path::Transform::identity();
++            let pieces = crate::budget::curve_pieces(path, stroke.width, identity);
++            if pieces > crate::budget::MOST_PIECES {
++                crate::budget::exceed();
++                return None;
++            }
++            // And each curve is offset to both sides.
++            let curves = path
++                .segments()
++                .filter(|s| {
++                    matches!(
++                        s,
++                        tiny_skia_path::PathSegment::QuadTo(..)
++                            | tiny_skia_path::PathSegment::CubicTo(..)
++                    )
++                })
++                .count() as u64;
++            if !crate::budget::work(pieces + 4 * curves) {
++                return None;
++            }
++        }
++
+         // Expensive, but there is not much we can do about it.
+         if let Some(stroked_path) = path.stroke(&stroke, 1.0) {
+             return stroked_path.compute_tight_bounds();

@@ -184,8 +184,14 @@ pub(crate) fn layout_text(
 ) -> Option<(Vec<Span>, NonZeroRect)> {
     for chunk in &text_node.chunks {
         for span in &chunk.spans {
-            if !fonts.resolved.contains_key(&span.font) {
+            if !fonts.resolved.contains_key(&span.font) && !fonts.unresolved.contains(&span.font) {
+                // Each name is looked for, and a copy of them all is kept.
+                let names = span.font.families.len() as u64;
+                if !crate::budget::work(8 + 4 * names + span.font.variations.len() as u64) {
+                    return None;
+                }
                 let Some(key) = resolver.select_font(&span.font) else {
+                    fonts.unresolved.insert(span.font.clone());
                     log::warn!(
                         "No match for '{}' font-family.",
                         span.font
@@ -225,6 +231,10 @@ pub(crate) fn layout_text(
         };
 
         let mut clusters = process_chunk(chunk, resolver, fonts);
+        // The resolver may have spent what was left.
+        if crate::budget::exceeded() {
+            return None;
+        }
         if clusters.is_empty() {
             char_offset += chunk.text.chars().count();
             continue;
@@ -692,6 +702,16 @@ fn resolve_clusters_positions_path(
     }
 
     let normals = collect_normals(text, clusters, &shifts, &path.path, start_offset);
+    // Looked up once a span: a font's names are all gone through each time.
+    let span_shifts: Vec<f32> = chunk
+        .spans
+        .iter()
+        .map(|span| {
+            fonts_cache
+                .get(&span.font)
+                .map_or(0.0, |font| -resolve_baseline(span, font, writing_mode))
+        })
+        .collect();
     for ((cluster, normal), (_, dy)) in clusters.iter_mut().zip(normals).zip(shifts) {
         let (x, y, angle) = match normal {
             Some(normal) => (normal.x, normal.y, normal.angle),
@@ -715,15 +735,11 @@ fn resolve_clusters_positions_path(
 
         let cp = char_offset + cluster.byte_idx.code_point_at(&chunk.text);
 
-        let baseline_shift = chunk_span_at(chunk, cluster.byte_idx)
-            .map(|span| {
-                let font = match fonts_cache.get(&span.font) {
-                    Some(v) => v,
-                    None => return 0.0,
-                };
-                -resolve_baseline(span, font, writing_mode)
-            })
-            .unwrap_or(0.0);
+        let baseline_shift = chunk
+            .spans
+            .iter()
+            .position(|span| span_contains(span, cluster.byte_idx))
+            .map_or(0.0, |i| span_shifts[i]);
 
         // Shift only by `dy` since we already applied `dx`
         // during offset along the path calculation.
@@ -851,11 +867,18 @@ fn collect_normals(
             base_arclen_accuracy / (sx * sy).sqrt().max(1.0)
         };
 
-        let curve_len = curve.arclen(arclen_accuracy as f64);
+        let Some(arclen_accuracy) =
+            crate::parser::measuring(&curve, f64::from(arclen_accuracy))
+        else {
+            break;
+        };
+        let curve_len = curve.arclen(arclen_accuracy);
 
         for offset in &offsets[normals.len()..] {
             if *offset >= length && *offset <= length + curve_len {
-                let mut offset = curve.inv_arclen(offset - length, arclen_accuracy as f64);
+                // Measured over and over to find the place.
+                crate::budget::work(16);
+                let mut offset = curve.inv_arclen(offset - length, arclen_accuracy);
                 // some rounding error may occur, so we give offset a little tolerance
                 debug_assert!((-1.0e-3..=1.0 + 1.0e-3).contains(&offset));
                 offset = offset.clamp(0.0, 1.0);
@@ -1513,6 +1536,7 @@ fn shape_text_with_font(
         let plan = match plans.iter().position(|plan| key.matches(plan)) {
             Some(index) => &plans[index],
             None => {
+                crate::budget::work(128);
                 plans.push(ShapePlan::new(
                     hr_font,
                     direction,

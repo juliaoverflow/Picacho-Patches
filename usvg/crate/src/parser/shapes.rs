@@ -31,7 +31,12 @@ pub(crate) fn convert_path(node: SvgNode) -> Option<Arc<Path>> {
 
 pub(crate) fn convert_path_data(value: &str) -> Option<Arc<Path>> {
     let mut builder = tiny_skia_path::PathBuilder::new();
-    for segment in svgtypes::SimplifyingPathParser::from(value) {
+    for (i, segment) in svgtypes::SimplifyingPathParser::from(value).enumerate() {
+        // An arc makes many curves from a few bytes: paid for as they come.
+        if i % 64 == 63 && !crate::budget::work(16) {
+            break;
+        }
+
         let segment = match segment {
             Ok(v) => v,
             Err(e) => {
@@ -122,12 +127,28 @@ pub(crate) fn path_length(path: &Path) -> f64 {
             }
         };
 
-        length += curve.arclen(0.5);
+        let Some(accuracy) = measuring(&curve, 0.5) else {
+            break;
+        };
+        length += curve.arclen(accuracy);
         prev_x = curve.p3.x as f32;
         prev_y = curve.p3.y as f32;
     }
 
     length
+}
+
+/// Charges measuring a curve, and returns how closely to: no more closely than
+/// its size allows, or the measuring would cut it without end. `None` once the
+/// budget is spent.
+pub(crate) fn measuring(curve: &kurbo::CubicBez, accuracy: f64) -> Option<f64> {
+    if !crate::budget::work(16) {
+        return None;
+    }
+    let polygon = (curve.p1 - curve.p0).hypot()
+        + (curve.p2 - curve.p1).hypot()
+        + (curve.p3 - curve.p2).hypot();
+    Some(accuracy.max(polygon * 1e-6))
 }
 
 fn convert_rect(node: SvgNode, state: &converter::State) -> Option<Arc<Path>> {
@@ -375,7 +396,15 @@ impl PathBuilderExt for tiny_skia_path::PathBuilder {
             sweep,
         };
 
-        match kurbo::Arc::from_svg_arc(&svg_arc) {
+        // The same bound as svgtypes has for the arcs of path data.
+        let few = |arc: &kurbo::Arc| {
+            let turns = arc.sweep_angle.abs() / std::f64::consts::TAU;
+            let squared = turns * turns;
+            let radius = arc.radii.x.abs().max(arc.radii.y.abs());
+            let cubed = squared * squared * squared;
+            !(11.163 * radius * cubed > (1u64 << 60) as f64)
+        };
+        match kurbo::Arc::from_svg_arc(&svg_arc).filter(few) {
             Some(arc) => {
                 arc.to_cubic_beziers(0.1, |p1, p2, p| {
                     self.cubic_to(

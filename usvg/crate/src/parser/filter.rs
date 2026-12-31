@@ -393,7 +393,12 @@ fn resolve_input(node: SvgNode, aid: AId, results: &[Option<&str>]) -> Input {
             .map_or(Input::SourceGraphic, Input::Result)
     };
 
-    match node.attribute(aid) {
+    let name = node.attribute::<&str>(aid);
+    // And compared with each, byte by byte.
+    let long = name.map_or(0, str::len) as u64;
+    crate::budget::work(results.len() as u64 * long / 512);
+
+    match name {
         Some("SourceGraphic") => Input::SourceGraphic,
         Some("SourceAlpha") => Input::SourceAlpha,
         Some(s @ ("BackgroundImage" | "BackgroundAlpha" | "FillPaint" | "StrokePaint")) => {
@@ -482,6 +487,9 @@ fn convert_component_transfer(fe: SvgNode, results: &[Option<&str>]) -> Node<Gro
     let mut transfer = ComponentTransfer::default();
 
     for child in fe.children().filter(|n| n.is_element()) {
+        if !crate::budget::work(1) {
+            break;
+        }
         if let Some(func) = convert_transfer_function(child) {
             match child.tag_name().unwrap() {
                 EId::FeFuncR => transfer.red = func,
@@ -790,6 +798,7 @@ fn convert_color(color: svgtypes::Color) -> filtra_types::Color {
 #[inline(never)]
 fn convert_light_source(parent: SvgNode) -> Option<LightSource> {
     let child = parent.children().find(|n| {
+        crate::budget::work(1);
         matches!(
             n.tag_name(),
             Some(EId::FeDistantLight) | Some(EId::FePointLight) | Some(EId::FeSpotLight)

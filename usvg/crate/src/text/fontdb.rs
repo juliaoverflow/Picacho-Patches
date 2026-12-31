@@ -23,6 +23,9 @@ struct FontdbState {
     /// The characters of each face asked about, as ranges: looked up again
     /// for every character no font so far has, in every face.
     covered: Mutex<HashMap<ID, Box<[(u32, u32)]>>>,
+    /// The data of each face loaded. Every SVG image inside an SVG has its
+    /// own glyph caches and keeps the fonts it used: all of them share this.
+    loaded: Mutex<HashMap<ID, FontData>>,
 }
 
 impl FontdbState {
@@ -33,12 +36,12 @@ impl FontdbState {
             .enumerate()
             .map(|(i, id)| (*id, FontKey(i as u64)))
             .collect();
-        let covered = Mutex::default();
         Self {
             db,
             ids,
             keys,
-            covered,
+            covered: Mutex::default(),
+            loaded: Mutex::default(),
         }
     }
 
@@ -120,6 +123,12 @@ impl FontResolver for FontdbResolver {
         // Use the default font as fallback.
         name_list.push(fontdb::Family::Serif);
 
+        // Each name is compared with every face's.
+        let compared = (name_list.len() as u64).saturating_mul(1 + state.ids.len() as u64 / 64);
+        if !crate::budget::work(compared) {
+            return None;
+        }
+
         let query = fontdb::Query {
             families: &name_list,
             weight: fontdb::Weight(font.weight),
@@ -177,17 +186,29 @@ impl FontResolver for FontdbResolver {
         let state = &*self.state;
         let id = state.id(key)?;
 
+        let mut loaded = state.loaded.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(data) = loaded.get(&id) {
+            return Some(data.clone());
+        }
+
         // Share the font data if it is already in memory, otherwise copy it.
-        match state.db.face_source(id)? {
+        let data = match state.db.face_source(id)? {
             (fontdb::Source::Binary(data), index) => Some(FontData { data, index }),
             #[cfg(feature = "memmap-fonts")]
             (fontdb::Source::SharedFile(_, data), index) => Some(FontData { data, index }),
             #[allow(unreachable_patterns)]
-            _ => state.db.with_face_data(id, |data, index| FontData {
-                data: Arc::new(data.to_vec()),
-                index,
-            }),
-        }
+            _ => state
+                .db
+                .with_face_data(id, |data, index| {
+                    crate::budget::work(data.len() as u64 / 64).then(|| FontData {
+                        data: Arc::new(data.to_vec()),
+                        index,
+                    })
+                })
+                .flatten(),
+        }?;
+        loaded.insert(id, data.clone());
+        Some(data)
     }
 }
 

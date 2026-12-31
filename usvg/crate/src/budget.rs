@@ -176,6 +176,61 @@ pub fn pixels(pixels: u64) -> bool {
     with(true, |b| b.take(&b.pixels, pixels, b.limits.pixels))
 }
 
+/// What is left of [`Limits::pixels`]; all there is without a budget.
+pub fn pixels_left() -> u64 {
+    with(u64::MAX, |b| {
+        b.limits
+            .pixels
+            .saturating_sub(b.pixels.load(Ordering::Relaxed))
+    })
+}
+
+/// The most pieces the curves of one path may be cut into.
+pub const MOST_PIECES: u64 = 1 << 20;
+
+/// Into how many pieces stroking or dashing `path`, `width` wide and drawn
+/// with `transform`, cuts its curves, beyond the few a curve of an ordinary
+/// size makes. They grow with the square root of the size on the canvas,
+/// without end, and each is held in memory.
+pub fn curve_pieces(path: &tiny_skia_path::Path, width: f32, transform: tiny_skia_path::Transform) -> u64 {
+    use tiny_skia_path::PathSegment;
+
+    let (sx, sy) = transform.get_scale();
+    let scale = f64::from(sx.abs().max(sy.abs()));
+    let pieces = |points: &[tiny_skia_path::Point]| {
+        let mut length = f64::from(width);
+        for pair in points.windows(2) {
+            let dx = f64::from(pair[1].x) - f64::from(pair[0].x);
+            let dy = f64::from(pair[1].y) - f64::from(pair[0].y);
+            length += dx.hypot(dy);
+        }
+        // A cast of what isn't a number is zero.
+        ((length * scale).sqrt() as u64).saturating_sub(8)
+    };
+    let mut total: u64 = 0;
+    let mut last = tiny_skia_path::Point::zero();
+    for segment in path.segments() {
+        total = total.saturating_add(match segment {
+            PathSegment::MoveTo(p) | PathSegment::LineTo(p) => {
+                last = p;
+                0
+            }
+            PathSegment::QuadTo(a, p) => {
+                let n = pieces(&[last, a, p]);
+                last = p;
+                n
+            }
+            PathSegment::CubicTo(a, b, p) => {
+                let n = pieces(&[last, a, b, p]);
+                last = p;
+                n
+            }
+            PathSegment::Close => 0,
+        });
+    }
+    total
+}
+
 /// Marks the budget spent.
 pub fn exceed() {
     with((), |b| b.exceeded.store(true, Ordering::Relaxed));

@@ -1525,6 +1525,30 @@ impl Path {
 
         // TODO: avoid for round and bevel caps
 
+        // Picacho patch: huge curves are cut into any number of pieces.
+        if crate::budget::active() {
+            let identity = tiny_skia_path::Transform::identity();
+            let pieces = crate::budget::curve_pieces(path, stroke.width, identity);
+            if pieces > crate::budget::MOST_PIECES {
+                crate::budget::exceed();
+                return None;
+            }
+            // And each curve is offset to both sides.
+            let curves = path
+                .segments()
+                .filter(|s| {
+                    matches!(
+                        s,
+                        tiny_skia_path::PathSegment::QuadTo(..)
+                            | tiny_skia_path::PathSegment::CubicTo(..)
+                    )
+                })
+                .count() as u64;
+            if !crate::budget::work(pieces + 4 * curves) {
+                return None;
+            }
+        }
+
         // Expensive, but there is not much we can do about it.
         if let Some(stroked_path) = path.stroke(&stroke, 1.0) {
             return stroked_path.compute_tight_bounds();

@@ -22,6 +22,8 @@ mod text;
 pub(crate) use converter::Cache;
 #[cfg(feature = "text")]
 pub(crate) use paint_server::group_weight;
+#[cfg(feature = "text")]
+pub(crate) use shapes::measuring;
 pub use image::{ImageHrefDataResolverFn, ImageHrefResolver, ImageHrefStringResolverFn};
 pub use options::{DEFAULT_MAX_DEPTH, Options, Resolvers};
 #[cfg(feature = "writer")]
@@ -213,16 +215,30 @@ impl crate::Tree {
     }
 }
 
+/// The most an SVGZ may inflate to under a budget.
+#[cfg(feature = "svgz")]
+const MOST_INFLATED: u64 = 32 << 20;
+
 /// Decompresses an SVGZ file.
 #[cfg(feature = "svgz")]
 pub fn decompress_svgz(data: &[u8]) -> Result<Vec<u8>, Error> {
     use std::io::Read;
 
-    let mut decoder = flate2::read::GzDecoder::new(data);
+    // A few bytes can stand for any amount of text.
+    let most = if crate::budget::active() {
+        MOST_INFLATED
+    } else {
+        u64::MAX - 1
+    };
+    let mut decoder = flate2::read::GzDecoder::new(data).take(most + 1);
     let mut decoded = Vec::with_capacity(data.len() * 2);
     decoder
         .read_to_end(&mut decoded)
         .map_err(|_| Error::MalformedGZip)?;
+    if decoded.len() as u64 > most {
+        crate::budget::exceed();
+        return Err(Error::BudgetExceeded);
+    }
     Ok(decoded)
 }
 

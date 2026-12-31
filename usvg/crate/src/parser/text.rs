@@ -306,7 +306,19 @@ fn collect_text_chunks_impl(
         };
 
         // What each chunk made of this span's style holds a copy of.
+        let decorations = [
+            &span.decoration.underline,
+            &span.decoration.overline,
+            &span.decoration.line_through,
+        ];
+        let dashes = decorations
+            .iter()
+            .filter_map(|d| d.as_ref())
+            .fold(dashes(span.stroke.as_ref()), |n, d| {
+                n + dashes(d.stroke.as_ref())
+            });
         let span_weight = 8
+            + dashes / 4
             + span.font.families.len() as u64
             + span.font.variations.len() as u64
             + span.baseline_shift.len() as u64;
@@ -327,7 +339,14 @@ fn collect_text_chunks_impl(
 
             iter_state.split_chunk = false;
 
-            let letter = if is_new_chunk { span_weight + 8 } else { 1 };
+            let letter = if is_new_chunk {
+                span_weight + 8
+            } else if is_new_span {
+                // The span's own copy of the style.
+                1 + dashes / 4
+            } else {
+                1
+            };
             if !crate::budget::work(letter) {
                 return;
             }
@@ -373,6 +392,12 @@ fn collect_text_chunks_impl(
             iter_state.chunk_bytes_count += char_len;
         }
     }
+}
+
+fn dashes(stroke: Option<&Stroke>) -> u64 {
+    stroke
+        .and_then(|s| s.dasharray.as_ref())
+        .map_or(0, |d| d.len() as u64)
 }
 
 fn resolve_text_flow(
@@ -533,6 +558,8 @@ fn convert_font(node: SvgNode, state: &converter::State) -> Font {
     }
 }
 
+const MOST_VARIATIONS: usize = 64;
+
 /// Parses the `font-variation-settings` CSS property.
 ///
 /// Syntax: `normal | [ <string> <number> ]#`
@@ -554,7 +581,8 @@ fn parse_font_variation_settings(node: SvgNode) -> Vec<FontVariation> {
         return Vec::new();
     }
 
-    let mut variations = Vec::new();
+    let mut variations: Vec<FontVariation> = Vec::new();
+    let mut invalid = None;
 
     // Parse comma-separated list of "tag" value pairs
     for part in value.split(',') {
@@ -589,10 +617,7 @@ fn parse_font_variation_settings(node: SvgNode) -> Vec<FontVariation> {
 
         // Tag must be exactly 4 characters
         if tag_str.len() != 4 {
-            log::warn!(
-                "Invalid font-variation-settings tag: '{}' (must be 4 characters)",
-                tag_str
-            );
+            invalid = Some(part);
             continue;
         }
 
@@ -608,7 +633,7 @@ fn parse_font_variation_settings(node: SvgNode) -> Vec<FontVariation> {
         let value = match value_str.parse::<f32>() {
             Ok(v) => v,
             Err(_) => {
-                log::warn!("Invalid font-variation-settings value: '{}'", value_str);
+                invalid = Some(part);
                 continue;
             }
         };
@@ -616,7 +641,18 @@ fn parse_font_variation_settings(node: SvgNode) -> Vec<FontVariation> {
         let tag_bytes = tag_str.as_bytes();
         let tag = [tag_bytes[0], tag_bytes[1], tag_bytes[2], tag_bytes[3]];
 
-        variations.push(FontVariation::new(tag, value));
+        // The list is gone through for every glyph: the last value of a tag
+        // is the one that counts, and no font has this many axes.
+        if let Some(set) = variations.iter_mut().find(|v| v.tag == tag) {
+            set.value = value;
+        } else if variations.len() < MOST_VARIATIONS {
+            variations.push(FontVariation::new(tag, value));
+        }
+    }
+
+    // Said once, however many there are.
+    if let Some(part) = invalid {
+        log::warn!("Invalid font-variation-settings entry: '{}'", part);
     }
 
     variations
@@ -905,7 +941,11 @@ fn convert_baseline_shift(node: SvgNode, state: &converter::State) -> Vec<Baseli
 fn count_chars(node: SvgNode) -> usize {
     node.descendants()
         .filter(|n| n.is_text())
-        .fold(0, |w, n| w + n.text().chars().count())
+        .fold(0, |w, n| {
+            // Counted again for every element around it.
+            crate::budget::work(n.text().len() as u64 / 64);
+            w + n.text().chars().count()
+        })
 }
 
 /// Converts the writing mode.

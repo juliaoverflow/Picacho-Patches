@@ -25,6 +25,8 @@ use crate::{
 #[derive(Default)]
 pub(crate) struct FontCache {
     pub(crate) resolved: HashMap<Font, Arc<ResolvedFont>>,
+    /// Those no face was found for, so they aren't looked for again.
+    pub(crate) unresolved: HashSet<Font>,
     // `None` marks faces that failed to load, so they are not requested again.
     loaded: HashMap<FontKey, Option<LoadedFont>>,
     used: HashSet<FontKey>,
@@ -174,6 +176,10 @@ impl LoadedFont {
         );
 
         if !self.instances.contains_key(key.as_slice()) {
+            // A font set up again for these values, with caches of its own.
+            // The caller finds out from the budget.
+            crate::budget::work(128);
+
             let font = if key.is_empty() {
                 self.font.clone()
             } else {

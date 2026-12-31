@@ -114,7 +114,11 @@ fn resolve_tref_text(xml: &roxmltree::Document, href: &str) -> Option<String> {
     // Find linked element in the original tree.
     let node = xml
         .descendants()
-        .find(|n| !crate::budget::work(1) || n.attribute("id") == Some(id))
+        // Each element's attributes are searched.
+        .find(|n| {
+            !crate::budget::work(1 + n.attributes().len() as u64 / 8)
+                || n.attribute("id") == Some(id)
+        })
         .filter(|_| !crate::budget::exceeded())?;
 
     // `tref` should be linked to an SVG element.

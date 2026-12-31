@@ -48,6 +48,16 @@ Remove when usvg bounds what one tree takes.
 and read every face again, some milliseconds each time. Each face's characters
 are now read once and kept while the resolver is. The same face is chosen.
 
+### 0003 Work that was charged too little
+
+In the parser, the text layout and the tree: more of what reading does is
+charged to the budget, and what one file may have of some things is bounded.
+Arcs made of circles and rectangles are bounded as svgtypes' 0001 bounds them
+in paths.
+
+The budget also gains what resvg needs: the pixels left, and into how many
+pieces stroking a path cuts it.
+
 ## Upgrading
 
 ```sh

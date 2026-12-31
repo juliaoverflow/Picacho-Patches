@@ -530,6 +530,11 @@ pub(crate) fn convert_children(
 
 #[inline(never)]
 pub(crate) fn convert_element(node: SvgNode, state: &State, cache: &mut Cache, parent: &mut Group) {
+    // Looked at again for each use of what holds it, shown or not.
+    if !crate::budget::work(1) {
+        return;
+    }
+
     let tag_name = match node.tag_name() {
         Some(v) => v,
         None => return,
@@ -633,6 +638,10 @@ pub(crate) fn convert_clip_path_elements(
     parent: &mut Group,
 ) {
     for node in clip_node.children() {
+        if !crate::budget::work(1) {
+            return;
+        }
+
         let tag_name = match node.tag_name() {
             Some(v) => v,
             None => continue,
