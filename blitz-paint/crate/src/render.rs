@@ -21,6 +21,7 @@ use crate::debug_overlay::render_debug_overlay;
 use crate::filters::paid_filters;
 use crate::kurbo_css::NonUniformRoundedRectRadii;
 use crate::layers::LayerManager;
+use crate::reach::Reach;
 use crate::sizing::compute_object_fit;
 use crate::text::{DrawTextContext, TextPaintOptions};
 use crate::text_decorations::GLYPHS_PER_UNIT;
@@ -458,9 +459,14 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 let shown = self.shown();
                 let lines = || {
                     layout.layout.lines().filter(|line| {
-                        crate::text::glyph_runs(line).any(|run| {
-                            !off_screen(crate::text::glyph_run_rect(&run), text_transform, shown)
-                        })
+                        !Reach::default().hides(line, text_transform, shown)
+                            && crate::text::glyph_runs(line).any(|run| {
+                                !off_screen(
+                                    crate::text::glyph_run_rect(&run),
+                                    text_transform,
+                                    shown,
+                                )
+                            })
                     })
                 };
                 let mut glyphs = 0;
@@ -472,6 +478,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 if glyphs > 0 && self.budget.take(glyphs / GLYPHS_PER_UNIT + 1) {
                     crate::text::stroke_text(
                         scene,
+                        layout.layout.styles(),
                         lines(),
                         self.dom,
                         text_transform,
@@ -1155,6 +1162,7 @@ impl ElementCx<'_, '_> {
             let mut draw_text_context = self.context.draw_text_context.borrow_mut();
             crate::text::stroke_text(
                 scene,
+                text_layout.layout.styles(),
                 text_layout.layout.lines(),
                 self.context.dom,
                 transform,
@@ -1231,9 +1239,11 @@ impl ElementCx<'_, '_> {
 
             // Render text
             let mut draw_text_context = self.context.draw_text_context.borrow_mut();
+            let editor_layout = input_data.editor.try_layout().unwrap();
             crate::text::stroke_text(
                 scene,
-                input_data.editor.try_layout().unwrap().lines(),
+                editor_layout.styles(),
+                editor_layout.lines(),
                 self.context.dom,
                 transform,
                 TextPaintOptions {
@@ -1297,6 +1307,7 @@ impl ElementCx<'_, '_> {
             let mut draw_text_context = self.context.draw_text_context.borrow_mut();
             crate::text::stroke_text(
                 scene,
+                layout.styles(),
                 layout.lines(),
                 self.context.dom,
                 transform,

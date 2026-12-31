@@ -11,6 +11,7 @@ mod filters;
 mod gradient;
 mod kurbo_css;
 mod layers;
+mod reach;
 mod render;
 mod sizing;
 #[cfg(feature = "svg")]

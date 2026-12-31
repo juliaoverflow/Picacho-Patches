@@ -2,7 +2,7 @@ use anyrender::{AntiAliasing, GlyphPixelSnap, PaintScene};
 use blitz_dom::CopyStyleGetters;
 use blitz_dom::{BaseDocument, NodeId, node::TextBrush};
 use kurbo::{Affine, Rect};
-use parley::{Affinity, Cursor, GlyphRun, Layout, Line, PositionedLayoutItem, Selection};
+use parley::{Affinity, Cursor, GlyphRun, Layout, Line, PositionedLayoutItem, Selection, Style};
 use peniko::{BlendMode, Compose, Fill, Mix};
 use std::sync::Arc;
 use style::computed_values::visibility::T as StyloVisibility;
@@ -12,6 +12,7 @@ use style::values::generics::image::GenericImage;
 
 use crate::budget::{Budget, area_units, gradient_units, off_screen, text_clip_units};
 use crate::color::{Color, ToColorColor as _};
+use crate::reach::Reach;
 use crate::render::{ALMOST_OPAQUE, BlitzDomPainter, get_cyclic, inline_ground, is_opaque_linear};
 use crate::text_decorations::{
     DecorationRunGeometry, DecorationStackEntry, GLYPHS_PER_UNIT, LineDecoration,
@@ -38,6 +39,10 @@ pub(crate) fn draw_inline_backgrounds<'a>(
     painter: &BlitzDomPainter,
 ) {
     for line in lines {
+        // Each run is asked for below; a line far off is passed over whole.
+        if Reach::default().hides(&line, transform, painter.shown()) {
+            continue;
+        }
         for item in line.items() {
             let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
                 continue;
@@ -295,8 +300,10 @@ pub(crate) struct TextPaintOptions<'a> {
     pub runs_of: Option<NodeId>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stroke_text<'a>(
     scene: &mut impl PaintScene,
+    styles: &[Style<TextBrush>],
     lines: impl Iterator<Item = Line<'a, TextBrush>>,
     doc: &BaseDocument,
     transform: Affine,
@@ -323,6 +330,9 @@ pub(crate) fn stroke_text<'a>(
     deco_boxes.clear();
     run_records.clear();
 
+    let brushes = styles.iter().map(|style| runs_of.unwrap_or(style.brush.id));
+    let reach = Reach::of(doc, brushes, inline_root_id, scale);
+
     // Persistent stack mirroring the ancestor path (inline root -> current run's
     // node) as we walk the runs. The `text-decoration-*` properties are *not*
     // inherited; instead a decoration set on an ancestor is propagated to the
@@ -331,6 +341,9 @@ pub(crate) fn stroke_text<'a>(
     // for each run, only resolve styles for the nodes newly descended into (popping
     // as we ascend). `path_scratch` is a reusable buffer for the run's node path.
     for line in lines {
+        if reach.hides(&line, transform, options.shown) {
+            continue;
+        }
         // Decorations accumulated for this line, keyed by decorating box, so each box is
         // painted once (spanning all its runs) using its own font — matching Firefox, which
         // draws one decoration per box rather than one stepped segment per differently-sized

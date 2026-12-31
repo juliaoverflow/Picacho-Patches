@@ -1,0 +1,274 @@
+A block's lines that can't show in what is painted are passed over, so painting a strip or a page of a long one costs what shows.
+
+diff --git a/src/lib.rs b/src/lib.rs
+index a7facd0..d721295 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -11,6 +11,7 @@ mod filters;
+ mod gradient;
+ mod kurbo_css;
+ mod layers;
++mod reach;
+ mod render;
+ mod sizing;
+ #[cfg(feature = "svg")]
+diff --git b/src/reach.rs b/src/reach.rs
+new file mode 100644
+index 0000000..f4e4b2f
+--- /dev/null
++++ b/src/reach.rs
+@@ -0,0 +1,124 @@
++//! Picacho patch: which lines of a block can't show, so that painting a strip
++//! or a page of a long one records its lines near by, not all of them.
++
++use std::collections::HashSet;
++
++use blitz_dom::{BaseDocument, NodeId, node::TextBrush};
++use kurbo::{Affine, Rect};
++use parley::Line;
++use style::values::computed::Length;
++use style::values::generics::text::{GenericTextDecorationInset, GenericTextDecorationLength};
++
++/// Kept above and below a line besides its own height, for glyphs that reach
++/// far past it (stacked accents).
++const GLYPH_SPARE: f64 = 192.0;
++/// Past any page; keeps the arithmetic finite.
++const FAR: f64 = 1e9;
++
++/// How far a block's text shadows and decorations are painted from the lines
++/// they belong to, in layout units.
++#[derive(Clone, Copy, Default)]
++pub(crate) struct Reach {
++    x: f64,
++    y: f64,
++}
++
++impl Reach {
++    /// The most that the elements from each of `nodes` up to `inline_root`
++    /// ask for.
++    pub(crate) fn of(
++        doc: &BaseDocument,
++        nodes: impl Iterator<Item = NodeId>,
++        inline_root: NodeId,
++        scale: f64,
++    ) -> Self {
++        let mut seen = HashSet::new();
++        let mut font_size = 0f64;
++        let mut shadow = Reach::default();
++        let mut decorations = Vec::new();
++        for node_id in nodes {
++            let mut at = Some(node_id);
++            while let Some(id) = at {
++                if !seen.insert(id) {
++                    break;
++                }
++                let Some(node) = doc.get_node(id) else {
++                    break;
++                };
++                if let Some(styles) = node.primary_styles() {
++                    let size = styles.get_font().font_size.computed_size().px();
++                    font_size = font_size.max(size as f64);
++                    for one in styles.get_inherited_text().text_shadow.0.iter() {
++                        let blur = 1.5 * one.blur.px() as f64;
++                        shadow.x = shadow.x.max(one.horizontal.px().abs() as f64 + blur);
++                        shadow.y = shadow.y.max(one.vertical.px().abs() as f64 + blur);
++                    }
++                    if !styles.get_text().text_decoration_line.is_empty() {
++                        decorations.push(styles.clone());
++                    }
++                }
++                if id == inline_root {
++                    break;
++                }
++                at = node.parent;
++            }
++        }
++
++        // Percentages are of the font a line is drawn with, which may be any
++        // of the block's.
++        let font = Length::new(font_size as f32);
++        // Longer than a line is, so that no inset is taken for less than it is.
++        let line = Length::new(1e7);
++        let mut offset = 0f64;
++        let mut thickness = (font_size / 10.0).max(1.0);
++        let mut inset = 0f64;
++        for styles in &decorations {
++            let text = styles.get_text();
++            if let Some(length) = styles.get_inherited_text().text_underline_offset.non_auto() {
++                offset = offset.max(length.resolve(font).px().abs() as f64);
++            }
++            if let GenericTextDecorationLength::LengthPercentage(length) =
++                &text.text_decoration_thickness
++            {
++                thickness = thickness.max(length.resolve(font).px() as f64);
++            }
++            if let GenericTextDecorationInset::LengthPercentage { start, end } =
++                &text.text_decoration_inset
++            {
++                let start = start.resolve(line).px().min(0.0);
++                let end = end.resolve(line).px().min(0.0);
++                inset = inset.max(-(start + end) as f64);
++            }
++        }
++        // A wave, or the second of two lines, is a few thicknesses away, and
++        // an overline is above the font's ascent.
++        let decoration = if decorations.is_empty() {
++            0.0
++        } else {
++            offset + 4.0 * thickness + 2.0 * font_size + 2.0
++        };
++        Reach {
++            x: ((shadow.x + inset) * scale).min(FAR),
++            y: ((shadow.y + decoration) * scale).min(FAR),
++        }
++    }
++
++    /// Whether nothing painted for `line` can show in `shown`.
++    pub(crate) fn hides(&self, line: &Line<'_, TextBrush>, transform: Affine, shown: Rect) -> bool {
++        let metrics = line.metrics();
++        let top = metrics.block_min_coord.min(metrics.content_block_min_coord) as f64;
++        let bottom = metrics.block_max_coord.max(metrics.content_block_max_coord) as f64;
++        let spare = (bottom - top).abs() + GLYPH_SPARE;
++        // Justified lines are wider than their advance.
++        let start = (metrics.inline_min_coord + metrics.offset) as f64;
++        let end = (start + metrics.advance as f64).max((metrics.inline_max_coord as f64).min(FAR));
++        let painted = Rect::new(
++            start.min(0.0) - spare - self.x,
++            top - spare - self.y,
++            end + spare + self.x,
++            bottom + spare + self.y,
++        );
++        let at = transform.transform_rect_bbox(painted);
++        at.x1 < shown.x0 || at.x0 > shown.x1 || at.y1 < shown.y0 || at.y0 > shown.y1
++    }
++}
+diff --git a/src/render.rs b/src/render.rs
+index 4392bd5..f49f05e 100644
+--- a/src/render.rs
++++ b/src/render.rs
+@@ -21,6 +21,7 @@ use crate::debug_overlay::render_debug_overlay;
+ use crate::filters::paid_filters;
+ use crate::kurbo_css::NonUniformRoundedRectRadii;
+ use crate::layers::LayerManager;
++use crate::reach::Reach;
+ use crate::sizing::compute_object_fit;
+ use crate::text::{DrawTextContext, TextPaintOptions};
+ use crate::text_decorations::GLYPHS_PER_UNIT;
+@@ -458,9 +459,14 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+                 let shown = self.shown();
+                 let lines = || {
+                     layout.layout.lines().filter(|line| {
+-                        crate::text::glyph_runs(line).any(|run| {
+-                            !off_screen(crate::text::glyph_run_rect(&run), text_transform, shown)
+-                        })
++                        !Reach::default().hides(line, text_transform, shown)
++                            && crate::text::glyph_runs(line).any(|run| {
++                                !off_screen(
++                                    crate::text::glyph_run_rect(&run),
++                                    text_transform,
++                                    shown,
++                                )
++                            })
+                     })
+                 };
+                 let mut glyphs = 0;
+@@ -472,6 +478,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
+                 if glyphs > 0 && self.budget.take(glyphs / GLYPHS_PER_UNIT + 1) {
+                     crate::text::stroke_text(
+                         scene,
++                        layout.layout.styles(),
+                         lines(),
+                         self.dom,
+                         text_transform,
+@@ -1155,6 +1162,7 @@ impl ElementCx<'_, '_> {
+             let mut draw_text_context = self.context.draw_text_context.borrow_mut();
+             crate::text::stroke_text(
+                 scene,
++                text_layout.layout.styles(),
+                 text_layout.layout.lines(),
+                 self.context.dom,
+                 transform,
+@@ -1231,9 +1239,11 @@ impl ElementCx<'_, '_> {
+ 
+             // Render text
+             let mut draw_text_context = self.context.draw_text_context.borrow_mut();
++            let editor_layout = input_data.editor.try_layout().unwrap();
+             crate::text::stroke_text(
+                 scene,
+-                input_data.editor.try_layout().unwrap().lines(),
++                editor_layout.styles(),
++                editor_layout.lines(),
+                 self.context.dom,
+                 transform,
+                 TextPaintOptions {
+@@ -1297,6 +1307,7 @@ impl ElementCx<'_, '_> {
+             let mut draw_text_context = self.context.draw_text_context.borrow_mut();
+             crate::text::stroke_text(
+                 scene,
++                layout.styles(),
+                 layout.lines(),
+                 self.context.dom,
+                 transform,
+diff --git a/src/text/parley.rs b/src/text/parley.rs
+index aa741c3..70c791b 100644
+--- a/src/text/parley.rs
++++ b/src/text/parley.rs
+@@ -2,7 +2,7 @@ use anyrender::{AntiAliasing, GlyphPixelSnap, PaintScene};
+ use blitz_dom::CopyStyleGetters;
+ use blitz_dom::{BaseDocument, NodeId, node::TextBrush};
+ use kurbo::{Affine, Rect};
+-use parley::{Affinity, Cursor, GlyphRun, Layout, Line, PositionedLayoutItem, Selection};
++use parley::{Affinity, Cursor, GlyphRun, Layout, Line, PositionedLayoutItem, Selection, Style};
+ use peniko::{BlendMode, Compose, Fill, Mix};
+ use std::sync::Arc;
+ use style::computed_values::visibility::T as StyloVisibility;
+@@ -12,6 +12,7 @@ use style::values::generics::image::GenericImage;
+ 
+ use crate::budget::{Budget, area_units, gradient_units, off_screen, text_clip_units};
+ use crate::color::{Color, ToColorColor as _};
++use crate::reach::Reach;
+ use crate::render::{ALMOST_OPAQUE, BlitzDomPainter, get_cyclic, inline_ground, is_opaque_linear};
+ use crate::text_decorations::{
+     DecorationRunGeometry, DecorationStackEntry, GLYPHS_PER_UNIT, LineDecoration,
+@@ -38,6 +39,10 @@ pub(crate) fn draw_inline_backgrounds<'a>(
+     painter: &BlitzDomPainter,
+ ) {
+     for line in lines {
++        // Each run is asked for below; a line far off is passed over whole.
++        if Reach::default().hides(&line, transform, painter.shown()) {
++            continue;
++        }
+         for item in line.items() {
+             let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+                 continue;
+@@ -295,8 +300,10 @@ pub(crate) struct TextPaintOptions<'a> {
+     pub runs_of: Option<NodeId>,
+ }
+ 
++#[allow(clippy::too_many_arguments)]
+ pub(crate) fn stroke_text<'a>(
+     scene: &mut impl PaintScene,
++    styles: &[Style<TextBrush>],
+     lines: impl Iterator<Item = Line<'a, TextBrush>>,
+     doc: &BaseDocument,
+     transform: Affine,
+@@ -323,6 +330,9 @@ pub(crate) fn stroke_text<'a>(
+     deco_boxes.clear();
+     run_records.clear();
+ 
++    let brushes = styles.iter().map(|style| runs_of.unwrap_or(style.brush.id));
++    let reach = Reach::of(doc, brushes, inline_root_id, scale);
++
+     // Persistent stack mirroring the ancestor path (inline root -> current run's
+     // node) as we walk the runs. The `text-decoration-*` properties are *not*
+     // inherited; instead a decoration set on an ancestor is propagated to the
+@@ -331,6 +341,9 @@ pub(crate) fn stroke_text<'a>(
+     // for each run, only resolve styles for the nodes newly descended into (popping
+     // as we ascend). `path_scratch` is a reusable buffer for the run's node path.
+     for line in lines {
++        if reach.hides(&line, transform, options.shown) {
++            continue;
++        }
+         // Decorations accumulated for this line, keyed by decorating box, so each box is
+         // painted once (spanning all its runs) using its own font — matching Firefox, which
+         // draws one decoration per box rather than one stepped segment per differently-sized

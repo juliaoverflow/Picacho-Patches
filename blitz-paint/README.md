@@ -208,6 +208,20 @@ once for each pattern. Needs 0010, 0012 and 0013.
 
 Remove when upstream bounds what one scene may record.
 
+### 0015 Lines far from what is painted
+
+`src/reach.rs`, `stroke_text` and `draw_inline_backgrounds` in
+`src/text/parley.rs`. A block's lines were all recorded each time any part of
+it was painted, so a long log or patch in one block cost each strip and each
+printed page its whole length. A line is now passed over when it is further
+from what is painted than its own height and 192 units, widened by what the
+block's text shadows and decorations reach. Stacked marks that reach further
+than that from their line are cut where the line itself is out of view.
+
+Picacho's `display/html/long_text_tests.rs` checks this.
+
+Remove when upstream paints a block's lines only where they show.
+
 ## Upgrading
 
 ```sh
