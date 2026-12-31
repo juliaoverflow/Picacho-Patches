@@ -191,6 +191,10 @@ impl selectors::Element for BlitzNode<'_> {
     }
 
     fn parent_element(&self) -> Option<Self> {
+        // Picacho patch: see `watch`. Given up, an element has no ancestors.
+        if crate::watch::stop_matching() {
+            return None;
+        }
         TElement::traversal_parent(self)
     }
 

@@ -38,12 +38,12 @@ impl Watch {
 
 thread_local! {
     /// The watch of the document this thread styles, and the steps taken
-    /// among siblings since it began.
+    /// to siblings and parents since it began.
     static STYLING: Cell<(*const Watch, u32)> = const { Cell::new((ptr::null(), 0)) };
 }
 
 /// While it lives, this thread's selector matching asks `watch`: one element
-/// can take very long to match, walking its siblings.
+/// can take very long to match, walking its siblings and ancestors.
 pub(crate) struct Styling<'a>((*const Watch, u32), PhantomData<&'a Watch>);
 
 impl<'a> Styling<'a> {
@@ -58,7 +58,7 @@ impl Drop for Styling<'_> {
     }
 }
 
-/// Asked at each step to a sibling: whether to find no more of them. What is
+/// Asked at each step to a sibling or parent: whether to find no more. What is
 /// matched then is wrong, in a document that is given up.
 #[inline]
 pub(crate) fn stop_matching() -> bool {
@@ -77,7 +77,7 @@ pub(crate) fn stop_matching() -> bool {
     } else {
         watch.given_up.load(Ordering::Relaxed)
     };
-    // `selectors`' debug assertions walk the siblings twice and compare: a
+    // `selectors`' debug assertions walk the elements twice and compare: a
     // walk cut short would panic there.
     over && !cfg!(debug_assertions)
 }

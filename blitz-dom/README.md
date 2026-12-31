@@ -271,7 +271,7 @@ had no way to end. With a watch set, it is asked at each element styled
 `src/layout/mod.rs`) and each line or float of a paragraph
 (`src/layout/inline/layout.rs`), each element's transforms
 (`src/resolve.rs`), and, during the style traversal, every 64th step to a
-sibling in selector matching (`src/stylo/dom.rs`), where one element can take
+sibling or parent in selector matching (`src/stylo/dom.rs`), where one element can take
 minutes.
 (With debug assertions the walk goes on to the element's end.) Once it says to stop, what is left gets no
 styles, boxes or size, nothing more is cached, `resolve` returns, and the

@@ -302,10 +302,21 @@ index bff9449..9373c3d 100644
          state.physicalise_and_round_layout(root_element_id);
          #[cfg(not(feature = "writing-mode"))]
 diff --git a/src/stylo/dom.rs b/src/stylo/dom.rs
-index 80bc140..de8191c 100644
+index 80bc140..f181088 100644
 --- a/src/stylo/dom.rs
 +++ b/src/stylo/dom.rs
-@@ -209,6 +209,10 @@ impl selectors::Element for BlitzNode<'_> {
+@@ -191,6 +191,10 @@ impl selectors::Element for BlitzNode<'_> {
+     }
+ 
+     fn parent_element(&self) -> Option<Self> {
++        // Picacho patch: see `watch`. Given up, an element has no ancestors.
++        if crate::watch::stop_matching() {
++            return None;
++        }
+         TElement::traversal_parent(self)
+     }
+ 
+@@ -209,6 +213,10 @@ impl selectors::Element for BlitzNode<'_> {
      // These methods are implemented naively since we only threaded real nodes and not fake nodes
      // we should try and use `find` instead of this foward/backward stuff since its ugly and slow
      fn prev_sibling_element(&self) -> Option<Self> {
@@ -316,7 +327,7 @@ index 80bc140..de8191c 100644
          let mut n = 1;
          while let Some(node) = self.0.backward(n) {
              if node.is_element() {
-@@ -221,6 +225,10 @@ impl selectors::Element for BlitzNode<'_> {
+@@ -221,6 +229,10 @@ impl selectors::Element for BlitzNode<'_> {
      }
  
      fn next_sibling_element(&self) -> Option<Self> {
@@ -396,7 +407,7 @@ index e78f2d0..127e4fd 100644
              let mut data = unsafe { el.ensure_data() };
 diff --git b/src/watch.rs b/src/watch.rs
 new file mode 100644
-index 0000000..b8b5370
+index 0000000..6e511d5
 --- /dev/null
 +++ b/src/watch.rs
 @@ -0,0 +1,105 @@
@@ -440,12 +451,12 @@ index 0000000..b8b5370
 +
 +thread_local! {
 +    /// The watch of the document this thread styles, and the steps taken
-+    /// among siblings since it began.
++    /// to siblings and parents since it began.
 +    static STYLING: Cell<(*const Watch, u32)> = const { Cell::new((ptr::null(), 0)) };
 +}
 +
 +/// While it lives, this thread's selector matching asks `watch`: one element
-+/// can take very long to match, walking its siblings.
++/// can take very long to match, walking its siblings and ancestors.
 +pub(crate) struct Styling<'a>((*const Watch, u32), PhantomData<&'a Watch>);
 +
 +impl<'a> Styling<'a> {
@@ -460,7 +471,7 @@ index 0000000..b8b5370
 +    }
 +}
 +
-+/// Asked at each step to a sibling: whether to find no more of them. What is
++/// Asked at each step to a sibling or parent: whether to find no more. What is
 +/// matched then is wrong, in a document that is given up.
 +#[inline]
 +pub(crate) fn stop_matching() -> bool {
@@ -479,7 +490,7 @@ index 0000000..b8b5370
 +    } else {
 +        watch.given_up.load(Ordering::Relaxed)
 +    };
-+    // `selectors`' debug assertions walk the siblings twice and compare: a
++    // `selectors`' debug assertions walk the elements twice and compare: a
 +    // walk cut short would panic there.
 +    over && !cfg!(debug_assertions)
 +}
