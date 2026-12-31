@@ -73,7 +73,8 @@ impl TableContextInfo {
             return Err(LtpError::InvalidTableContextColumnCount(columns.len()));
         }
 
-        if end_4byte_values % 4 != 0 {
+        // A row starts with its id and version, which take eight bytes.
+        if end_4byte_values % 4 != 0 || end_4byte_values < 8 {
             return Err(LtpError::InvalidTableContext4ByteOffset(end_4byte_values));
         }
 
@@ -160,7 +161,7 @@ impl TableContextInfo {
                 (PropertyType::Integer16, offset)
                     if offset % 2 == 0
                         && offset >= end_4byte_values
-                        && offset + 2 <= end_2byte_values => {}
+                        && usize::from(offset) + 2 <= usize::from(end_2byte_values) => {}
                 (
                     PropertyType::Integer32
                     | PropertyType::Floating32
@@ -183,7 +184,7 @@ impl TableContextInfo {
                     | PropertyType::MultipleGuid
                     | PropertyType::MultipleBinary,
                     offset,
-                ) if offset % 4 == 0 && offset + 4 <= end_4byte_values => {}
+                ) if offset % 4 == 0 && usize::from(offset) + 4 <= usize::from(end_4byte_values) => {}
                 (
                     PropertyType::Floating64
                     | PropertyType::Currency
@@ -191,7 +192,7 @@ impl TableContextInfo {
                     | PropertyType::Integer64
                     | PropertyType::Time,
                     offset,
-                ) if offset % 4 == 0 && offset + 8 <= end_4byte_values => {}
+                ) if offset % 4 == 0 && usize::from(offset) + 8 <= usize::from(end_4byte_values) => {}
                 (_, offset) => {
                     return Err(LtpError::InvalidTableColumnOffset(offset));
                 }

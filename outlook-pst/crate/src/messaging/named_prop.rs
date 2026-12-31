@@ -340,9 +340,13 @@ impl NamedPropertyMapProperties {
 
         match stream_guid {
             PropertyValue::Binary(value) => {
-                let start = u16::from(index) as usize * 16;
-                let end = start + 16;
-                let mut cursor = Cursor::new(&value.buffer()[start..end]);
+                let index = u16::from(index);
+                let start = usize::from(index) * 16;
+                let guid = value
+                    .buffer()
+                    .get(start..start + 16)
+                    .ok_or(MessagingError::NamedPropertyMapGuidIndexOutOfBounds(index))?;
+                let mut cursor = Cursor::new(guid);
                 let entry = PropertyValue::read(&mut cursor, PropertyType::Guid)?;
                 match entry {
                     PropertyValue::Guid(guid) => Ok(guid),
@@ -419,7 +423,11 @@ impl NamedPropertyMapProperties {
 
         match stream_string {
             PropertyValue::Binary(value) => {
-                let mut cursor = Cursor::new(&value.buffer()[offset as usize..]);
+                let string = value
+                    .buffer()
+                    .get(offset as usize..)
+                    .ok_or(MessagingError::NamedPropertyMapStringEntryOutOfBounds)?;
+                let mut cursor = Cursor::new(string);
                 let entry = StringEntry::read(&mut cursor)?;
                 Ok(entry)
             }

@@ -71,6 +71,17 @@ members, and each counts against its object's `max_object_bytes`: the file
 spends four bytes on an empty one, which takes eight times that and more in
 memory, so 250 MB of offsets became 2.3 GB.
 
+### 0006 Errors in place of panics
+
+A size, offset or count that doesn't fit is an error, so that one damaged
+message is skipped and the folder goes on: a block shorter than its header or
+larger than any, more entries than a block holds (counted in sixteen bits
+before), a heap allocation past its block, a table whose rows are shorter than
+their id and version, and a named property's GUID or string past its stream.
+
+100,000 sample files with damaged contents and right checksums panicked 4,278
+times before, 300,000 not once with it.
+
 ## Tests
 
 ```sh

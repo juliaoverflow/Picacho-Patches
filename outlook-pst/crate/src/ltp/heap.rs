@@ -608,7 +608,9 @@ where
         let alloc = &allocations[index as usize];
         let start = alloc.offset() as usize;
         let end = start + alloc.size() as usize;
-        Ok(&block[start..end])
+        Ok(block
+            .get(start..end)
+            .ok_or(LtpError::InvalidHeapPageAllocOffset(alloc.offset()))?)
     }
 }
 

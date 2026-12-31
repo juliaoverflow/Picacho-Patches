@@ -18,6 +18,14 @@ pub const fn block_size(size: u16) -> u16 {
     size.div_ceil(64) * 64
 }
 
+/// The size on disk of a block with `size` bytes of data, as a file says it.
+pub(super) fn checked_block_size(size: u16, trailer: u16) -> NdbResult<u16> {
+    size.checked_add(trailer)
+        .filter(|with_trailer| *with_trailer <= MAX_BLOCK_SIZE)
+        .map(block_size)
+        .ok_or(NdbError::InvalidBlockSize(size))
+}
+
 /// [BLOCKTRAILER](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-pst/a14943ef-70c2-403f-898c-5bc3747117e1)
 pub trait BlockTrailer {
     type BlockId: BlockId;
@@ -610,9 +618,10 @@ where
     {
         f.seek(SeekFrom::Start(block.block().index().index().into()))?;
 
-        let block_size = block_size(
-            block.size() + <<Pst as PstFile>::BlockTrailer as BlockTrailerReadWrite>::SIZE,
-        );
+        let block_size = checked_block_size(
+            block.size(),
+            <<Pst as PstFile>::BlockTrailer as BlockTrailerReadWrite>::SIZE,
+        )?;
         let mut data = vec![0; block_size as usize];
         f.read_exact(&mut data)?;
         let mut cursor = Cursor::new(data);
@@ -1488,9 +1497,10 @@ where
     ) -> io::Result<Self> {
         f.seek(SeekFrom::Start(block.block().index().index().into()))?;
 
-        let block_size = block_size(
-            block.size() + <<Pst as PstFile>::BlockTrailer as BlockTrailerReadWrite>::SIZE,
-        );
+        let block_size = checked_block_size(
+            block.size(),
+            <<Pst as PstFile>::BlockTrailer as BlockTrailerReadWrite>::SIZE,
+        )?;
         let mut data = vec![0; block_size as usize];
         f.read_exact(&mut data)?;
         let mut cursor = Cursor::new(data);

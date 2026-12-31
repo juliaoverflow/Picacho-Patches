@@ -571,8 +571,8 @@ where
         let mut data = vec![0; size as usize];
         f.read_exact(&mut data)?;
 
-        let offset = size + Self::Trailer::SIZE;
-        let offset = i64::from(block_size(offset) - offset);
+        let offset = checked_block_size(size, Self::Trailer::SIZE)? - size - Self::Trailer::SIZE;
+        let offset = i64::from(offset);
         if offset > 0 {
             f.seek(SeekFrom::Current(offset))?;
         }
@@ -670,21 +670,23 @@ where
     fn read<R: PstReader>(f: &mut R, header: Self::Header, size: u16) -> io::Result<Self> {
         let mut data = vec![0; size as usize];
         f.read_exact(&mut data)?;
-        let mut cursor = Cursor::new(&data[Self::Header::HEADER_SIZE as usize..]);
-
+        let entries = data
+            .get(usize::from(Self::Header::HEADER_SIZE)..)
+            .ok_or(NdbError::InvalidBlockSize(size))?;
         let entry_count = header.entry_count();
 
-        if entry_count * Self::Entry::ENTRY_SIZE > size - Self::Header::HEADER_SIZE {
+        if usize::from(entry_count) * usize::from(Self::Entry::ENTRY_SIZE) > entries.len() {
             return Err(NdbError::InvalidInternalBlockEntryCount(entry_count).into());
         }
 
+        let mut cursor = Cursor::new(entries);
         let entries = (0..entry_count)
             .map(move |_| <Self::Entry as IntermediateTreeEntryReadWrite>::read(&mut cursor))
             .collect::<io::Result<Vec<_>>>()?;
 
         let size = Self::Header::HEADER_SIZE + entry_count * Self::Entry::ENTRY_SIZE;
-        let offset = size + Self::Trailer::SIZE;
-        let offset = i64::from(block_size(offset) - offset);
+        let offset = checked_block_size(size, Self::Trailer::SIZE)? - size - Self::Trailer::SIZE;
+        let offset = i64::from(offset);
         match offset.cmp(&0) {
             Ordering::Greater => {
                 f.seek(SeekFrom::Current(offset))?;

@@ -1,0 +1,288 @@
+diff --git a/src/ltp/heap.rs b/src/ltp/heap.rs
+index 2c1f87c..68d2d82 100644
+--- a/src/ltp/heap.rs
++++ b/src/ltp/heap.rs
+@@ -608,7 +608,9 @@ where
+         let alloc = &allocations[index as usize];
+         let start = alloc.offset() as usize;
+         let end = start + alloc.size() as usize;
+-        Ok(&block[start..end])
++        Ok(block
++            .get(start..end)
++            .ok_or(LtpError::InvalidHeapPageAllocOffset(alloc.offset()))?)
+     }
+ }
+ 
+diff --git a/src/ltp/table_context.rs b/src/ltp/table_context.rs
+index 7639b60..1ed601f 100644
+--- a/src/ltp/table_context.rs
++++ b/src/ltp/table_context.rs
+@@ -73,7 +73,8 @@ impl TableContextInfo {
+             return Err(LtpError::InvalidTableContextColumnCount(columns.len()));
+         }
+ 
+-        if end_4byte_values % 4 != 0 {
++        // A row starts with its id and version, which take eight bytes.
++        if end_4byte_values % 4 != 0 || end_4byte_values < 8 {
+             return Err(LtpError::InvalidTableContext4ByteOffset(end_4byte_values));
+         }
+ 
+@@ -160,7 +161,7 @@ impl TableContextInfo {
+                 (PropertyType::Integer16, offset)
+                     if offset % 2 == 0
+                         && offset >= end_4byte_values
+-                        && offset + 2 <= end_2byte_values => {}
++                        && usize::from(offset) + 2 <= usize::from(end_2byte_values) => {}
+                 (
+                     PropertyType::Integer32
+                     | PropertyType::Floating32
+@@ -183,7 +184,7 @@ impl TableContextInfo {
+                     | PropertyType::MultipleGuid
+                     | PropertyType::MultipleBinary,
+                     offset,
+-                ) if offset % 4 == 0 && offset + 4 <= end_4byte_values => {}
++                ) if offset % 4 == 0 && usize::from(offset) + 4 <= usize::from(end_4byte_values) => {}
+                 (
+                     PropertyType::Floating64
+                     | PropertyType::Currency
+@@ -191,7 +192,7 @@ impl TableContextInfo {
+                     | PropertyType::Integer64
+                     | PropertyType::Time,
+                     offset,
+-                ) if offset % 4 == 0 && offset + 8 <= end_4byte_values => {}
++                ) if offset % 4 == 0 && usize::from(offset) + 8 <= usize::from(end_4byte_values) => {}
+                 (_, offset) => {
+                     return Err(LtpError::InvalidTableColumnOffset(offset));
+                 }
+diff --git a/src/messaging/named_prop.rs b/src/messaging/named_prop.rs
+index 8a8aae5..69130c2 100644
+--- a/src/messaging/named_prop.rs
++++ b/src/messaging/named_prop.rs
+@@ -340,9 +340,13 @@ impl NamedPropertyMapProperties {
+ 
+         match stream_guid {
+             PropertyValue::Binary(value) => {
+-                let start = u16::from(index) as usize * 16;
+-                let end = start + 16;
+-                let mut cursor = Cursor::new(&value.buffer()[start..end]);
++                let index = u16::from(index);
++                let start = usize::from(index) * 16;
++                let guid = value
++                    .buffer()
++                    .get(start..start + 16)
++                    .ok_or(MessagingError::NamedPropertyMapGuidIndexOutOfBounds(index))?;
++                let mut cursor = Cursor::new(guid);
+                 let entry = PropertyValue::read(&mut cursor, PropertyType::Guid)?;
+                 match entry {
+                     PropertyValue::Guid(guid) => Ok(guid),
+@@ -419,7 +423,11 @@ impl NamedPropertyMapProperties {
+ 
+         match stream_string {
+             PropertyValue::Binary(value) => {
+-                let mut cursor = Cursor::new(&value.buffer()[offset as usize..]);
++                let string = value
++                    .buffer()
++                    .get(offset as usize..)
++                    .ok_or(MessagingError::NamedPropertyMapStringEntryOutOfBounds)?;
++                let mut cursor = Cursor::new(string);
+                 let entry = StringEntry::read(&mut cursor)?;
+                 Ok(entry)
+             }
+diff --git a/src/ndb/block.rs b/src/ndb/block.rs
+index c7f8905..90f846d 100644
+--- a/src/ndb/block.rs
++++ b/src/ndb/block.rs
+@@ -18,6 +18,14 @@ pub const fn block_size(size: u16) -> u16 {
+     size.div_ceil(64) * 64
+ }
+ 
++/// The size on disk of a block with `size` bytes of data, as a file says it.
++pub(super) fn checked_block_size(size: u16, trailer: u16) -> NdbResult<u16> {
++    size.checked_add(trailer)
++        .filter(|with_trailer| *with_trailer <= MAX_BLOCK_SIZE)
++        .map(block_size)
++        .ok_or(NdbError::InvalidBlockSize(size))
++}
++
+ /// [BLOCKTRAILER](https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-pst/a14943ef-70c2-403f-898c-5bc3747117e1)
+ pub trait BlockTrailer {
+     type BlockId: BlockId;
+@@ -610,9 +618,10 @@ where
+     {
+         f.seek(SeekFrom::Start(block.block().index().index().into()))?;
+ 
+-        let block_size = block_size(
+-            block.size() + <<Pst as PstFile>::BlockTrailer as BlockTrailerReadWrite>::SIZE,
+-        );
++        let block_size = checked_block_size(
++            block.size(),
++            <<Pst as PstFile>::BlockTrailer as BlockTrailerReadWrite>::SIZE,
++        )?;
+         let mut data = vec![0; block_size as usize];
+         f.read_exact(&mut data)?;
+         let mut cursor = Cursor::new(data);
+@@ -1488,9 +1497,10 @@ where
+     ) -> io::Result<Self> {
+         f.seek(SeekFrom::Start(block.block().index().index().into()))?;
+ 
+-        let block_size = block_size(
+-            block.size() + <<Pst as PstFile>::BlockTrailer as BlockTrailerReadWrite>::SIZE,
+-        );
++        let block_size = checked_block_size(
++            block.size(),
++            <<Pst as PstFile>::BlockTrailer as BlockTrailerReadWrite>::SIZE,
++        )?;
+         let mut data = vec![0; block_size as usize];
+         f.read_exact(&mut data)?;
+         let mut cursor = Cursor::new(data);
+diff --git a/src/ndb/read_write.rs b/src/ndb/read_write.rs
+index ffeffba..d493e2f 100644
+--- a/src/ndb/read_write.rs
++++ b/src/ndb/read_write.rs
+@@ -571,8 +571,8 @@ where
+         let mut data = vec![0; size as usize];
+         f.read_exact(&mut data)?;
+ 
+-        let offset = size + Self::Trailer::SIZE;
+-        let offset = i64::from(block_size(offset) - offset);
++        let offset = checked_block_size(size, Self::Trailer::SIZE)? - size - Self::Trailer::SIZE;
++        let offset = i64::from(offset);
+         if offset > 0 {
+             f.seek(SeekFrom::Current(offset))?;
+         }
+@@ -670,21 +670,23 @@ where
+     fn read<R: PstReader>(f: &mut R, header: Self::Header, size: u16) -> io::Result<Self> {
+         let mut data = vec![0; size as usize];
+         f.read_exact(&mut data)?;
+-        let mut cursor = Cursor::new(&data[Self::Header::HEADER_SIZE as usize..]);
+-
++        let entries = data
++            .get(usize::from(Self::Header::HEADER_SIZE)..)
++            .ok_or(NdbError::InvalidBlockSize(size))?;
+         let entry_count = header.entry_count();
+ 
+-        if entry_count * Self::Entry::ENTRY_SIZE > size - Self::Header::HEADER_SIZE {
++        if usize::from(entry_count) * usize::from(Self::Entry::ENTRY_SIZE) > entries.len() {
+             return Err(NdbError::InvalidInternalBlockEntryCount(entry_count).into());
+         }
+ 
++        let mut cursor = Cursor::new(entries);
+         let entries = (0..entry_count)
+             .map(move |_| <Self::Entry as IntermediateTreeEntryReadWrite>::read(&mut cursor))
+             .collect::<io::Result<Vec<_>>>()?;
+ 
+         let size = Self::Header::HEADER_SIZE + entry_count * Self::Entry::ENTRY_SIZE;
+-        let offset = size + Self::Trailer::SIZE;
+-        let offset = i64::from(block_size(offset) - offset);
++        let offset = checked_block_size(size, Self::Trailer::SIZE)? - size - Self::Trailer::SIZE;
++        let offset = i64::from(offset);
+         match offset.cmp(&0) {
+             Ordering::Greater => {
+                 f.seek(SeekFrom::Current(offset))?;
+diff --git a/tests/limits.rs b/tests/limits.rs
+index de79578..0a8f8b5 100644
+--- a/tests/limits.rs
++++ b/tests/limits.rs
+@@ -6,6 +6,7 @@ use outlook_pst::{
+     ltp::prop_context::PropertyValue,
+     messaging::{
+         folder::Folder,
++        named_prop::NamedPropertyGuid,
+         store::{Store, UnicodeStore},
+     },
+     UnicodePstFile,
+@@ -513,3 +514,94 @@ fn a_table_of_too_many_rows() {
+     let store = open("rows", p.write(false)).unwrap();
+     assert_eq!(rows_of(&top(&store).unwrap()), None);
+ }
++
++#[test]
++fn a_heap_allocation_that_ends_past_its_block() {
++    let mut p = Pst::new();
++    let mut data = properties(store_properties(Vec::new()));
++    let end = data.len();
++    data[end - 2..].copy_from_slice(&0xFFF0_u16.to_le_bytes());
++    let data = p.data(&data);
++    p.node(0x21, data, 0);
++    refused("heap-end", p.write(false), "InvalidHeapPageAllocOffset");
++}
++
++/// A store with one property on the sub-nodes of `block`.
++fn store_on(p: &mut Pst, block: u64) {
++    let node = 0x1F + hid(6);
++    store(p, vec![(0x3003, 0x102, Value::Number(node))], block);
++    folder(p, 1);
++}
++
++#[test]
++fn a_block_shorter_than_its_header() {
++    let mut p = Pst::new();
++    let id = p.block_id(true);
++    p.put(id, &[2, 0, 0, 0]);
++    store_on(&mut p, id);
++    refused("short", p.write(false), "InvalidBlockSize(4)");
++}
++
++#[test]
++fn a_block_of_more_entries_than_it_holds() {
++    // 0x4000 entries of eight bytes, or 0x8000, are 0 in sixteen bits.
++    for (level, count) in [(0, 0xFFFF), (1, 0x1000), (1, 0xFFFF)] {
++        let mut p = Pst::new();
++        let id = p.block_id(true);
++        p.sub_nodes_as(id, level, count, &[0; 6]);
++        store_on(&mut p, id);
++        refused("entries", p.write(false), "InvalidInternalBlockEntryCount");
++    }
++}
++
++#[test]
++fn a_block_said_to_be_larger_than_any() {
++    for size in [8177, 0xFFF0, 0xFFFF] {
++        let mut p = Pst::new();
++        store(&mut p, Vec::new(), 0);
++        folder(&mut p, 1);
++        p.blocks[0].2 = size;
++        refused("size", p.write(false), "InvalidBlockSize");
++    }
++}
++
++#[test]
++fn a_table_whose_rows_take_no_bytes() {
++    let mut p = Pst::new();
++    store(&mut p, Vec::new(), 0);
++    folder(&mut p, 1);
++    p.nodes.retain(|n| n.0 != 0x802D);
++    let rows = p.data(&[0; 64]);
++    let rows_node = 0x1F + hid(5);
++    let mut info = vec![0x7C, 0, 0, 0, 0, 0, 0, 0, 0, 0];
++    info.extend(le(&[u64::from(hid(2)), u64::from(rows_node), 0], 4));
++    let mut index = vec![0xB5, 4, 4, 0];
++    index.extend([0; 4]);
++    let table = p.data(&heap(0x7C, &[info, index], hid(1)));
++    let sub = p.sub_nodes(&[(rows_node, rows)]);
++    p.node(0x802D, table, sub);
++    let store = open("no-row", p.write(false)).unwrap();
++    assert_eq!(rows_of(&top(&store).unwrap()), None);
++}
++
++#[test]
++fn named_properties_past_the_end_of_their_streams() {
++    let mut p = Pst::new();
++    store(&mut p, Vec::new(), 0);
++    folder(&mut p, 1);
++    let map = p.data(&properties(vec![
++        (0x0001, 3, Value::Number(251)),
++        (0x0002, 0x102, Value::Heap(vec![7; 16])),
++        (0x0003, 0x102, Value::Heap(vec![0; 8])),
++        (0x0004, 0x102, Value::Heap(vec![0; 8])),
++    ]));
++    p.node(0x61, map, 0);
++    let store = open("named", p.write(false)).unwrap();
++    let map = store.named_property_map().unwrap();
++    let map = map.properties();
++    assert_eq!(map.stream_guid().unwrap().len(), 1);
++    assert!(map.lookup_guid(NamedPropertyGuid::GuidIndex(9)).is_err());
++    assert!(map.lookup_string(4).is_ok());
++    assert!(map.lookup_string(9).is_err());
++    assert!(map.lookup_string(u32::MAX).is_err());
++}

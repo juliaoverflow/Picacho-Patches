@@ -6,6 +6,7 @@ use outlook_pst::{
     ltp::prop_context::PropertyValue,
     messaging::{
         folder::Folder,
+        named_prop::NamedPropertyGuid,
         store::{Store, UnicodeStore},
     },
     UnicodePstFile,
@@ -512,4 +513,95 @@ fn a_table_of_too_many_rows() {
     folder(&mut p, 20_000);
     let store = open("rows", p.write(false)).unwrap();
     assert_eq!(rows_of(&top(&store).unwrap()), None);
+}
+
+#[test]
+fn a_heap_allocation_that_ends_past_its_block() {
+    let mut p = Pst::new();
+    let mut data = properties(store_properties(Vec::new()));
+    let end = data.len();
+    data[end - 2..].copy_from_slice(&0xFFF0_u16.to_le_bytes());
+    let data = p.data(&data);
+    p.node(0x21, data, 0);
+    refused("heap-end", p.write(false), "InvalidHeapPageAllocOffset");
+}
+
+/// A store with one property on the sub-nodes of `block`.
+fn store_on(p: &mut Pst, block: u64) {
+    let node = 0x1F + hid(6);
+    store(p, vec![(0x3003, 0x102, Value::Number(node))], block);
+    folder(p, 1);
+}
+
+#[test]
+fn a_block_shorter_than_its_header() {
+    let mut p = Pst::new();
+    let id = p.block_id(true);
+    p.put(id, &[2, 0, 0, 0]);
+    store_on(&mut p, id);
+    refused("short", p.write(false), "InvalidBlockSize(4)");
+}
+
+#[test]
+fn a_block_of_more_entries_than_it_holds() {
+    // 0x4000 entries of eight bytes, or 0x8000, are 0 in sixteen bits.
+    for (level, count) in [(0, 0xFFFF), (1, 0x1000), (1, 0xFFFF)] {
+        let mut p = Pst::new();
+        let id = p.block_id(true);
+        p.sub_nodes_as(id, level, count, &[0; 6]);
+        store_on(&mut p, id);
+        refused("entries", p.write(false), "InvalidInternalBlockEntryCount");
+    }
+}
+
+#[test]
+fn a_block_said_to_be_larger_than_any() {
+    for size in [8177, 0xFFF0, 0xFFFF] {
+        let mut p = Pst::new();
+        store(&mut p, Vec::new(), 0);
+        folder(&mut p, 1);
+        p.blocks[0].2 = size;
+        refused("size", p.write(false), "InvalidBlockSize");
+    }
+}
+
+#[test]
+fn a_table_whose_rows_take_no_bytes() {
+    let mut p = Pst::new();
+    store(&mut p, Vec::new(), 0);
+    folder(&mut p, 1);
+    p.nodes.retain(|n| n.0 != 0x802D);
+    let rows = p.data(&[0; 64]);
+    let rows_node = 0x1F + hid(5);
+    let mut info = vec![0x7C, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    info.extend(le(&[u64::from(hid(2)), u64::from(rows_node), 0], 4));
+    let mut index = vec![0xB5, 4, 4, 0];
+    index.extend([0; 4]);
+    let table = p.data(&heap(0x7C, &[info, index], hid(1)));
+    let sub = p.sub_nodes(&[(rows_node, rows)]);
+    p.node(0x802D, table, sub);
+    let store = open("no-row", p.write(false)).unwrap();
+    assert_eq!(rows_of(&top(&store).unwrap()), None);
+}
+
+#[test]
+fn named_properties_past_the_end_of_their_streams() {
+    let mut p = Pst::new();
+    store(&mut p, Vec::new(), 0);
+    folder(&mut p, 1);
+    let map = p.data(&properties(vec![
+        (0x0001, 3, Value::Number(251)),
+        (0x0002, 0x102, Value::Heap(vec![7; 16])),
+        (0x0003, 0x102, Value::Heap(vec![0; 8])),
+        (0x0004, 0x102, Value::Heap(vec![0; 8])),
+    ]));
+    p.node(0x61, map, 0);
+    let store = open("named", p.write(false)).unwrap();
+    let map = store.named_property_map().unwrap();
+    let map = map.properties();
+    assert_eq!(map.stream_guid().unwrap().len(), 1);
+    assert!(map.lookup_guid(NamedPropertyGuid::GuidIndex(9)).is_err());
+    assert!(map.lookup_string(4).is_ok());
+    assert!(map.lookup_string(9).is_err());
+    assert!(map.lookup_string(u32::MAX).is_err());
 }
