@@ -376,4 +376,37 @@ f
         ));
         assert!(iter.next().is_none());
     }
+
+    #[test]
+    fn inline_image_data_holding_ei_is_read_whole() {
+        let input =
+            b"BI /W 1 /H 1 ID aa EI \x80 EI \x80 bb EI 0 0 1 rg BI /W 1 /H 1 ID c EI 1 0 0 rg";
+        let mut iter = TypedIter::new(input);
+        let mut images = alloc::vec::Vec::new();
+        let mut colours = 0;
+        while let Some(op) = iter.next() {
+            match op {
+                TypedInstruction::InlineImage(image) => {
+                    images.push(image.0.raw_data().into_owned());
+                }
+                TypedInstruction::NonStrokeColorDeviceRgb(_) => colours += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(images, [&b"aa EI \x80 EI \x80 bb "[..], &b"c "[..]]);
+        assert_eq!(colours, 2);
+    }
+
+    #[test]
+    fn looking_past_an_inline_image_reads_no_other() {
+        // Each image's first `EI` is followed by another, so what comes after
+        // is looked at. That read the next image too, which did the same.
+        let input = b"BI /W 1 /H 1 ID a EI EI ".repeat(100_000);
+        let mut iter = TypedIter::new(&input);
+        let mut count = 0;
+        while iter.next().is_some() {
+            count += 1;
+        }
+        assert!(count >= 100_000);
+    }
 }

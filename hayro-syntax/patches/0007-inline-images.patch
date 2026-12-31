@@ -1,0 +1,196 @@
+Reading an inline image asks the page watch, searches on from where it was, and reads no further image while looking ahead.
+
+diff --git a/src/content/mod.rs b/src/content/mod.rs
+index b22f177..4eaedac 100644
+--- a/src/content/mod.rs
++++ b/src/content/mod.rs
+@@ -82,6 +82,10 @@ pub struct UntypedIter<'a> {
+     reader: Reader<'a>,
+     stack: Stack<'a>,
+     operator: Option<Operator<'a>>,
++    /// Picacho patch: whether a `BI` has its image read. If not, one with an
++    /// inline image's dictionary ends the iteration and sets `found_image`.
++    inline_images: bool,
++    found_image: bool,
+ }
+ 
+ impl<'a> UntypedIter<'a> {
+@@ -91,6 +95,8 @@ impl<'a> UntypedIter<'a> {
+             reader: Reader::new(data),
+             stack: Stack::new(),
+             operator: None,
++            inline_images: true,
++            found_image: false,
+         }
+     }
+ 
+@@ -100,6 +106,8 @@ impl<'a> UntypedIter<'a> {
+             reader: Reader::new(&[]),
+             stack: Stack::new(),
+             operator: None,
++            inline_images: true,
++            found_image: false,
+         }
+     }
+ 
+@@ -108,7 +116,12 @@ impl<'a> UntypedIter<'a> {
+     pub fn next(&mut self) -> Option<Instruction<'_, 'a>> {
+         self.stack.clear();
+ 
+-        let operator = read_instruction(&mut self.reader, &mut self.stack)?;
++        let operator = read_instruction(
++            &mut self.reader,
++            &mut self.stack,
++            self.inline_images,
++            &mut self.found_image,
++        )?;
+         self.operator = Some(operator);
+         Some(Instruction {
+             operands: &self.stack,
+@@ -117,7 +130,12 @@ impl<'a> UntypedIter<'a> {
+     }
+ }
+ 
+-fn read_instruction<'a>(r: &mut Reader<'a>, stack: &mut Stack<'a>) -> Option<Operator<'a>> {
++fn read_instruction<'a>(
++    r: &mut Reader<'a>,
++    stack: &mut Stack<'a>,
++    inline_images: bool,
++    found_image: &mut bool,
++) -> Option<Operator<'a>> {
+     // Keeps the read position in a register; must be written back before calling out.
+     let mut cur = r.clone();
+ 
+@@ -162,7 +180,13 @@ fn read_instruction<'a>(r: &mut Reader<'a>, stack: &mut Stack<'a>) -> Option<Ope
+                 };
+ 
+                 if operator.as_ref() == b"BI" {
+-                    read_inline_image(r, stack)?;
++                    if inline_images {
++                        read_inline_image(r, stack)?;
++                    } else if r.read_without_context::<InlineImageDict<'_>>().is_some() {
++                        *found_image = true;
++                        r.jump_to_end();
++                        return None;
++                    }
+                 }
+ 
+                 return Some(operator);
+@@ -191,8 +215,17 @@ fn read_inline_image<'a>(r: &mut Reader<'a>, stack: &mut Stack<'a>) -> Option<()
+ 
+     let stream_data = r.tail()?;
+     let start_offset = r.offset();
++    // Picacho patch: where in `stream_data` the next `BI` is, kept until it is
++    // passed. It was looked for again at each `EI` that turned out not to be
++    // the end, through all that was left.
++    let mut bi_from_start = find_needle(stream_data, b"BI");
+ 
+     'outer: while let Some(pos) = find_needle(r.tail()?, b"EI") {
++        // Picacho patch: one operator, so the page is asked about here.
++        if crate::limits::page_over(0) {
++            break;
++        }
++
+         r.read_bytes(pos)?;
+ 
+         if r.peek_bytes(2) == Some(b"EI") {
+@@ -207,14 +240,16 @@ fn read_inline_image<'a>(r: &mut Reader<'a>, stack: &mut Stack<'a>) -> Option<()
+             let end_offset = r.offset() - start_offset;
+             let image_data = &stream_data[..end_offset];
+ 
+-            let stream = Stream::new(image_data, dict.clone());
+-
+             // `EI` can appear inside the image data, so check that content follows.
+             let tail = &r.tail()?[2..];
+             let mut find_reader = Reader::new(tail);
+             let mut binary = BinaryTracker::default();
+             let mut is_content = None;
+-            let mut next_bi = find_needle(tail, b"BI");
++            let tail_start = r.offset() + 2 - start_offset;
++            if bi_from_start.is_some_and(|bi| bi < tail_start) {
++                bi_from_start = find_needle(tail, b"BI").map(|bi| tail_start + bi);
++            }
++            let mut next_bi = bi_from_start.map(|bi| bi - tail_start);
+ 
+             while !find_reader.at_end() {
+                 let offset = find_reader.offset();
+@@ -259,7 +294,7 @@ fn read_inline_image<'a>(r: &mut Reader<'a>, stack: &mut Stack<'a>) -> Option<()
+                 find_reader.read_byte()?;
+             }
+ 
+-            stack.push(Object::Stream(stream))?;
++            stack.push(Object::Stream(Stream::new(image_data, dict.clone())))?;
+ 
+             r.read_bytes(2)?;
+             r.skip_white_spaces();
+@@ -273,10 +308,16 @@ fn read_inline_image<'a>(r: &mut Reader<'a>, stack: &mut Stack<'a>) -> Option<()
+ }
+ 
+ fn starts_with_content(data: &[u8]) -> bool {
+-    let mut iter = TypedIter::new(data);
++    let mut untyped = UntypedIter::new(data);
++    // Picacho patch: another inline image isn't read from here. Reading it
++    // looks ahead in turn, without end to how deep.
++    untyped.inline_images = false;
++    let mut iter = TypedIter::from_untyped(untyped);
+     let mut counter = 0;
++    let mut unknown = false;
+ 
+     while let Some(op) = iter.next() {
++        unknown |= matches!(op, TypedInstruction::Fallback(_));
+         // 20 valid operators in a row are very unlikely in image data.
+         if counter >= 20 {
+             return true;
+@@ -295,7 +336,9 @@ fn starts_with_content(data: &[u8]) -> bool {
+         counter += 1;
+     }
+ 
+-    false
++    // As where the `BI` comes before the next `EI`: it is content, unless what
++    // is between isn't operators.
++    iter.untyped.found_image && !unknown
+ }
+ 
+ // Non-ASCII bytes outside strings mean we're still in image data.
+diff --git a/src/content/ops.rs b/src/content/ops.rs
+index c04ac96..3650fba 100644
+--- a/src/content/ops.rs
++++ b/src/content/ops.rs
+@@ -376,4 +376,37 @@ f
+         ));
+         assert!(iter.next().is_none());
+     }
++
++    #[test]
++    fn inline_image_data_holding_ei_is_read_whole() {
++        let input =
++            b"BI /W 1 /H 1 ID aa EI \x80 EI \x80 bb EI 0 0 1 rg BI /W 1 /H 1 ID c EI 1 0 0 rg";
++        let mut iter = TypedIter::new(input);
++        let mut images = alloc::vec::Vec::new();
++        let mut colours = 0;
++        while let Some(op) = iter.next() {
++            match op {
++                TypedInstruction::InlineImage(image) => {
++                    images.push(image.0.raw_data().into_owned());
++                }
++                TypedInstruction::NonStrokeColorDeviceRgb(_) => colours += 1,
++                _ => {}
++            }
++        }
++        assert_eq!(images, [&b"aa EI \x80 EI \x80 bb "[..], &b"c "[..]]);
++        assert_eq!(colours, 2);
++    }
++
++    #[test]
++    fn looking_past_an_inline_image_reads_no_other() {
++        // Each image's first `EI` is followed by another, so what comes after
++        // is looked at. That read the next image too, which did the same.
++        let input = b"BI /W 1 /H 1 ID a EI EI ".repeat(100_000);
++        let mut iter = TypedIter::new(&input);
++        let mut count = 0;
++        while iter.next().is_some() {
++            count += 1;
++        }
++        assert!(count >= 100_000);
++    }
+ }

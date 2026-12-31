@@ -100,6 +100,18 @@ Each now asks `page_over` in every turn and before its list or map doubles, and
 ends there (the document is then refused, or the object stream read as empty).
 The page tree also lists no more than a million pages, watch or not.
 
+### 0007 Inline images
+
+`src/content/mod.rs`. Reading one is a single operator, so the page watch
+wasn't asked while it went on, and it searched all that was left anew each time
+the data turned out not to have ended. It now asks each time and searches on
+from where it was. Looking ahead at what follows an image no longer reads the
+next one, which did the same in turn without a bound on the depth.
+
+Picacho's `manage/preview/pdf/budget_tests.rs` checks this.
+
+Remove when upstream bounds this.
+
 ## Upgrading
 
 ```sh
