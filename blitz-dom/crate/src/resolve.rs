@@ -162,6 +162,10 @@ impl BaseDocument {
         self.flags.remove(DocumentFlags::RESOLVE_ALL_TRANSFORMS);
         self.resolve_transforms(root_node_id, resolve_all);
         timer.record_time("transform");
+        // Picacho patch: long transform lists, one for each element.
+        if self.given_up() {
+            return;
+        }
 
         // Build paint children / stacking contexts for damaged subtrees. Runs
         // after layout and transforms so that stacking-context roots created by
@@ -216,7 +220,7 @@ impl BaseDocument {
     }
 
     fn resolve_transforms(&mut self, node_id: NodeId, resolve_all: bool) -> Rect {
-        if !self.nodes.contains_key(node_id) {
+        if !self.nodes.contains_key(node_id) || self.ask_watch() {
             return Rect::ZERO;
         }
 

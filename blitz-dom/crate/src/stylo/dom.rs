@@ -209,6 +209,10 @@ impl selectors::Element for BlitzNode<'_> {
     // These methods are implemented naively since we only threaded real nodes and not fake nodes
     // we should try and use `find` instead of this foward/backward stuff since its ugly and slow
     fn prev_sibling_element(&self) -> Option<Self> {
+        // Picacho patch: see `watch`.
+        if crate::watch::stop_matching() {
+            return None;
+        }
         let mut n = 1;
         while let Some(node) = self.0.backward(n) {
             if node.is_element() {
@@ -221,6 +225,10 @@ impl selectors::Element for BlitzNode<'_> {
     }
 
     fn next_sibling_element(&self) -> Option<Self> {
+        // Picacho patch: see `watch`.
+        if crate::watch::stop_matching() {
+            return None;
+        }
         let mut n = 1;
         while let Some(node) = self.0.forward(n) {
             if node.is_element() {

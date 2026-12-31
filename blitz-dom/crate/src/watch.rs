@@ -1,5 +1,8 @@
 //! Picacho patch: an embedder's watch over one document's work.
 
+use std::cell::Cell;
+use std::marker::PhantomData;
+use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::BaseDocument;
@@ -30,6 +33,49 @@ impl Watch {
             self.given_up.store(true, Ordering::Relaxed);
         }
         over
+    }
+}
+
+thread_local! {
+    /// The watch of the document this thread styles, and the steps taken
+    /// among siblings since it began.
+    static STYLING: Cell<(*const Watch, u32)> = const { Cell::new((ptr::null(), 0)) };
+}
+
+/// While it lives, this thread's selector matching asks `watch`: one element
+/// can take very long to match, walking its siblings.
+pub(crate) struct Styling<'a>((*const Watch, u32), PhantomData<&'a Watch>);
+
+impl<'a> Styling<'a> {
+    pub(crate) fn of(watch: &'a Watch) -> Self {
+        Self(STYLING.replace((watch, 0)), PhantomData)
+    }
+}
+
+impl Drop for Styling<'_> {
+    fn drop(&mut self) {
+        STYLING.set(self.0);
+    }
+}
+
+/// Asked at each step to a sibling: whether to find no more of them. What is
+/// matched then is wrong, in a document that is given up.
+#[inline]
+pub(crate) fn stop_matching() -> bool {
+    /// Steps between asks.
+    const EVERY: u32 = 64;
+    let (watch, steps) = STYLING.get();
+    if watch.is_null() {
+        return false;
+    }
+    STYLING.set((watch, steps.wrapping_add(1)));
+    // SAFETY: set only by `Styling`, which borrows the watch and takes it
+    // away again as it is dropped.
+    let watch = unsafe { &*watch };
+    if steps % EVERY == EVERY - 1 {
+        watch.over()
+    } else {
+        watch.given_up.load(Ordering::Relaxed)
     }
 }
 

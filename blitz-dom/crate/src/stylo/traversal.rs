@@ -87,7 +87,10 @@ impl crate::document::BaseDocument {
             });
             let pool_guard = parallel.then(|| STYLE_THREAD_POOL.pool());
             let rayon_pool = pool_guard.as_ref().and_then(|g| g.as_ref());
+            // Picacho patch: matching among siblings asks too.
+            let styling = crate::watch::Styling::of(&self.watch);
             style::driver::traverse_dom(&traverser, token, rayon_pool);
+            drop(styling);
             nodes_needing_style_image_flush =
                 std::mem::take(traverser.nodes_needing_style_image_flush.get_mut().unwrap());
             // A subtree that becomes `display: none` skips the out-of-flow pass.

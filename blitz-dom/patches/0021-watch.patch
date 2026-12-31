@@ -202,7 +202,7 @@ index a8b51b5..fd4889c 100644
  /// Convert a Blitz [`NodeId`] into a [`taffy::NodeId`] (which wraps a `u64`).
  #[inline]
 diff --git a/src/resolve.rs b/src/resolve.rs
-index bff9449..3ea909d 100644
+index bff9449..9373c3d 100644
 --- a/src/resolve.rs
 +++ b/src/resolve.rs
 @@ -64,6 +64,10 @@ impl BaseDocument {
@@ -253,7 +253,27 @@ index bff9449..3ea909d 100644
          self.clamp_viewport_scroll();
          self.clamp_scroll_animation();
          self.queue_scrollend_events();
-@@ -289,7 +306,7 @@ impl BaseDocument {
+@@ -145,6 +162,10 @@ impl BaseDocument {
+         self.flags.remove(DocumentFlags::RESOLVE_ALL_TRANSFORMS);
+         self.resolve_transforms(root_node_id, resolve_all);
+         timer.record_time("transform");
++        // Picacho patch: long transform lists, one for each element.
++        if self.given_up() {
++            return;
++        }
+ 
+         // Build paint children / stacking contexts for damaged subtrees. Runs
+         // after layout and transforms so that stacking-context roots created by
+@@ -199,7 +220,7 @@ impl BaseDocument {
+     }
+ 
+     fn resolve_transforms(&mut self, node_id: NodeId, resolve_all: bool) -> Rect {
+-        if !self.nodes.contains_key(node_id) {
++        if !self.nodes.contains_key(node_id) || self.ask_watch() {
+             return Rect::ZERO;
+         }
+ 
+@@ -289,7 +310,7 @@ impl BaseDocument {
          fn resolve_layout_children_recursive(doc: &mut BaseDocument, node_id: NodeId) {
              // Anonymous blocks and pseudo-elements can be removed from the slab
              // between render passes. Bail out rather than panicking on a stale key.
@@ -262,7 +282,7 @@ index bff9449..3ea909d 100644
                  return;
              }
  
-@@ -426,6 +443,7 @@ impl BaseDocument {
+@@ -426,6 +447,7 @@ impl BaseDocument {
  
                      layout.content_widths = None;
                      build_inline_layout_into(
@@ -270,7 +290,7 @@ index bff9449..3ea909d 100644
                          &self.nodes,
                          layout_ctx_mut,
                          font_ctx_mut,
-@@ -497,6 +515,10 @@ impl BaseDocument {
+@@ -497,6 +519,10 @@ impl BaseDocument {
              }
          };
          taffy::compute_root_layout(&mut state, root_element_id, available_space);
@@ -281,8 +301,34 @@ index bff9449..3ea909d 100644
          #[cfg(feature = "writing-mode")]
          state.physicalise_and_round_layout(root_element_id);
          #[cfg(not(feature = "writing-mode"))]
+diff --git a/src/stylo/dom.rs b/src/stylo/dom.rs
+index 80bc140..de8191c 100644
+--- a/src/stylo/dom.rs
++++ b/src/stylo/dom.rs
+@@ -209,6 +209,10 @@ impl selectors::Element for BlitzNode<'_> {
+     // These methods are implemented naively since we only threaded real nodes and not fake nodes
+     // we should try and use `find` instead of this foward/backward stuff since its ugly and slow
+     fn prev_sibling_element(&self) -> Option<Self> {
++        // Picacho patch: see `watch`.
++        if crate::watch::stop_matching() {
++            return None;
++        }
+         let mut n = 1;
+         while let Some(node) = self.0.backward(n) {
+             if node.is_element() {
+@@ -221,6 +225,10 @@ impl selectors::Element for BlitzNode<'_> {
+     }
+ 
+     fn next_sibling_element(&self) -> Option<Self> {
++        // Picacho patch: see `watch`.
++        if crate::watch::stop_matching() {
++            return None;
++        }
+         let mut n = 1;
+         while let Some(node) = self.0.forward(n) {
+             if node.is_element() {
 diff --git a/src/stylo/traversal.rs b/src/stylo/traversal.rs
-index e78f2d0..26b1586 100644
+index e78f2d0..127e4fd 100644
 --- a/src/stylo/traversal.rs
 +++ b/src/stylo/traversal.rs
 @@ -5,6 +5,7 @@ use std::sync::Mutex;
@@ -302,7 +348,18 @@ index e78f2d0..26b1586 100644
              // `Sequential` bypasses Stylo's global pool. See `StyleThreading`.
              let parallel = matches!(self.style_threading, StyleThreading::Parallel);
              let _traversal_lock = parallel.then(|| {
-@@ -198,14 +199,22 @@ pub struct RecalcStyle<'a> {
+@@ -86,7 +87,10 @@ impl crate::document::BaseDocument {
+             });
+             let pool_guard = parallel.then(|| STYLE_THREAD_POOL.pool());
+             let rayon_pool = pool_guard.as_ref().and_then(|g| g.as_ref());
++            // Picacho patch: matching among siblings asks too.
++            let styling = crate::watch::Styling::of(&self.watch);
+             style::driver::traverse_dom(&traverser, token, rayon_pool);
++            drop(styling);
+             nodes_needing_style_image_flush =
+                 std::mem::take(traverser.nodes_needing_style_image_flush.get_mut().unwrap());
+             // A subtree that becomes `display: none` skips the out-of-flow pass.
+@@ -198,14 +202,22 @@ pub struct RecalcStyle<'a> {
      /// because their style changed during this traversal.
      nodes_needing_style_image_flush: Mutex<Vec<NodeId>>,
      newly_hidden_nodes: Mutex<Vec<NodeId>>,
@@ -325,7 +382,7 @@ index e78f2d0..26b1586 100644
          }
      }
  }
-@@ -218,6 +227,11 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
+@@ -218,6 +230,11 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
          node: BlitzNode<'dom>,
          note_child: F,
      ) {
@@ -339,12 +396,15 @@ index e78f2d0..26b1586 100644
              let mut data = unsafe { el.ensure_data() };
 diff --git b/src/watch.rs b/src/watch.rs
 new file mode 100644
-index 0000000..ed013c6
+index 0000000..5a384dc
 --- /dev/null
 +++ b/src/watch.rs
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,102 @@
 +//! Picacho patch: an embedder's watch over one document's work.
 +
++use std::cell::Cell;
++use std::marker::PhantomData;
++use std::ptr;
 +use std::sync::atomic::{AtomicBool, Ordering};
 +
 +use crate::BaseDocument;
@@ -375,6 +435,49 @@ index 0000000..ed013c6
 +            self.given_up.store(true, Ordering::Relaxed);
 +        }
 +        over
++    }
++}
++
++thread_local! {
++    /// The watch of the document this thread styles, and the steps taken
++    /// among siblings since it began.
++    static STYLING: Cell<(*const Watch, u32)> = const { Cell::new((ptr::null(), 0)) };
++}
++
++/// While it lives, this thread's selector matching asks `watch`: one element
++/// can take very long to match, walking its siblings.
++pub(crate) struct Styling<'a>((*const Watch, u32), PhantomData<&'a Watch>);
++
++impl<'a> Styling<'a> {
++    pub(crate) fn of(watch: &'a Watch) -> Self {
++        Self(STYLING.replace((watch, 0)), PhantomData)
++    }
++}
++
++impl Drop for Styling<'_> {
++    fn drop(&mut self) {
++        STYLING.set(self.0);
++    }
++}
++
++/// Asked at each step to a sibling: whether to find no more of them. What is
++/// matched then is wrong, in a document that is given up.
++#[inline]
++pub(crate) fn stop_matching() -> bool {
++    /// Steps between asks.
++    const EVERY: u32 = 64;
++    let (watch, steps) = STYLING.get();
++    if watch.is_null() {
++        return false;
++    }
++    STYLING.set((watch, steps.wrapping_add(1)));
++    // SAFETY: set only by `Styling`, which borrows the watch and takes it
++    // away again as it is dropped.
++    let watch = unsafe { &*watch };
++    if steps % EVERY == EVERY - 1 {
++        watch.over()
++    } else {
++        watch.given_up.load(Ordering::Relaxed)
 +    }
 +}
 +

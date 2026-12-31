@@ -269,13 +269,16 @@ had no way to end. With a watch set, it is asked at each element styled
 `src/layout/list.rs`, `src/layout/inline/build.rs`), each picture layer
 (`src/layout/damage.rs`), each box Taffy lays out (`cache_get` in
 `src/layout/mod.rs`) and each line or float of a paragraph
-(`src/layout/inline/layout.rs`). Once it says to stop, what is left gets no
+(`src/layout/inline/layout.rs`), each element's transforms
+(`src/resolve.rs`), and, during the style traversal, every 64th step to a
+sibling in selector matching (`src/stylo/dom.rs`), where one element can take
+minutes. Once it says to stop, what is left gets no
 styles, boxes or size, nothing more is cached, `resolve` returns, and the
 document stays given up: it neither resolves nor paints again and is only good
 to be dropped. blitz-paint's 0016 asks at each element painted.
 
-Not reached: work inside one step, such as one element's selector matching,
-Taffy's own loops over a grid's tracks, and the shaping of one paragraph.
+Not reached: work inside one step, such as Stylo gathering the rules before a
+traversal, the rest of one element's selector matching, Taffy's own loops over a grid's tracks, and the shaping of one paragraph.
 
 Picacho's `display/html/watch_tests.rs` checks this.
 
