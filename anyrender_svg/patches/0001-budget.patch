@@ -35,7 +35,7 @@ index 8561ee2..cc74f21 100644
  /// in sequence) into a single [`anyrender::Filter`] graph.
  ///
 diff --git a/src/render.rs b/src/render.rs
-index 523f02a..bb0d350 100644
+index 523f02a..6e4c78c 100644
 --- a/src/render.rs
 +++ b/src/render.rs
 @@ -6,7 +6,10 @@ use anyrender::{AntiAliasing, MaskMode, PaintScene};
@@ -88,7 +88,7 @@ index 523f02a..bb0d350 100644
                  }
 +                // A copy of the path for its fill and one for its stroke.
 +                let paints = u64::from(path.fill().is_some()) + u64::from(path.stroke().is_some());
-+                if !budget::work((24 + 4 * path.data().len() as u64) * paints) {
++                if !budget::work((24 + 6 * path.data().len() as u64) * paints) {
 +                    return;
 +                }
                  let local_path = util::to_bez_path(path);
@@ -140,7 +140,7 @@ index 523f02a..bb0d350 100644
          match node {
              usvg::Node::Path(path) => {
 -                if !path.is_visible() {
-+                if !path.is_visible() || !budget::work(4 * path.data().len() as u64) {
++                if !path.is_visible() || !budget::work(6 * path.data().len() as u64) {
                      continue;
                  }
                  scene.fill(

@@ -152,7 +152,7 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node, Affine)>
                 }
                 // A copy of the path for its fill and one for its stroke.
                 let paints = u64::from(path.fill().is_some()) + u64::from(path.stroke().is_some());
-                if !budget::work((24 + 4 * path.data().len() as u64) * paints) {
+                if !budget::work((24 + 6 * path.data().len() as u64) * paints) {
                     return;
                 }
                 let local_path = util::to_bez_path(path);
@@ -355,7 +355,7 @@ fn fill_clip_group<S: PaintScene>(
         }
         match node {
             usvg::Node::Path(path) => {
-                if !path.is_visible() || !budget::work(4 * path.data().len() as u64) {
+                if !path.is_visible() || !budget::work(6 * path.data().len() as u64) {
                     continue;
                 }
                 scene.fill(
