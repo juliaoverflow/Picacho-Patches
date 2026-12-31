@@ -19,6 +19,15 @@ usvg's 0003 does the same for the arcs it makes of circles and rectangles.
 
 Remove when svgtypes or kurbo bounds it.
 
+### 0002 Segments that add nothing
+
+`src/path.rs`. `SimplifyingPathParser` skips segments that add nothing in a
+loop, where it called itself for each, and takes its segments from a queue.
+
+Picacho's `src/svg_budget_tests.rs` checks this.
+
+Remove when upstream's loops.
+
 ## Upgrading
 
 ```sh

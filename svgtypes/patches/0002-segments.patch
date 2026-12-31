@@ -1,0 +1,216 @@
+Path segments that add nothing are skipped in a loop, and the buffer is a queue.
+
+diff --git a/src/path.rs b/src/path.rs
+index 82fc27b..a44959d 100644
+--- a/src/path.rs
++++ b/src/path.rs
+@@ -2,7 +2,7 @@
+ // SPDX-License-Identifier: Apache-2.0 OR MIT
+ 
+ use crate::{Error, Stream};
+-use alloc::vec::Vec;
++use alloc::collections::VecDeque;
+ 
+ /// Representation of a path segment.
+ ///
+@@ -722,7 +722,7 @@ pub struct SimplifyingPathParser<'a> {
+     prev_seg: PathSegment,
+     prev_simple_seg: Option<SimplePathSegment>,
+ 
+-    buffer: Vec<SimplePathSegment>,
++    buffer: VecDeque<SimplePathSegment>,
+ }
+ 
+ impl<'a> From<&'a str> for SimplifyingPathParser<'a> {
+@@ -742,7 +742,7 @@ impl<'a> From<&'a str> for SimplifyingPathParser<'a> {
+                 y: 0.0,
+             },
+             prev_simple_seg: None,
+-            buffer: Vec::new(),
++            buffer: VecDeque::new(),
+         }
+     }
+ }
+@@ -763,10 +763,21 @@ impl Iterator for SimplifyingPathParser<'_> {
+     type Item = Result<SimplePathSegment, Error>;
+ 
+     fn next(&mut self) -> Option<Self::Item> {
+-        if !self.buffer.is_empty() {
+-            return Some(Ok(self.buffer.remove(0)));
++        // A segment may add nothing: a second `ClosePath` in a row.
++        loop {
++            if let Some(segment) = self.buffer.pop_front() {
++                return Some(Ok(segment));
++            }
++            if let Err(e) = self.read()? {
++                return Some(Err(e));
++            }
+         }
++    }
++}
+ 
++impl SimplifyingPathParser<'_> {
++    /// Reads one segment into the buffer.
++    fn read(&mut self) -> Option<Result<(), Error>> {
+         let segment = match self.parser.next()? {
+             Ok(v) => v,
+             Err(e) => return Some(Err(e)),
+@@ -782,7 +793,7 @@ impl Iterator for SimplifyingPathParser<'_> {
+                         x: self.prev_mx,
+                         y: self.prev_my,
+                     };
+-                    self.buffer.push(new_seg);
++                    self.buffer.push_back(new_seg);
+                     self.prev_simple_seg = Some(new_seg);
+                 }
+             }
+@@ -802,7 +813,7 @@ impl Iterator for SimplifyingPathParser<'_> {
+                     }
+                 }
+ 
+-                self.buffer.push(SimplePathSegment::MoveTo { x, y });
++                self.buffer.push_back(SimplePathSegment::MoveTo { x, y });
+                 self.prev_seg = segment;
+             }
+             PathSegment::LineTo { abs, mut x, mut y } => {
+@@ -811,7 +822,7 @@ impl Iterator for SimplifyingPathParser<'_> {
+                     y += self.prev_y;
+                 }
+ 
+-                self.buffer.push(SimplePathSegment::LineTo { x, y });
++                self.buffer.push_back(SimplePathSegment::LineTo { x, y });
+                 self.prev_seg = segment;
+             }
+             PathSegment::HorizontalLineTo { abs, mut x } => {
+@@ -820,7 +831,7 @@ impl Iterator for SimplifyingPathParser<'_> {
+                 }
+ 
+                 self.buffer
+-                    .push(SimplePathSegment::LineTo { x, y: self.prev_y });
++                    .push_back(SimplePathSegment::LineTo { x, y: self.prev_y });
+                 self.prev_seg = segment;
+             }
+             PathSegment::VerticalLineTo { abs, mut y } => {
+@@ -829,7 +840,7 @@ impl Iterator for SimplifyingPathParser<'_> {
+                 }
+ 
+                 self.buffer
+-                    .push(SimplePathSegment::LineTo { x: self.prev_x, y });
++                    .push_back(SimplePathSegment::LineTo { x: self.prev_x, y });
+                 self.prev_seg = segment;
+             }
+             PathSegment::CurveTo {
+@@ -850,7 +861,7 @@ impl Iterator for SimplifyingPathParser<'_> {
+                     y += self.prev_y;
+                 }
+ 
+-                self.buffer.push(SimplePathSegment::CurveTo {
++                self.buffer.push_back(SimplePathSegment::CurveTo {
+                     x1,
+                     y1,
+                     x2,
+@@ -897,7 +908,7 @@ impl Iterator for SimplifyingPathParser<'_> {
+                     y += self.prev_y;
+                 }
+ 
+-                self.buffer.push(SimplePathSegment::CurveTo {
++                self.buffer.push_back(SimplePathSegment::CurveTo {
+                     x1,
+                     y1,
+                     x2,
+@@ -930,7 +941,7 @@ impl Iterator for SimplifyingPathParser<'_> {
+                 }
+ 
+                 self.buffer
+-                    .push(SimplePathSegment::Quadratic { x1, y1, x, y });
++                    .push_back(SimplePathSegment::Quadratic { x1, y1, x, y });
+ 
+                 // Remember as absolute.
+                 self.prev_seg = PathSegment::Quadratic {
+@@ -964,7 +975,7 @@ impl Iterator for SimplifyingPathParser<'_> {
+                 }
+ 
+                 self.buffer
+-                    .push(SimplePathSegment::Quadratic { x1, y1, x, y });
++                    .push_back(SimplePathSegment::Quadratic { x1, y1, x, y });
+ 
+                 // Remember as absolute.
+                 self.prev_seg = PathSegment::SmoothQuadratic { abs: true, x, y };
+@@ -996,7 +1007,7 @@ impl Iterator for SimplifyingPathParser<'_> {
+                 match kurbo::Arc::from_svg_arc(&svg_arc).filter(|arc| !too_many_curves(arc)) {
+                     Some(arc) => {
+                         arc.to_cubic_beziers(0.1, |p1, p2, p| {
+-                            self.buffer.push(SimplePathSegment::CurveTo {
++                            self.buffer.push_back(SimplePathSegment::CurveTo {
+                                 x1: p1.x,
+                                 y1: p1.y,
+                                 x2: p2.x,
+@@ -1007,7 +1018,7 @@ impl Iterator for SimplifyingPathParser<'_> {
+                         });
+                     }
+                     None => {
+-                        self.buffer.push(SimplePathSegment::LineTo { x, y });
++                        self.buffer.push_back(SimplePathSegment::LineTo { x, y });
+                     }
+                 }
+ 
+@@ -1018,7 +1029,7 @@ impl Iterator for SimplifyingPathParser<'_> {
+                     // Do not add sequential ClosePath segments.
+                     // Otherwise it will break markers rendering.
+                 } else {
+-                    self.buffer.push(SimplePathSegment::ClosePath);
++                    self.buffer.push_back(SimplePathSegment::ClosePath);
+                 }
+ 
+                 self.prev_seg = segment;
+@@ -1026,7 +1037,7 @@ impl Iterator for SimplifyingPathParser<'_> {
+         }
+ 
+         // Remember last position.
+-        if let Some(new_segment) = self.buffer.last() {
++        if let Some(new_segment) = self.buffer.back() {
+             self.prev_simple_seg = Some(*new_segment);
+ 
+             match *new_segment {
+@@ -1056,11 +1067,7 @@ impl Iterator for SimplifyingPathParser<'_> {
+             }
+         }
+ 
+-        if self.buffer.is_empty() {
+-            return self.next();
+-        }
+-
+-        Some(Ok(self.buffer.remove(0)))
++        Some(Ok(()))
+     }
+ }
+ 
+@@ -1245,3 +1252,28 @@ mod arc_tests {
+         assert!(count("M0 0A1000 1000 0 1 1 1 1") > 4);
+     }
+ }
++
++#[cfg(test)]
++mod simplifying_tests {
++    use super::*;
++
++    #[test]
++    fn close_paths_in_a_row_are_skipped_in_a_loop() {
++        let mut path = alloc::string::String::from("M10 20L30 40");
++        path.push_str(&"Z".repeat(1_000_000));
++        path.push_str("L5 6");
++        let segments: alloc::vec::Vec<_> = SimplifyingPathParser::from(path.as_str())
++            .map(Result::unwrap)
++            .collect();
++        assert_eq!(
++            segments,
++            [
++                SimplePathSegment::MoveTo { x: 10.0, y: 20.0 },
++                SimplePathSegment::LineTo { x: 30.0, y: 40.0 },
++                SimplePathSegment::ClosePath,
++                SimplePathSegment::MoveTo { x: 10.0, y: 20.0 },
++                SimplePathSegment::LineTo { x: 5.0, y: 6.0 },
++            ]
++        );
++    }
++}
