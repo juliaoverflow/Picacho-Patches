@@ -1,0 +1,194 @@
+Parsing takes time in proportion to the sheet, and its rules stay bounded
+
+diff --git a/src/lib.rs b/src/lib.rs
+index 620fb07..d57b492 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -230,6 +230,7 @@ impl<'a> StyleSheet<'a> {
+     /// Parses a style sheet from a text to the current style sheet.
+     pub fn parse_more(&mut self, text: &'a str) {
+         let mut s = Stream::from(text);
++        let mut copied: usize = self.rules.iter().map(|r| r.declarations.len()).sum();
+ 
+         if s.skip_spaces_and_comments().is_err() {
+             return;
+@@ -240,7 +241,7 @@ impl<'a> StyleSheet<'a> {
+                 break;
+             }
+ 
+-            let _ = consume_statement(&mut s, &mut self.rules);
++            let _ = consume_statement(&mut s, &mut self.rules, &mut copied);
+         }
+ 
+         if !s.at_end() {
+@@ -284,12 +285,20 @@ impl Default for StyleSheet<'_> {
+     }
+ }
+ 
+-fn consume_statement<'a>(s: &mut Stream<'a>, rules: &mut Vec<Rule<'a>>) -> Result<(), Error> {
++/// The most declarations the rules of a sheet hold together: each selector of a
++/// list gets a copy of them all.
++const MOST_DECLARATIONS: usize = 1 << 20;
++
++fn consume_statement<'a>(
++    s: &mut Stream<'a>,
++    rules: &mut Vec<Rule<'a>>,
++    copied: &mut usize,
++) -> Result<(), Error> {
+     if s.curr_byte() == Ok(b'@') {
+         s.advance(1);
+         consume_at_rule(s)
+     } else {
+-        consume_rule_set(s, rules)
++        consume_rule_set(s, rules, copied)
+     }
+ }
+ 
+@@ -308,7 +317,11 @@ fn consume_at_rule(s: &mut Stream<'_>) -> Result<(), Error> {
+     Ok(())
+ }
+ 
+-fn consume_rule_set<'a>(s: &mut Stream<'a>, rules: &mut Vec<Rule<'a>>) -> Result<(), Error> {
++fn consume_rule_set<'a>(
++    s: &mut Stream<'a>,
++    rules: &mut Vec<Rule<'a>>,
++    copied: &mut usize,
++) -> Result<(), Error> {
+     let start_rule_idx = rules.len();
+ 
+     while s.curr_byte()? == b',' || start_rule_idx == rules.len() {
+@@ -340,6 +353,13 @@ fn consume_rule_set<'a>(s: &mut Stream<'a>, rules: &mut Vec<Rule<'a>>) -> Result
+     s.try_consume_byte(b'{');
+ 
+     let declarations = consume_declarations(s)?;
++    let copies = (rules.len() - start_rule_idx).saturating_mul(declarations.len());
++    *copied = copied.saturating_add(copies);
++    if *copied > MOST_DECLARATIONS {
++        // Left without declarations, and so dropped.
++        s.try_consume_byte(b'}');
++        return Ok(());
++    }
+     for rule in rules.iter_mut().skip(start_rule_idx) {
+         rule.declarations = declarations.clone();
+     }
+@@ -510,9 +530,9 @@ fn consume_term(s: &mut Stream<'_>) -> Result<(), Error> {
+     match s.curr_byte()? {
+         b'#' => {
+             s.advance(1);
+-            match s.consume_ident() {
+-                Ok(_) => {}
+-                Err(_) => {
++            match s.try_ident() {
++                Some(_) => {}
++                None => {
+                     // Try consume as a hex color.
+                     while let Ok(c) = s.curr_byte() {
+                         match c {
+@@ -537,7 +557,7 @@ fn consume_term(s: &mut Stream<'_>) -> Result<(), Error> {
+                 s.advance(1);
+             } else {
+                 // Consume suffix if any.
+-                let _ = s.consume_ident();
++                let _ = s.try_ident();
+             }
+         }
+         b'\'' | b'"' => {
+@@ -547,7 +567,9 @@ fn consume_term(s: &mut Stream<'_>) -> Result<(), Error> {
+             s.advance(1);
+         }
+         _ => {
+-            let _ = s.consume_ident()?;
++            if s.try_ident().is_none() {
++                return Err(Error::UnexpectedEndOfStream);
++            }
+ 
+             // Consume function.
+             if s.curr_byte() == Ok(b'(') {
+diff --git a/src/selector.rs b/src/selector.rs
+index 66332c4..ace25cb 100644
+--- a/src/selector.rs
++++ b/src/selector.rs
+@@ -239,6 +239,8 @@ fn match_selector<E: Element>(selector: &SimpleSelector<'_>, element: &E) -> boo
+     true
+ }
+ 
++const MOST_COMPONENTS: usize = 64;
++
+ pub(crate) fn parse(text: &str) -> (Option<Selector<'_>>, usize) {
+     let mut components: Vec<Component<'_>> = Vec::new();
+     let mut combinator = Combinator::None;
+@@ -340,7 +342,8 @@ pub(crate) fn parse(text: &str) -> (Option<Selector<'_>>, usize) {
+         }
+     }
+ 
+-    if components.is_empty() {
++    // Matching goes one call deeper for each part.
++    if components.is_empty() || components.len() > MOST_COMPONENTS {
+         (None, tokenizer.stream.pos())
+     } else if components[0].combinator != Combinator::None {
+         debug_assert_eq!(
+diff --git a/src/stream.rs b/src/stream.rs
+index ce49901..1913968 100644
+--- a/src/stream.rs
++++ b/src/stream.rs
+@@ -5,6 +5,8 @@ use core::str;
+ 
+ use crate::{Error, TextPos};
+ 
++const MOST_COUNTED: usize = 4096;
++
+ trait CssCharExt {
+     fn is_name_start(&self) -> bool;
+     fn is_name_char(&self) -> bool;
+@@ -187,6 +189,16 @@ impl<'a> Stream<'a> {
+ 
+     pub fn consume_ident(&mut self) -> Result<&'a str, Error> {
+         let start = self.pos();
++        match self.try_ident() {
++            Some(name) => Ok(name),
++            None => Err(Error::InvalidIdent(self.gen_text_pos_from(start))),
++        }
++    }
++
++    /// `consume_ident` for a caller that goes on where there is none: no error,
++    /// and so no position, is made.
++    pub fn try_ident(&mut self) -> Option<&'a str> {
++        let start = self.pos();
+ 
+         if self.curr_byte() == Ok(b'-') {
+             self.advance(1);
+@@ -197,7 +209,7 @@ impl<'a> Stream<'a> {
+             if c.is_name_start() {
+                 self.advance(c.len_utf8());
+             } else {
+-                return Err(Error::InvalidIdent(self.gen_text_pos_from(start)));
++                return None;
+             }
+         }
+ 
+@@ -210,11 +222,10 @@ impl<'a> Stream<'a> {
+         }
+ 
+         if start == self.pos() {
+-            return Err(Error::InvalidIdent(self.gen_text_pos_from(start)));
++            return None;
+         }
+ 
+-        let name = self.slice_back(start);
+-        Ok(name)
++        Some(self.slice_back(start))
+     }
+ 
+     pub fn consume_string(&mut self) -> Result<&'a str, Error> {
+@@ -279,6 +290,11 @@ impl<'a> Stream<'a> {
+ 
+     #[inline(never)]
+     pub fn gen_text_pos(&self) -> TextPos {
++        // Counted from the start for each error: a text of many errors would
++        // take the square of its length. Far positions are given as 0:0.
++        if self.pos > MOST_COUNTED {
++            return TextPos::new(0, 0);
++        }
+         let row = Self::calc_curr_row(self.text, self.pos);
+         let col = Self::calc_curr_col(self.text, self.pos);
+         TextPos::new(row, col)
