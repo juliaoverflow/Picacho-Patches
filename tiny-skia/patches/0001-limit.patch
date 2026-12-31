@@ -1,0 +1,271 @@
+Filling can be held to a number of steps, and a span to its row
+
+diff --git a/src/lib.rs b/src/lib.rs
+index 6660881..a85d036 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -52,6 +52,8 @@ mod pipeline;
+ mod pixmap;
+ mod scan;
+ mod shaders;
++#[cfg(feature = "std")]
++pub mod steps;
+ mod wide;
+ 
+ mod painter; // Keep it under `pixmap` for a better order in the docs.
+diff --git a/src/scan/path.rs b/src/scan/path.rs
+index a52c7de..61e9b65 100644
+--- a/src/scan/path.rs
++++ b/src/scan/path.rs
+@@ -211,6 +211,9 @@ fn walk_edges(
+         -1
+     };
+ 
++    // Edges looked at and passed since the limit was last asked.
++    let mut steps = 0u64;
++
+     loop {
+         let mut w = 0i32;
+         let mut left = 0u32;
+@@ -220,7 +223,16 @@ fn walk_edges(
+         while edges[curr_idx].first_y <= curr_y as i32 {
+             debug_assert!(edges[curr_idx].last_y >= curr_y as i32);
+ 
+-            let x = fdot16::round_to_i32(edges[curr_idx].x) as u32; // TODO: check
++            steps += 1;
++            if steps >= STEPS_ASKED_AT {
++                if !take_steps(steps) {
++                    return;
++                }
++                steps = 0;
++            }
++
++            // Held to the row, whatever the coordinates.
++            let x = fdot16::round_to_i32(edges[curr_idx].x).clamp(0, right_clip as i32) as u32;
+ 
+             if (w & winding_mask) == 0 {
+                 // we're starting interval
+@@ -231,7 +243,7 @@ fn walk_edges(
+ 
+             if (w & winding_mask) == 0 {
+                 // we finished an interval
+-                if let Some(width) = LengthU32::new(x - left) {
++                if let Some(width) = LengthU32::new(x.saturating_sub(left)) {
+                     blitter.blit_h(left, curr_y, width);
+                 }
+             }
+@@ -251,7 +263,7 @@ fn walk_edges(
+ 
+                             if new_x < prev_x {
+                                 // ripple current edge backwards until it is x-sorted
+-                                backward_insert_edge_based_on_x(curr_idx, edges);
++                                steps += backward_insert_edge_based_on_x(curr_idx, edges);
+                             } else {
+                                 prev_x = new_x;
+                             }
+@@ -267,7 +279,7 @@ fn walk_edges(
+ 
+                             if new_x < prev_x {
+                                 // ripple current edge backwards until it is x-sorted
+-                                backward_insert_edge_based_on_x(curr_idx, edges);
++                                steps += backward_insert_edge_based_on_x(curr_idx, edges);
+                             } else {
+                                 prev_x = new_x;
+                             }
+@@ -283,7 +295,7 @@ fn walk_edges(
+ 
+                 if new_x < prev_x {
+                     // ripple current edge backwards until it is x-sorted
+-                    backward_insert_edge_based_on_x(curr_idx, edges);
++                    steps += backward_insert_edge_based_on_x(curr_idx, edges);
+                 } else {
+                     prev_x = new_x;
+                 }
+@@ -294,18 +306,22 @@ fn walk_edges(
+ 
+         if (w & winding_mask) != 0 {
+             // was our right-edge culled away?
+-            if let Some(width) = LengthU32::new(right_clip - left) {
++            if let Some(width) = LengthU32::new(right_clip.saturating_sub(left)) {
+                 blitter.blit_h(left, curr_y, width);
+             }
+         }
+ 
+         curr_y += 1;
+         if curr_y >= stop_y {
++            let _ = take_steps(steps);
+             break;
+         }
+ 
+         // now current edge points to the first edge with a Yint larger than curr_y
+-        insert_new_edges(curr_idx, curr_y as i32, edges);
++        if !take_steps(steps) || !insert_new_edges(curr_idx, curr_y as i32, edges) {
++            return;
++        }
++        steps = 0;
+     }
+ }
+ 
+@@ -317,10 +333,13 @@ fn remove_edge(curr_idx: usize, edges: &mut [Edge]) {
+     edges[next as usize].prev = Some(prev);
+ }
+ 
+-fn backward_insert_edge_based_on_x(curr_idx: usize, edges: &mut [Edge]) {
++/// Moves an edge back to its place, and returns how many edges it passed.
++fn backward_insert_edge_based_on_x(curr_idx: usize, edges: &mut [Edge]) -> u64 {
+     let x = edges[curr_idx].x;
+     let mut prev_idx = edges[curr_idx].prev.unwrap() as usize;
++    let mut passed = 0;
+     while prev_idx != 0 {
++        passed += 1;
+         if edges[prev_idx].x > x {
+             prev_idx = edges[prev_idx].prev.unwrap() as usize;
+         } else {
+@@ -333,6 +352,7 @@ fn backward_insert_edge_based_on_x(curr_idx: usize, edges: &mut [Edge]) {
+         remove_edge(curr_idx, edges);
+         insert_edge_after(curr_idx, prev_idx, edges);
+     }
++    passed
+ }
+ 
+ fn insert_edge_after(curr_idx: usize, after_idx: usize, edges: &mut [Edge]) {
+@@ -348,8 +368,14 @@ fn insert_edge_after(curr_idx: usize, after_idx: usize, edges: &mut [Edge]) {
+ // insertion, marching forwards from here. The implementation could have started from the left
+ // of the prior insertion, and search to the right, or with some additional caching, binary
+ // search the starting point. More work could be done to determine optimal new edge insertion.
+-fn backward_insert_start(mut prev_idx: usize, x: FDot16, edges: &mut [Edge]) -> usize {
++fn backward_insert_start(
++    mut prev_idx: usize,
++    x: FDot16,
++    edges: &mut [Edge],
++    steps: &mut u64,
++) -> usize {
+     while let Some(prev) = edges[prev_idx].prev {
++        *steps += 1;
+         prev_idx = prev as usize;
+         if edges[prev_idx].x <= x {
+             break;
+@@ -359,18 +385,21 @@ fn backward_insert_start(mut prev_idx: usize, x: FDot16, edges: &mut [Edge]) ->
+     prev_idx
+ }
+ 
+-fn insert_new_edges(mut new_idx: usize, curr_y: i32, edges: &mut [Edge]) {
++/// Puts the edges starting in row `curr_y` in order. `false` once the limit
++/// on steps is reached.
++fn insert_new_edges(mut new_idx: usize, curr_y: i32, edges: &mut [Edge]) -> bool {
+     if edges[new_idx].first_y != curr_y {
+-        return;
++        return true;
+     }
+ 
+     let prev_idx = edges[new_idx].prev.unwrap() as usize;
+     if edges[prev_idx].x <= edges[new_idx].x {
+-        return;
++        return true;
+     }
++    let mut steps = 0u64;
+ 
+     // find first x pos to insert
+-    let mut start_idx = backward_insert_start(prev_idx, edges[new_idx].x, edges);
++    let mut start_idx = backward_insert_start(prev_idx, edges[new_idx].x, edges, &mut steps);
+     // insert the lot, fixing up the links as we go
+     loop {
+         let next_idx = edges[new_idx].next.unwrap() as usize;
+@@ -387,6 +416,7 @@ fn insert_new_edges(mut new_idx: usize, curr_y: i32, edges: &mut [Edge]) {
+             }
+ 
+             start_idx = after_idx;
++            steps += 1;
+         }
+ 
+         if !keep_edge {
+@@ -400,5 +430,26 @@ fn insert_new_edges(mut new_idx: usize, curr_y: i32, edges: &mut [Edge]) {
+         if edges[new_idx].first_y != curr_y {
+             break;
+         }
++
++        if steps >= STEPS_ASKED_AT {
++            if !take_steps(steps) {
++                return false;
++            }
++            steps = 0;
++        }
++    }
++    take_steps(steps)
++}
++
++/// How many steps are counted before the limit is asked again.
++const STEPS_ASKED_AT: u64 = 1 << 16;
++
++fn take_steps(steps: u64) -> bool {
++    #[cfg(feature = "std")]
++    return crate::steps::take(steps);
++    #[cfg(not(feature = "std"))]
++    {
++        let _ = steps;
++        true
+     }
+ }
+diff --git a/src/scan/path_aa.rs b/src/scan/path_aa.rs
+index 174522f..24d5a94 100644
+--- a/src/scan/path_aa.rs
++++ b/src/scan/path_aa.rs
+@@ -243,10 +243,14 @@ impl Blitter for SuperBlitter<'_> {
+             self.base.curr_iy = iy;
+         }
+ 
++        // Held to the row, whatever the coordinates.
+         let start = x;
+-        let stop = x + width.get();
+-
+-        debug_assert!(stop > start);
++        let stop = x
++            .saturating_add(width.get())
++            .min(self.base.width.get() << SHIFT);
++        if stop <= start {
++            return;
++        }
+         // integer-pixel-aligned ends of blit, rounded out
+         let mut fb = start & MASK;
+         let mut fe = stop & MASK;
+diff --git b/src/steps.rs b/src/steps.rs
+new file mode 100644
+index 0000000..6008806
+--- /dev/null
++++ b/src/steps.rs
+@@ -0,0 +1,35 @@
++// SPDX-License-Identifier: BSD-3-Clause
++
++//! How far filling may walk on a thread.
++//!
++//! Filling goes down the rows with the edges that cross each one kept in order,
++//! and every edge that passes another has to be moved. What that takes depends
++//! on how the edges of a path cross, which only the rasterizer finds out, so a
++//! caller that draws paths it can't trust sets a limit here. One step is one
++//! edge looked at or passed. A fill that reaches the limit is left incomplete.
++
++use core::cell::Cell;
++
++std::thread_local! {
++    static LEFT: Cell<u64> = const { Cell::new(u64::MAX) };
++}
++
++/// Lets this thread's fills take `steps` more, and returns what was left of the
++/// limit before. Without a call there is no limit.
++pub fn set_limit(steps: u64) -> u64 {
++    LEFT.with(|left| left.replace(steps))
++}
++
++/// What is left of the limit.
++pub fn left() -> u64 {
++    LEFT.with(Cell::get)
++}
++
++/// Takes `steps` from the limit. `false` once there is none left.
++pub(crate) fn take(steps: u64) -> bool {
++    LEFT.with(|left| {
++        let now = left.get().saturating_sub(steps);
++        left.set(now);
++        now > 0
++    })
++}

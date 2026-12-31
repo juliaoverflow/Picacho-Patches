@@ -1,0 +1,30 @@
+# tiny-skia
+
+Upstream: [`tiny-skia`](https://crates.io/crates/tiny-skia) 0.12.0, from
+[linebender/tiny-skia](https://github.com/linebender/tiny-skia).
+License: BSD-3-Clause (`LICENSE`). Copyright belongs to Google Inc. and Yevhenii
+Reizner.
+
+`crate/` is the crates.io release with `patches/` applied in order. resvg draws
+with it.
+
+## Patches
+
+### 0001 A limit on filling, and spans held to their row
+
+- What filling a path takes depends on how its edges cross, which only the
+  rasterizer finds out. `steps::set_limit` lets a caller bound how many edges
+  this thread's fills may look at and pass; a fill that reaches it is left
+  incomplete. resvg's 0002 charges what was used to usvg's budget. Without a
+  limit nothing changes.
+- A span is held to the row it is drawn in, whatever the coordinates.
+
+Remove when tiny-skia does both.
+
+## Upgrading
+
+```sh
+scripts/vendor.sh rebuild tiny-skia <version>
+```
+
+Then update the version above and in Picacho's `Cargo.toml`.
