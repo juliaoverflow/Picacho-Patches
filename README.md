@@ -32,6 +32,7 @@ patched here.
 | [imap-next](imap-next) 0.3.4 | Commands encoded by the caller; a literal refused with NO ends its command; each response's bytes as received |
 | [imap-types](imap-types) 2.0.0-alpha.8 | The types for imap-codec's patches: Gmail FETCH items, object ids, PREVIEW, SAVEDATE, ANNOTATION, STATUS APPENDLIMIT, BINARY's origin |
 | [mail-auth](mail-auth) 0.17.5 | Authentication-Results entries for methods the crate doesn't build (Picacho Server's `bimi`), also in ARC seals |
+| [markdown](markdown) 1.0.0 | Parsing takes time in proportion to a paragraph's lines, not to their square |
 | [native-tls](native-tls) 0.2.18 | The negotiated TLS version and cipher suite (`negotiated_protocol`, `negotiated_cipher`); the peer's certificate chain; Encrypted ClientHello with OpenSSL 4 (RFC 9849); the tls-exporter channel binding (RFC 9266) |
 | [outlook-pst](outlook-pst) 1.2.0 | Limits on what reading a PST file takes, so that hostile ones end in an error; GUID lists, stale heap free counts and messages without sub-nodes read |
 | [parley](parley) 0.14.0 | A line holding a very long grapheme is no longer walked once for each of its clusters |
