@@ -93,6 +93,14 @@ product. The runs that end before a segment are now left behind.
 
 Remove when GPUI's own renderer does the same.
 
+### 0007 Colour faces by skrifa
+
+`has_color_glyphs` reads a face's `COLR`, `CBDT` and `sbix` tables with skrifa,
+not `ttf-parser`, which is unmaintained.
+
+Remove when upstream no longer asks `ttf-parser` (4d53756b dropped the
+question).
+
 ## Upgrading
 
 ```sh

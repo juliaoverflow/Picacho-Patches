@@ -125,8 +125,8 @@ features = [
 [dependencies.swash]
 version = "0.2.6"
 
-[dependencies.ttf-parser]
-version = "0.25"
+[dependencies.skrifa]
+version = "0.50"
 
 [dependencies.unicode-bidi]
 version = "0.3.18"
