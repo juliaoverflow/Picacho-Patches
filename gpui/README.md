@@ -252,3 +252,37 @@ those before it, as browsers do, instead of asking for the next one: a
 decoder may give the same error without end.
 
 Remove when upstream does both.
+
+### 0012 SVG fallback by skrifa
+
+Which faces have a character is asked of skrifa, not `ttf-parser`, which is
+unmaintained. Upstream 892ab5540, the part in `src/svg_renderer.rs`.
+
+Remove at the release after 0.3.0.
+
+### 0013 usvg and resvg 0.51
+
+`usvg` 0.51 asks a `FontResolver` for a face and then for its bytes, so the
+font database is no longer changed after it is read, and the bytes are kept by
+file. skrifa 0.50. Upstream f797b64ac, the part in `src/svg_renderer.rs`
+(without its test of format 13 character maps and that test's font).
+
+Upstream's later work on SVG fonts (e537e1873, 9c5131f48) takes them from the
+platform's text system, with another `SvgRenderer::new`; it isn't here.
+
+Remove at the release after 0.3.0.
+
+### 0014 SVGs are held to a budget and read no files
+
+An SVG may be a stranger's: a `data:` picture in HTML, drawn through `img()`.
+What reading and drawing it takes needn't be in proportion to its size.
+`SvgRenderer` enters a budget for each (`usvg::budget`: `usvg` 0001 and
+`resvg` 0001 of this repository, which this crate now needs), on a thread with
+the stack the deepest tree taken needs; a picture refused is an error, not a
+part of one. It also no longer reads the file an `<image href>` names, which
+usvg's default does for any path; `data:` URLs are read as before. e537e1873
+does that for SVGs from memory too.
+
+Picacho's `gpui_svg_tests.rs` checks this.
+
+Remove when upstream bounds what one SVG takes (the file part: with e537e1873).

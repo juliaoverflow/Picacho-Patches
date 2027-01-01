@@ -1,0 +1,112 @@
+Reading and drawing an SVG are held to a budget (needs the usvg and resvg patches here), and one from memory reads no files
+
+diff --git a/src/svg_renderer.rs b/src/svg_renderer.rs
+index 1ecec69..7a58a61 100644
+--- a/src/svg_renderer.rs
++++ b/src/svg_renderer.rs
+@@ -161,14 +161,23 @@ impl SvgRenderer {
+         })
+     }
+ 
+-    /// Parses SVG data into a [`ParsedSvg`] that can be rasterized at any scale.
+-    pub fn parse_svg(&self, bytes: &[u8]) -> Result<ParsedSvg, usvg::Error> {
++    fn tree(&self, bytes: &[u8]) -> Result<usvg::Tree, usvg::Error> {
+         let resolvers = usvg::Resolvers {
+             font: &SvgFonts(self),
+-            ..Default::default()
++            // An SVG from memory names no files: usvg's default reads any
++            // path an `<image>` gives.
++            image_href: usvg::ImageHrefResolver {
++                resolve_string: Box::new(|_, _, _| None),
++                ..Default::default()
++            },
+         };
+         static OPTIONS: LazyLock<usvg::Options> = LazyLock::new(usvg::Options::default);
+-        usvg::Tree::from_data(bytes, &OPTIONS, &resolvers).map(ParsedSvg)
++        usvg::Tree::from_data(bytes, &OPTIONS, &resolvers)
++    }
++
++    /// Parses SVG data into a [`ParsedSvg`] that can be rasterized at any scale.
++    pub fn parse_svg(&self, bytes: &[u8]) -> Result<ParsedSvg, usvg::Error> {
++        bounded(|| self.tree(bytes)).map(ParsedSvg)
+     }
+ 
+     /// Returns the advance of `text` drawn by this renderer as a single line of SVG `<text>`.
+@@ -208,7 +217,7 @@ impl SvgRenderer {
+                 SMOOTH_SVG_SCALE_FACTOR,
+             ),
+         };
+-        let pixmap = rasterize_tree(&svg.0, size)?;
++        let pixmap = bounded(|| rasterize_tree(&svg.0, size))?;
+         let mut buffer =
+             image::ImageBuffer::from_raw(pixmap.width(), pixmap.height(), pixmap.take()).unwrap();
+ 
+@@ -265,11 +274,66 @@ impl SvgRenderer {
+     }
+ 
+     fn render_pixmap(&self, bytes: &[u8], size: SvgSize) -> Result<Pixmap, usvg::Error> {
+-        let ParsedSvg(tree) = self.parse_svg(bytes)?;
+-        rasterize_tree(&tree, size)
++        bounded(|| rasterize_tree(&self.tree(bytes)?, size))
++    }
++}
++
++/// The deepest nesting taken; honest files stay under 100.
++const MAX_DEPTH: u32 = 128;
++/// The stack that depth needs in usvg and resvg, with room to spare: a
++/// caller's thread may have 512 KiB.
++#[cfg(not(target_family = "wasm"))]
++const STACK_SIZE: usize = 16 << 20;
++
++/// What reading and drawing one SVG may take. It may be a stranger's, and what
++/// it takes needn't be in proportion to its size. A phone's system ends an app
++/// for memory well before a computer's would.
++fn limits() -> usvg::budget::Limits {
++    let phone = if cfg!(any(target_os = "android", target_os = "ios")) {
++        2
++    } else {
++        1
++    };
++    usvg::budget::Limits {
++        // Units of some hundred bytes or 100 ns each.
++        work: if phone == 2 { 8_000_000 } else { 12_000_000 },
++        pictures: 200_000_000 / phone,
++        pixels: 1_500_000_000 / phone,
++        held: 96_000_000 / phone,
++        depth: MAX_DEPTH,
+     }
+ }
+ 
++/// Runs `f` within a budget of [`limits`], which the patched usvg and resvg
++/// charge on the thread that entered it, on a stack deep enough for
++/// [`MAX_DEPTH`]. Spent, what `f` made is incomplete and so an error.
++fn bounded<T: Send>(
++    f: impl FnOnce() -> Result<T, usvg::Error> + Send,
++) -> Result<T, usvg::Error> {
++    let run = || {
++        let budget = usvg::budget::Budget::new(limits());
++        let _entered = budget.enter();
++        let made = f();
++        if budget.exceeded() {
++            Err(usvg::Error::BudgetExceeded)
++        } else {
++            made
++        }
++    };
++    #[cfg(target_family = "wasm")]
++    return run();
++    #[cfg(not(target_family = "wasm"))]
++    std::thread::scope(|scope| {
++        std::thread::Builder::new()
++            .name("gpui-svg".into())
++            .stack_size(STACK_SIZE)
++            .spawn_scoped(scope, run)
++            .map_err(|_| usvg::Error::BudgetExceeded)?
++            .join()
++            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
++    })
++}
++
+ fn rasterize_tree(tree: &usvg::Tree, size: SvgSize) -> Result<Pixmap, usvg::Error> {
+     // Cap the size of the rendered pixmap to avoid texture allocation panics
+     // Related issue: #56466

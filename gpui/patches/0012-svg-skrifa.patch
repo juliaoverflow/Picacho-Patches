@@ -1,0 +1,71 @@
+SVG fallback asks skrifa what a face has, not ttf-parser (upstream 892ab5540, its svg_renderer.rs)
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 13b6a50..124f710 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -540,8 +540,10 @@ version = "2.0.12"
+ [dependencies.tiny-skia-path]
+ version = "0.12"
+ 
+-[dependencies.ttf-parser]
+-version = "0.25"
++[dependencies.skrifa]
++version = "0.44"
++features = ["std"]
++default-features = false
+ 
+ [dependencies.unicode-bidi]
+ version = "0.3.18"
+diff --git a/src/svg_renderer.rs b/src/svg_renderer.rs
+index 7d81445..5cb1878 100644
+--- a/src/svg_renderer.rs
++++ b/src/svg_renderer.rs
+@@ -6,6 +6,7 @@ use gpui_util::collections::FxHashMap;
+ use image::Frame;
+ use parking_lot::Mutex;
+ use resvg::tiny_skia::Pixmap;
++use skrifa::{FontRef, MetadataProvider};
+ use smallvec::SmallVec;
+ use std::{
+     hash::Hash,
+@@ -43,10 +44,13 @@ fn is_emoji_presentation(c: char) -> bool {
+ }
+ 
+ fn font_has_char(db: &usvg::fontdb::Database, id: usvg::fontdb::ID, ch: char) -> bool {
++    // TODO: Upgrade Skrifa with usvg to 0.50 or later for format 13 cmap support.
++    // Until then, match usvg's fallback lookup. See `Charmap` in gpui_renderer_wgpu's
++    // cosmic_text_system.rs for why the text backend handles format 13 separately.
+     db.with_face_data(id, |font_data, face_index| {
+-        ttf_parser::Face::parse(font_data, face_index)
++        FontRef::from_index(font_data, face_index)
+             .ok()
+-            .and_then(|face| face.glyph_index(ch))
++            .and_then(|face| face.charmap().map(ch))
+             .is_some()
+     })
+     .unwrap_or(false)
+@@ -801,6 +805,23 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn fallback_rejects_invalid_face_data() {
++        let mut db = db_with_bundled_fonts();
++        let mut face = db.faces().next().unwrap().clone();
++        assert!(font_has_char(&db, face.id, 'A'));
++
++        // Both bundled fonts are standalone, so only face zero exists.
++        face.index = 1;
++        let invalid_index = db.push_face_info(face.clone());
++        assert!(!font_has_char(&db, invalid_index, 'A'));
++
++        face.index = 0;
++        face.source = usvg::fontdb::Source::Binary(Arc::new(vec![0; 4]));
++        let truncated = db.push_face_info(face);
++        assert!(!font_has_char(&db, truncated, 'A'));
++    }
++
+     #[test]
+     fn test_select_emoji_font_skips_family_without_glyph() {
+         let db = db_with_bundled_fonts();
