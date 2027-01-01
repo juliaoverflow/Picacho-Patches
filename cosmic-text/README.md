@@ -92,3 +92,10 @@ letters they are of.
 `cargo test -q --test missing_characters`.
 
 Not yet offered upstream.
+
+### 0007 fontdb 0.24
+
+`fontdb` 0.24 carries its own copy of `ttf-parser`, so that the unmaintained
+crate leaves the lock file, and is the version `usvg` 0.51 uses.
+
+Remove when cosmic-text takes `fontdb` 0.24.

@@ -1,0 +1,15 @@
+fontdb 0.24, which carries its own copy of ttf-parser
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 3eddcdf..4963bd2 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -135,7 +135,7 @@ version = "0.2.0"
+ optional = true
+ 
+ [dependencies.fontdb]
+-version = "0.23"
++version = "0.24"
+ default-features = false
+ 
+ [dependencies.harfrust]
