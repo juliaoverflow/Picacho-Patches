@@ -1,0 +1,101 @@
+ashpd 0.14, which is on zbus 6, as GPUI's main has it.
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 58286d2..0da7715 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -89,7 +89,7 @@ version = "1"
+ optional = true
+ 
+ [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies.ashpd]
+-version = "0.13"
++version = "0.14"
+ features = [
+     "async-io",
+     "inhibit",
+diff --git a/src/linux/platform.rs b/src/linux/platform.rs
+index f5d8bcc..a29a4d6 100644
+--- a/src/linux/platform.rs
++++ b/src/linux/platform.rs
+@@ -14,12 +14,9 @@ use std::{io::Read as _, os::fd::AsRawFd};
+ use anyhow::ensure;
+ use anyhow::{Context as _, anyhow};
+ #[cfg(any(feature = "wayland", feature = "x11"))]
+-use ashpd::{
+-    desktop::{
+-        Request,
+-        inhibit::{InhibitFlags, InhibitOptions, InhibitProxy},
+-    },
+-    enumflags2::BitFlags,
++use ashpd::desktop::{
++    Request,
++    inhibit::{InhibitFlags, InhibitOptions, InhibitProxy},
+ };
+ use calloop::{EventLoop, LoopHandle, LoopSignal, channel::Sender};
+ use futures::channel::oneshot;
+@@ -1720,7 +1717,7 @@ async fn inhibit_idle_sleep(reason: String, executor: BackgroundExecutor) -> Res
+     let request = proxy
+         .inhibit(
+             None,
+-            BitFlags::from(InhibitFlags::Suspend),
++            InhibitFlags::SUSPEND,
+             InhibitOptions::default().set_reason(reason.as_str()),
+         )
+         .await
+diff --git a/src/linux/power.rs b/src/linux/power.rs
+index 2f0fa22..6536e4c 100644
+--- a/src/linux/power.rs
++++ b/src/linux/power.rs
+@@ -35,15 +35,15 @@ pub(super) async fn monitor_power_mode(
+     let mut changes = Vec::new();
+     for (service, path) in POWER_PROFILES_SERVICES {
+         let proxy = Builder::<Proxy<'_>>::new(connection)
+-            .destination(service)?
+-            .path(path)?
+-            .interface(service)?
++            .destination(service)
++            .path(path)
++            .interface(service)
+             .cache_properties(CacheProperties::No)
+             .build()
+             .await?;
+         let properties = PropertiesProxy::builder(connection)
+-            .destination(service)?
+-            .path(path)?
++            .destination(service)
++            .path(path)
+             .build()
+             .await?;
+         changes.push(
+@@ -183,18 +183,18 @@ mod tests {
+         let (_bus, address) = TestBus::start()?;
+         let modern_profile = Arc::new(parking_lot::Mutex::new("balanced".to_owned()));
+         let legacy_profile = Arc::new(parking_lot::Mutex::new("balanced".to_owned()));
+-        let server = ashpd::zbus::connection::Builder::address(address.as_str())?
++        let server = ashpd::zbus::connection::Builder::address(address.as_str())
+             .serve_at(
+                 POWER_PROFILES_SERVICES[0].1,
+                 ModernProfiles(modern_profile.clone()),
+-            )?
++            )
+             .serve_at(
+                 POWER_PROFILES_SERVICES[1].1,
+                 LegacyProfiles(legacy_profile.clone()),
+-            )?
++            )
+             .build()
+             .await?;
+-        let connection = ashpd::zbus::connection::Builder::address(address.as_str())?
++        let connection = ashpd::zbus::connection::Builder::address(address.as_str())
+             .build()
+             .await?;
+         let (sender, mut receiver) = mpsc::unbounded();
+@@ -233,7 +233,7 @@ mod tests {
+                             service,
+                             gpui_util::collections::FxHashMap::from_iter([(
+                                 "ActiveProfile",
+-                                ashpd::zbus::zvariant::Value::from(profile),
++                                ashpd::zbus::Variant::from(profile),
+                             )]),
+                             Vec::<&str>::new(),
+                         ),

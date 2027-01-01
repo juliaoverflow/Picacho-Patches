@@ -25,6 +25,7 @@ patched here.
 | [gpui-base](gpui-base) 1.1.0 | Arrow keys follow the text's direction; monospace defaults on iOS and Android; rows out of view aren't measured; link targets only near what shows, the focused link and the text's ends (all for a screen reader), and Tab scrolls to them; HTML read by html5ever 0.40 |
 | [gpui-component](gpui-component) 1.1.0 | Window resize edges over the content; inputs in right-to-left windows; `resvg` 0.51 |
 | [gpui_renderer_wgpu](gpui_renderer_wgpu) 0.3.0 | Backdrop blur in the wgpu renderer; shaped words kept, to a bound; Vulkan alone where it has a graphics card; a line of many paragraphs shaped in proportion to its font runs; colour faces told without `ttf-parser` |
+| [gpui_platform_linux](gpui_platform_linux) 0.3.0 | Desktop portals through `ashpd` 0.14, on zbus 6 |
 | [gpui_platform_windows](gpui_platform_windows) 0.3.0 | Right-to-left paragraphs laid out from the right |
 | [gpui-mobile](gpui-mobile) `a6d4262` | Password keyboard; iOS strings; iOS multiple windows (iPad scenes); iOS launch window; Android's text system says when fonts are read |
 | [hayro](hayro) 0.10.0 | Soft mask, glyph and outline caches kept to a number of entries (soft masks also to 64 MiB); a page can be held to a budget or given up on |
