@@ -19,6 +19,10 @@ const MOMENTUM_GAP: Duration = Duration::from_millis(250);
 const POINTER_SLOP: f64 = 10.;
 /// Less room than this is none: layouts are rounded.
 const LEAST_ROOM: Pixels = px(0.5);
+/// A movement this long and this much steeper across an area's own axis is
+/// meant that way, as in [`crate::OngoingScroll`].
+const TURN_LEAST: Pixels = px(6.);
+const TURN_RATIO: f32 = 1.9;
 
 /// Tells a scroll area from others, the same in every frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +61,12 @@ pub struct ScrollRoom {
 }
 
 impl ScrollRoom {
+    fn along(&self, axis: Axis) -> Option<(Pixels, Pixels)> {
+        match axis {
+            Axis::Vertical => self.vertical,
+            Axis::Horizontal => self.horizontal,
+        }
+    }
     fn overflows(room: Option<(Pixels, Pixels)>) -> bool {
         room.is_some_and(|(before, after)| before + after > LEAST_ROOM)
     }
@@ -81,6 +91,8 @@ struct Held {
     at: Instant,
     position: Point<Pixels>,
     axis: Axis,
+    /// It goes along the other axis too.
+    both: bool,
     source: ScrollSource,
 }
 
@@ -107,6 +119,13 @@ impl ScrollTurn {
         } else if matches!(event.delta, ScrollDelta::Lines(_)) {
             // A wheel, not the trackpad that was here before.
             self.finger = None;
+        } else if self.held.is_none()
+            && event.touch_phase == TouchPhase::Moved
+            && event.delta.pixel_delta(px(1.)) == Point::default()
+        {
+            // macOS: fingers that rested and lifted without moving. What
+            // comes next may be a mouse that tells of no phases.
+            self.finger = None;
         }
     }
 
@@ -120,11 +139,18 @@ impl ScrollTurn {
                 }
             }
             Some(area) => {
+                let axis = axis(event.delta.pixel_delta(px(20.)));
+                let both = self
+                    .offered
+                    .iter()
+                    .find(|(offered, _)| *offered == area)
+                    .is_none_or(|(_, room)| ScrollRoom::overflows(room.along(across(axis))));
                 self.held = Some(Held {
                     area,
                     at: now,
                     position: event.position,
-                    axis: axis(event.delta.pixel_delta(px(20.))),
+                    axis,
+                    both,
                     source: event.source,
                 });
             }
@@ -172,7 +198,26 @@ impl ScrollTurn {
                         && (precise || delta == Point::default() || held.axis == axis(delta))
                 }
             };
-        goes_on.then_some(held.area)
+        (goes_on && !self.turned(held, delta)).then_some(held.area)
+    }
+
+    /// Whether a trackpad moves decidedly across the axis of an area that
+    /// only goes along it, where another one goes that way: a first jitter,
+    /// or another swipe, as some platforms tell of no gesture's start.
+    fn turned(&self, held: &Held, delta: Point<Pixels>) -> bool {
+        let new = across(held.axis);
+        let (along, aside) = match held.axis {
+            Axis::Vertical => (delta.y.abs(), delta.x.abs()),
+            Axis::Horizontal => (delta.x.abs(), delta.y.abs()),
+        };
+        held.source == ScrollSource::Pointer
+            && !held.both
+            && aside >= TURN_LEAST
+            && aside >= along * TURN_RATIO
+            && self
+                .offered
+                .iter()
+                .any(|(_, room)| ScrollRoom::overflows(room.along(new)))
     }
 
     /// The area `event` goes to, of those offered so far.
@@ -188,13 +233,10 @@ impl ScrollTurn {
     }
 
     fn innermost(&self, axis: Axis, delta: Point<Pixels>) -> Option<ScrollAreaId> {
-        let along = |room: &ScrollRoom| match axis {
-            Axis::Vertical => room.vertical,
-            Axis::Horizontal => room.horizontal,
-        };
-        let moved = match axis {
-            Axis::Vertical => delta.y,
-            Axis::Horizontal => delta.x,
+        let along = |room: &ScrollRoom| room.along(axis);
+        let (moved, aside) = match axis {
+            Axis::Vertical => (delta.y, delta.x),
+            Axis::Horizontal => (delta.x, delta.y),
         };
         let inner = || self.offered.iter().rev();
         if let Some((area, _)) = inner().find(|(_, room)| ScrollRoom::toward(along(room), moved)) {
@@ -205,15 +247,20 @@ impl ScrollTurn {
         if inner().any(|(_, room)| ScrollRoom::overflows(along(room))) {
             return None;
         }
+        // It moves by what the scroll has on its own axis, if anything.
+        let moved = if aside == px(0.) { moved } else { aside };
         inner()
             .find(|(_, room)| {
-                let (this, other) = match axis {
-                    Axis::Vertical => (room.vertical, room.horizontal),
-                    Axis::Horizontal => (room.horizontal, room.vertical),
-                };
-                this.is_none() && ScrollRoom::toward(other, moved)
+                room.along(axis).is_none() && ScrollRoom::toward(room.along(across(axis)), moved)
             })
             .map(|(area, _)| *area)
+    }
+}
+
+fn across(axis: Axis) -> Axis {
+    match axis {
+        Axis::Vertical => Axis::Horizontal,
+        Axis::Horizontal => Axis::Vertical,
     }
 }
 

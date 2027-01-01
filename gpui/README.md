@@ -322,3 +322,15 @@ scrolls something itself: `scroll_area`, `scroll_held`, `take_scroll_gesture`,
 `gpui-base` 0006 needs this. Picacho's `scroll_rule_tests.rs` checks both.
 
 Remove when upstream gives a gesture to one area.
+
+### 0017 A scroll across its area is let go
+
+With 0016 a precise scroll stayed with its area whichever way it went: a swipe
+down over a wide table, begun a little sideways, scrolled nothing. A pointer's
+gesture is let go when it moves decidedly across its area's axis (the numbers
+of GPUI's own `OngoingScroll`), the area doesn't go that way and another under
+the pointer does. Fingers that rest on a Mac's trackpad and lift no longer hold
+what a mouse scrolls next, and a slanted start looks for room along the axis
+the area will move.
+
+Remove with 0016.
