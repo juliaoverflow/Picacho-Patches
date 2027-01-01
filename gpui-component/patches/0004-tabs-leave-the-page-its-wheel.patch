@@ -1,0 +1,46 @@
+gpui 0016 gives a vertical wheel over tabs to the page that scrolls around them; the test says so.
+
+diff --git a/src/tab/tab_bar.rs b/src/tab/tab_bar.rs
+index f50ef50..0149112 100644
+--- a/src/tab/tab_bar.rs
++++ b/src/tab/tab_bar.rs
+@@ -2268,7 +2268,7 @@ mod tests {
+     }
+ 
+     #[gpui::test]
+-    fn vertical_mouse_wheel_uses_tabs_before_scrolling_ancestors(cx: &mut TestAppContext) {
++    fn vertical_mouse_wheel_over_tabs_in_a_page_scrolls_the_page(cx: &mut TestAppContext) {
+         cx.update(crate::theme::init);
+         for parent_kind in 0..3 {
+             for (tabs, at_end) in [(6, false), (6, true), (1, false)] {
+@@ -2309,22 +2309,15 @@ mod tests {
+                     gpui::TouchPhase::Moved,
+                 );
+                 let first_after = cx.debug_bounds("wheel-tab-0").unwrap();
+-                if tabs > 1 && !at_end {
+-                    assert!(scroll_handle.offset().x < before_x);
+-                    assert!(first_after.left() < first_before.left());
+-                    assert_eq!(parent.offset().unwrap_or_default(), (0, px(0.)));
+-                    assert_eq!(first_after.top(), first_before.top());
+-                } else {
+-                    assert_eq!(scroll_handle.offset().x, before_x);
+-                    if let Some(offset) = parent.offset() {
+-                        assert_ne!(
+-                            offset,
+-                            (0, px(0.)),
+-                            "parent {parent_kind}, tabs {tabs}, at_end {at_end}, before_x {before_x:?}, first_before {first_before:?}, after {first_after:?}"
+-                        );
+-                    }
+-                    assert!(first_after.top() < first_before.top());
++                assert_eq!(scroll_handle.offset().x, before_x);
++                if let Some(offset) = parent.offset() {
++                    assert_ne!(
++                        offset,
++                        (0, px(0.)),
++                        "parent {parent_kind}, tabs {tabs}, at_end {at_end}, before_x {before_x:?}, first_before {first_before:?}, after {first_after:?}"
++                    );
+                 }
++                assert!(first_after.top() < first_before.top());
+             }
+         }
+     }

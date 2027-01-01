@@ -40,6 +40,13 @@ The Windows native menu's icons are drawn with the `resvg` that `gpui` 0013 uses
 
 Remove when gpui-component takes `resvg` 0.51.
 
+### 0004 Tabs leave the page its wheel
+
+A test only: with `gpui` 0016 and `gpui-base` 0006, a vertical wheel over tabs
+in a page that scrolls is the page's.
+
+Remove with `gpui` 0016.
+
 ## Upgrading
 
 ```sh
