@@ -1,0 +1,87 @@
+A stranger's SVG could look through every installed font for each character
+no font has, and read a font anew for each picture inside it, outside the
+budget of 0014. Both are charged now, and the search is usvg's own.
+
+diff --git a/src/svg_renderer.rs b/src/svg_renderer.rs
+index 7a58a61..ad596ee 100644
+--- a/src/svg_renderer.rs
++++ b/src/svg_renderer.rs
+@@ -376,7 +376,10 @@ fn rasterize_tree(tree: &usvg::Tree, size: SvgSize) -> Result<Pixmap, usvg::Erro
+ const MAX_OWNED_FONT_BYTES: u64 = 64 * 1024 * 1024;
+ 
+ struct FontDatabase {
+-    database: fontdb::Database,
++    database: Arc<fontdb::Database>,
++    // usvg's own, for the same faces under the same keys: it reads each face's
++    // characters once and charges the budget for the search.
++    fallbacks: usvg::FontdbResolver,
+     // The database is immutable after initialization, so face indices are stable keys.
+     ids: Vec<fontdb::ID>,
+     files: Mutex<FontFiles>,
+@@ -390,7 +393,10 @@ struct FontFiles {
+ 
+ impl FontDatabase {
+     fn new(database: fontdb::Database) -> Self {
++        let database = Arc::new(database);
++        let faces = database.clone();
+         Self {
++            fallbacks: usvg::FontdbResolver::new(move || faces),
+             ids: database.faces().map(|face| face.id).collect(),
+             database,
+             files: Mutex::new(FontFiles {
+@@ -444,11 +450,11 @@ impl FontResolver for SvgFonts<'_> {
+         fonts.key(id)
+     }
+ 
+-    fn select_fallback(&self, ch: char, _: &usvg::Font, used: &[FontKey]) -> Option<FontKey> {
++    fn select_fallback(&self, ch: char, font: &usvg::Font, used: &[FontKey]) -> Option<FontKey> {
+         let fonts = self.0.fonts();
+         let db = &fonts.database;
+-        cached_fallback_face(fonts, ch, used, |excluded| {
+-            let excluded = excluded
++        cached_fallback_face(fonts, ch, used, |excluded_keys| {
++            let excluded = excluded_keys
+                 .iter()
+                 .map(|&key| fonts.id(key))
+                 .collect::<Option<SmallVec<[_; 4]>>>()?;
+@@ -457,17 +463,7 @@ impl FontResolver for SvgFonts<'_> {
+             {
+                 return fonts.key(id);
+             }
+-            // Match usvg's FontdbResolver: retain at least one style attribute.
+-            let base = db.face(*excluded.first()?)?;
+-            db.faces()
+-                .find(|face| {
+-                    !excluded.contains(&face.id)
+-                        && (face.style == base.style
+-                            || face.weight == base.weight
+-                            || face.stretch == base.stretch)
+-                        && font_has_char(db, face.id, ch)
+-                })
+-                .and_then(|face| fonts.key(face.id))
++            fonts.fallbacks.select_fallback(ch, font, excluded_keys)
+         })
+     }
+ 
+@@ -485,6 +481,11 @@ impl FontResolver for SvgFonts<'_> {
+                         index,
+                     });
+                 }
++                // Past the 64 MiB kept, each picture inside reads its own copy.
++                let size = std::fs::metadata(&path).ok()?.len();
++                if !usvg::budget::work(size / 64) {
++                    return None;
++                }
+                 let data = Arc::new(std::fs::read(&path).ok()?);
+                 let size = data.len() as u64;
+                 if size <= files.remaining_owned_bytes {
+@@ -516,7 +517,8 @@ fn cached_fallback_face(
+         None => {
+             let face = select(&fonts[..1]);
+             let mut fallback_faces = fontdb.fallback_faces.lock();
+-            if fallback_faces.len() < MAX_CACHED_FALLBACK_FACES {
++            // A search the budget ended says nothing of the fonts.
++            if !usvg::budget::exceeded() && fallback_faces.len() < MAX_CACHED_FALLBACK_FACES {
+                 fallback_faces.insert(key, face);
+             }
+             face

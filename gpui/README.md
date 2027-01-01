@@ -286,3 +286,13 @@ does that for SVGs from memory too.
 Picacho's `gpui_svg_tests.rs` checks this.
 
 Remove when upstream bounds what one SVG takes (the file part: with e537e1873).
+
+### 0015 Fonts for an SVG's text are charged to its budget
+
+GPUI brings a font resolver of its own, which 0014 left uncharged: a small SVG
+could look through every installed font for each character no font has, and
+read a font anew for each picture inside it. Both count towards the budget now.
+The search for a font that has a character is usvg's own, which reads each
+face's characters once; one that the budget ended isn't remembered.
+
+Remove with 0014.
