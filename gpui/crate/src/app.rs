@@ -996,6 +996,7 @@ pub struct App {
     pub(crate) keystroke_interceptors: SingleSubscriberSet<KeystrokeObserver>,
     pub(crate) keyboard_layout_observers: SingleSubscriberSet<Handler>,
     pub(crate) text_scale_factor_observers: SingleSubscriberSet<Handler>,
+    pub(crate) text_scale: f32,
     missing_glyph_callback: Rc<MissingGlyphCallbackSlot>,
     pub(crate) thermal_state_observers: SingleSubscriberSet<Handler>,
     pub(crate) display_observers: SingleSubscriberSet<DisplayHandler>,
@@ -1154,6 +1155,7 @@ impl App {
                 keystroke_interceptors: SingleSubscriberSet::new(),
                 keyboard_layout_observers: SingleSubscriberSet::new(),
                 text_scale_factor_observers: SingleSubscriberSet::new(),
+                text_scale: 1.,
                 missing_glyph_callback: Rc::default(),
                 thermal_state_observers: SingleSubscriberSet::new(),
                 display_observers: SingleSubscriberSet::new(),
@@ -1217,10 +1219,12 @@ impl App {
             let app = Rc::downgrade(&app);
             move || {
                 if let Some(app) = app.upgrade() {
-                    let cx = &mut app.borrow_mut();
-                    cx.text_scale_factor_observers
-                        .clone()
-                        .retain(move |callback| (callback)(cx));
+                    // As an update, so what the observers change takes effect.
+                    app.borrow_mut().update(|cx| {
+                        cx.text_scale_factor_observers
+                            .clone()
+                            .retain(move |callback| (callback)(cx));
+                    });
                 }
             }
         }));
@@ -2101,6 +2105,25 @@ impl App {
     /// Returns the factor by which text should be scaled, on top of the window's scale factor.
     pub fn text_scale_factor(&self) -> f32 {
         self.platform.text_scale_factor()
+    }
+
+    /// Enlarges the text of every window, open now or later, by `scale`
+    /// (see `Window::text_scale`). 1 leaves it as styled.
+    pub fn set_text_scale(&mut self, scale: f32) {
+        if self.text_scale == scale {
+            return;
+        }
+        self.text_scale = scale;
+        // Deferred: a window being updated isn't in the list until it is done.
+        self.update(|cx| {
+            cx.defer(|cx| {
+                let scale = cx.text_scale;
+                for window in cx.windows.values_mut().flatten() {
+                    window.text_scale = scale;
+                }
+                cx.refresh_windows();
+            })
+        });
     }
 
     /// Reads data from the platform clipboard.

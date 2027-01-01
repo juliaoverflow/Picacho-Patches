@@ -227,6 +227,18 @@ Tests: `a_mixed_line_is_painted_as_its_runs_say`,
 `a_right_to_left_line_doesnt_start_over_for_each_run`,
 `wrapping_many_runs_doesnt_start_over_for_each_row`.
 
+### 0019 A text scale
+
+`src/window.rs` and `src/app.rs`. Phones have a text size setting, which GPUI
+reports (`App::text_scale_factor`) and leaves to the app. `App::set_text_scale`
+enlarges every window's `text_style()`: font sizes, and line heights given as
+lengths. Spacing and other sizes stay. The platform's change now reaches the
+observers as an update, so what they change takes effect. A size read from `text_style()` already
+counts it (`Window::text_scale` to divide by), and one given to the text system
+directly doesn't.
+
+Remove when upstream scales text itself.
+
 ## Upgrading
 
 ```sh

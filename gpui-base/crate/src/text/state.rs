@@ -1423,7 +1423,8 @@ impl TextViewState {
 impl Render for TextViewState {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let typography = (window.text_style(), window.rem_size());
-        let body_font_size = typography.0.font_size.to_pixels(typography.1);
+        // Unscaled: the headings' sizes put it back into a style, which scales it again.
+        let body_font_size = typography.0.font_size.to_pixels(typography.1) / window.text_scale();
         if self
             .layout_text_style
             .as_ref()

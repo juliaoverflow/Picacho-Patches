@@ -93,6 +93,16 @@ gestures.
 
 Remove with `gpui` 0016.
 
+### 0007 Text isn't scaled twice
+
+`src/text/`. `Window::text_style` counts `gpui` 0019's text scale, so a size
+taken from it is divided by the scale before it goes back into a style: a text
+view's base font size (headings, code blocks and indents are worked out from
+it), and the styles pushed for inline code, subscripts, pictures and what
+stands for a broken one.
+
+Remove with `gpui` 0019.
+
 ## Upgrading
 
 ```sh

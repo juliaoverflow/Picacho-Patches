@@ -8,25 +8,26 @@ use crate::profiler;
 use crate::subscription::SingleSubscriberSet;
 use crate::taffy::TaffyLayoutEngine;
 use crate::{
-    Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
-    AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTile, AvailableSpace,
-    BackdropBlur, Background, BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners,
-    CursorHideMode, CursorStyle, Decorations, DevicePixels, DispatchActionListener, DispatchNodeId,
-    DispatchTree, DisplayId, Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId,
-    Global, GlobalElementId, GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference,
-    IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId,
-    LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent,
-    MouseMoveEvent, MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas,
-    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
-    Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage,
-    RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
-    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
-    SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
-    SystemWindowTab, SystemWindowTabController, TabStopMap, Task, TextInputConfiguration,
-    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
-    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams,
-    WindowTextSystem, WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
+    AbsoluteLength, Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App,
+    AppContext, Arena, Asset, AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTextureKind,
+    AtlasTile, AvailableSpace, BackdropBlur, Background, BorderStyle, Bounds, BoxShadow, Capslock,
+    Context, Corners, CursorHideMode, CursorStyle, Decorations, DefiniteLength, DevicePixels,
+    DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity,
+    EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId, GlyphId, GpuSpecs,
+    Hsla, ImageId, InputHandler, InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent,
+    KeyEvent, Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex, Modifiers,
+    ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent,
+    PaintedPath, Path, PathHash, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
+    PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority, PromptButton,
+    PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams,
+    Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y,
+    ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimation, SpriteAnimationId,
+    StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
+    SystemWindowTabController, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
+    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
+    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
+    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -1592,6 +1593,7 @@ pub struct Window {
     text_system: Rc<WindowTextSystem>,
     glyph_cache: WindowGlyphCache,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
+    pub(crate) text_scale: f32,
     rem_size: Pixels,
     /// The stack of override values for the window's rem size.
     ///
@@ -2811,6 +2813,7 @@ impl Window {
             glyph_cache: WindowGlyphCache::new(),
             text_rendering_mode: cx.text_rendering_mode.clone(),
             rem_size: px(16.),
+            text_scale: cx.text_scale,
             rem_size_override_stack: SmallVec::new(),
             viewport_size: content_size,
             layout_engine: Some(TaffyLayoutEngine::new()),
@@ -3208,7 +3211,26 @@ impl Window {
             style.refine(refinement);
         }
         style.text_align = self.layout_direction().text_align(style.text_align);
+        if self.text_scale != 1. {
+            let scale = |length: AbsoluteLength| match length {
+                AbsoluteLength::Pixels(pixels) => AbsoluteLength::Pixels(pixels * self.text_scale),
+                AbsoluteLength::Rems(rems) => {
+                    AbsoluteLength::Rems(crate::Rems(rems.0 * self.text_scale))
+                }
+            };
+            style.font_size = scale(style.font_size);
+            if let DefiniteLength::Absolute(height) = style.line_height {
+                style.line_height = DefiniteLength::Absolute(scale(height));
+            }
+        }
         style
+    }
+
+    /// The factor [`Self::text_style`] enlarges text by (`App::set_text_scale`). What a
+    /// `text_style` says already counts it: divide by this before putting such a size
+    /// back into a style, and multiply by it a size given to the text system directly.
+    pub fn text_scale(&self) -> f32 {
+        self.text_scale
     }
 
     /// Check if the platform window is maximized.
@@ -7127,11 +7149,7 @@ impl Window {
     /// The area the scroll being dispatched (`event`) goes to, of those that
     /// have offered themselves: one area at a time scrolls, from a gesture's
     /// start to its end.
-    pub fn scroll_area(
-        &self,
-        event: &crate::ScrollEvent,
-        cx: &App,
-    ) -> Option<crate::ScrollAreaId> {
+    pub fn scroll_area(&self, event: &crate::ScrollEvent, cx: &App) -> Option<crate::ScrollAreaId> {
         let now = cx.background_executor().now();
         self.scroll_turn.area(event, now)
     }
@@ -7149,11 +7167,7 @@ impl Window {
 
     /// The area the gesture `event` is part of already belongs to; None for
     /// one that is only beginning.
-    pub fn scroll_held(
-        &self,
-        event: &crate::ScrollEvent,
-        cx: &App,
-    ) -> Option<crate::ScrollAreaId> {
+    pub fn scroll_held(&self, event: &crate::ScrollEvent, cx: &App) -> Option<crate::ScrollAreaId> {
         let now = cx.background_executor().now();
         self.scroll_turn.held(event, now)
     }
@@ -11277,7 +11291,12 @@ mod tests {
     impl Render for PinchListener {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let claims = self.claims;
-            let (a, b, c, d) = (self.seen.clone(), self.seen.clone(), self.seen.clone(), self.seen.clone());
+            let (a, b, c, d) = (
+                self.seen.clone(),
+                self.seen.clone(),
+                self.seen.clone(),
+                self.seen.clone(),
+            );
             div()
                 .id("pinched")
                 .size_full()
@@ -11287,17 +11306,22 @@ mod tests {
                         window.prevent_default();
                     }
                 })
-                .on_scroll(move |e, _, _| b.borrow_mut().push(format!("scroll {:?}", e.touch_phase)))
+                .on_scroll(move |e, _, _| {
+                    b.borrow_mut().push(format!("scroll {:?}", e.touch_phase))
+                })
                 .on_click(move |_, _, _| c.borrow_mut().push("click".into()))
-                .child(canvas(|_, _, _| {}, move |_, _, window, _| {
-                    let d = d.clone();
-                    window.on_mouse_event(move |e: &LongPressEvent, phase, window, _| {
-                        if phase == DispatchPhase::Bubble {
-                            d.borrow_mut().push(format!("long {:?}", e.phase));
-                            window.prevent_default();
-                        }
-                    });
-                }))
+                .child(canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        let d = d.clone();
+                        window.on_mouse_event(move |e: &LongPressEvent, phase, window, _| {
+                            if phase == DispatchPhase::Bubble {
+                                d.borrow_mut().push(format!("long {:?}", e.phase));
+                                window.prevent_default();
+                            }
+                        });
+                    },
+                ))
         }
     }
 
@@ -11335,7 +11359,13 @@ mod tests {
                 cx.executor().run_until_parked();
                 let from = seen.borrow().len();
                 for i in 1..=5 {
-                    dispatch_touch(window, cx, TouchId(1), TouchPhase::Moved, 10. + moved + i as f32 * 9.);
+                    dispatch_touch(
+                        window,
+                        cx,
+                        TouchId(1),
+                        TouchPhase::Moved,
+                        10. + moved + i as f32 * 9.,
+                    );
                     pinch(TouchPhase::Moved, cx);
                 }
                 pinch(TouchPhase::Ended, cx);
@@ -11343,7 +11373,7 @@ mod tests {
                 dispatch_touch(window, cx, TouchId(2), TouchPhase::Ended, 60.);
                 cx.executor().advance_clock(Duration::from_millis(900));
                 cx.executor().run_until_parked();
-                                if claims {
+                if claims {
                     assert!(seen.borrow()[from..].iter().all(|s| s.starts_with("pinch")));
                     assert!(!seen.borrow().iter().any(|s| s.starts_with("long")));
                 }

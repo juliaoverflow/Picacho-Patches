@@ -5,10 +5,10 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, CursorStyle, Element, ElementId, GlobalElementId,
-    Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
-    ParentElement, Pixels, Refineable as _, Role, SharedString, Size, Styled, StyledText,
-    TextStyle, Window, div, px, size,
+    AnyElement, App, AvailableSpace, Bounds, CursorStyle, DefiniteLength, Element, ElementId,
+    GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, Refineable as _, Role, SharedString, Size,
+    Styled, StyledText, TextStyle, TextStyleRefinement, Window, div, px, size,
 };
 
 use super::{
@@ -20,6 +20,19 @@ use crate::{GlobalState, touch_selection::caret_line_box};
 pub(super) struct InlineMetrics {
     pub size: Size<Pixels>,
     pub baseline: Pixels,
+}
+
+/// A style `Window::text_style` gave, to be pushed again: it is scaled once more then.
+pub(super) fn unscaled(style: &TextStyle, window: &Window) -> TextStyleRefinement {
+    let (mut style, rem) = (style.clone(), window.rem_size());
+    let scale = window.text_scale();
+    if scale != 1. {
+        style.font_size = (style.font_size.to_pixels(rem) / scale).into();
+        if let DefiniteLength::Absolute(height) = style.line_height {
+            style.line_height = (height.to_pixels(rem) / scale).into();
+        }
+    }
+    style.subtract(&Default::default())
 }
 
 impl InlineMetrics {
@@ -45,6 +58,7 @@ pub(super) struct MeasuredInlineObject {
     text: SharedString,
     font_size: Pixels,
     text_style: TextStyle,
+    text_scale: f32,
 }
 
 impl MeasuredInlineObject {
@@ -78,11 +92,12 @@ impl MeasuredInlineObject {
             text,
             font_size,
             text_style: style.clone(),
+            text_scale: window.text_scale(),
         };
         if let Some(presentation) = presentation {
             // The wrapper carries inherited marks into both layout and painting.
             let mut wrapper = div().child(presentation.element);
-            wrapper.style().text = style.subtract(&Default::default());
+            wrapper.style().text = unscaled(style, window);
             let mut element = wrapper.into_any_element();
             let measured = element.layout_as_root(
                 size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
@@ -137,8 +152,8 @@ impl MeasuredInlineObject {
             div()
                 .w(self.metrics.size.width)
                 .h(self.metrics.size.height)
-                .text_size(self.font_size)
-                .line_height(self.metrics.size.height)
+                .text_size(self.font_size / self.text_scale)
+                .line_height(self.metrics.size.height / self.text_scale)
                 .whitespace_nowrap()
                 .overflow_hidden()
                 .child(text)

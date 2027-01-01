@@ -11,8 +11,8 @@ use gpui::{
     GlobalElementId, Hsla, ImageSource, InspectorElementId, InteractiveElement as _, IntoElement,
     LayoutId, LineFragment as WrapLineFragment, ObjectFit, ParentElement as _, PathBuilder, Pixels,
     Refineable as _, ShapedLine, SharedString, Size, StyleRefinement, Styled, StyledImage as _,
-    TextAlign, TextRun, TextStyle, WhiteSpace, Window, canvas, div, img, point,
-    prelude::FluentBuilder as _, px, relative, size,
+    TextAlign, TextRun, TextStyle, TextStyleRefinement, WhiteSpace, Window, canvas, div, img,
+    point, prelude::FluentBuilder as _, px, relative, size,
 };
 
 use super::node::VerticalAlign;
@@ -24,7 +24,7 @@ use super::{
         Inline, InlineHighlight, InlineState, aligned_row_left, code_insets, text_runs,
         text_size_ranges,
     },
-    inline_object::{InlineObject, MeasuredInlineObject},
+    inline_object::{InlineObject, MeasuredInlineObject, unscaled},
     node::LinkMark,
     range_highlight::{RangePaint, RevealAt},
 };
@@ -430,6 +430,7 @@ impl InlineFlow {
         _title: &str,
         alt: &SharedString,
         text_style: &TextStyle,
+        pushed: TextStyleRefinement,
         rem_size: Pixels,
         size: Size<Pixels>,
         link_click_handler: Option<Arc<LinkClickHandlerFn>>,
@@ -442,7 +443,7 @@ impl InlineFlow {
             .max_w(relative(1.))
             .w(size.width)
             .h(size.height)
-            .with_fallback(move || broken_image(alt.clone(), &text_style, rem_size))
+            .with_fallback(move || broken_image(alt.clone(), &text_style, pushed.clone(), rem_size))
             .when_some(link.clone(), |this, link| {
                 linked_image(this, link.url, link_click_handler)
             })
@@ -541,7 +542,7 @@ impl Element for InlineFlow {
                 let key = state.key.as_ref().expect("set by request_layout");
                 let layout = window.with_rem_size(Some(typography.rem_size), |window| {
                     window.with_text_style(
-                        Some(typography.text_style.subtract(&Default::default())),
+                        Some(unscaled(&typography.text_style, window)),
                         |window| {
                             layout_measured_flow(
                                 &key.items,
@@ -829,24 +830,21 @@ impl Element for InlineFlow {
                     // it: its text measures with the window's text style, so
                     // the fragment's style is pushed for the layout.
                     window.with_rem_size(Some(typography.rem_size), |window| {
-                        window.with_text_style(
-                            Some(fragment_style.subtract(&Default::default())),
-                            |window| {
-                                element.prepaint_as_root(
-                                    flow_origin + origin + point(insets.left, insets.top),
-                                    size(
-                                        AvailableSpace::Definite(
-                                            fragment_size.width - insets.left - insets.right,
-                                        ),
-                                        AvailableSpace::Definite(
-                                            fragment_size.height - insets.top - insets.bottom,
-                                        ),
+                        window.with_text_style(Some(unscaled(&fragment_style, window)), |window| {
+                            element.prepaint_as_root(
+                                flow_origin + origin + point(insets.left, insets.top),
+                                size(
+                                    AvailableSpace::Definite(
+                                        fragment_size.width - insets.left - insets.right,
                                     ),
-                                    window,
-                                    cx,
-                                );
-                            },
-                        );
+                                    AvailableSpace::Definite(
+                                        fragment_size.height - insets.top - insets.bottom,
+                                    ),
+                                ),
+                                window,
+                                cx,
+                            );
+                        });
                     });
                     elements.push(FlowPaintItem {
                         element,
@@ -881,6 +879,7 @@ impl Element for InlineFlow {
                         title.as_str(),
                         alt,
                         text_style,
+                        unscaled(text_style, window),
                         window.rem_size(),
                         fragment_size,
                         self.link_click_handler.clone(),
@@ -1138,7 +1137,7 @@ fn prepare_objects(
                 // out here but painted inside `InlineObject`.
                 Some(window.with_id(("inline-object", *id), |window| {
                     let element = window
-                        .with_text_style(Some(style.subtract(&Default::default())), |window| {
+                        .with_text_style(Some(unscaled(&style, window)), |window| {
                             renderer(&context, window, cx)
                         });
                     MeasuredInlineObject::measure(text, element, &style, window, cx)
@@ -2491,11 +2490,15 @@ pub(super) fn broken_image_size(
 
 /// What an image that cannot be loaded shows in its place: a broken image
 /// icon and its alt text, like a browser.
-fn broken_image(alt: SharedString, text_style: &TextStyle, rem_size: Pixels) -> AnyElement {
+fn broken_image(
+    alt: SharedString,
+    text_style: &TextStyle,
+    mut pushed: TextStyleRefinement,
+    rem_size: Pixels,
+) -> AnyElement {
     let color = text_style.color;
-    let mut style = text_style.clone();
-    style.white_space = WhiteSpace::Nowrap;
-    let (icon, gap) = broken_image_metrics(style.font_size.to_pixels(rem_size));
+    pushed.white_space = Some(WhiteSpace::Nowrap);
+    let (icon, gap) = broken_image_metrics(text_style.font_size.to_pixels(rem_size));
     let mut element = div()
         .size_full()
         .flex()
@@ -2514,7 +2517,7 @@ fn broken_image(alt: SharedString, text_style: &TextStyle, rem_size: Pixels) -> 
         .when(!alt.is_empty(), |this| {
             this.child(div().flex_none().child(alt))
         });
-    element.style().text = style.subtract(&Default::default());
+    element.style().text = pushed;
     element.into_any_element()
 }
 

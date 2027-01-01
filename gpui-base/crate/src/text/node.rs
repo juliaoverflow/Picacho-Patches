@@ -3592,7 +3592,7 @@ fn body_font_size(node_cx: &NodeContext, window: &Window) -> Pixels {
     if node_cx.body_font_size > Pixels::ZERO {
         node_cx.body_font_size
     } else {
-        window.text_style().font_size.to_pixels(window.rem_size())
+        window.text_style().font_size.to_pixels(window.rem_size()) / window.text_scale()
     }
 }
 
