@@ -997,11 +997,15 @@ fn create_text_editor(
         .map(|s| stylo_to_parley::base_direction(s.clone_direction(), s.clone_unicode_bidi()))
         .unwrap_or(parley::BaseDirection::Auto);
 
-    let initial_text = if is_multiline {
+    let mut initial_text = if is_multiline {
         node.text_content()
     } else {
         node.attr(local_name!("value")).unwrap_or("").to_string()
     };
+    // Picacho patch: shaped in one go, as a paragraph is.
+    if doc.watch.too_long(&initial_text) {
+        initial_text.clear();
+    }
     let is_focussed = node.is_focussed();
     let element = &mut node.data.downcast_element_mut().unwrap();
     if !matches!(element.special_data, SpecialElementData::TextInput(_)) {

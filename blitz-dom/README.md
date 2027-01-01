@@ -278,9 +278,6 @@ styles, boxes or size, nothing more is cached, `resolve` returns, and the
 document stays given up: it neither resolves nor paints again and is only good
 to be dropped. blitz-paint's 0016 asks at each element painted.
 
-Not reached: work inside one step, such as Stylo gathering the rules before a
-traversal, the rest of one element's selector matching, Taffy's own loops over a grid's tracks, and the shaping of one paragraph.
-
 Picacho's `display/html/watch_tests.rs` checks this.
 
 Remove when upstream lets an embedder end a `resolve`.
@@ -292,6 +289,19 @@ Remove when upstream lets an embedder end a `resolve`.
 unwraps it while it shares styles.
 
 Remove with 0021.
+
+### 0023 A bound on one paragraph
+
+`BaseDocument::set_paragraph_limit` (`src/watch.rs`). A paragraph is shaped in
+one call, which 0021's watch can't end. With a limit set, a paragraph
+(`src/layout/inline/build.rs`) or a text field's content
+(`src/layout/construct.rs`) that weighs more isn't shaped and the document is
+given up: ASCII counts a byte each, any other character 8. Without a limit
+nothing changes.
+
+Picacho's `display/html/watch_tests.rs` checks this.
+
+Remove when upstream bounds or interrupts shaping.
 
 ## Upgrading
 

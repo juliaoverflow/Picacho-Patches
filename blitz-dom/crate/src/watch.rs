@@ -15,6 +15,8 @@ pub type WatchFn = Box<dyn Fn() -> bool + Send + Sync>;
 pub(crate) struct Watch {
     ask: Option<WatchFn>,
     given_up: AtomicBool,
+    /// The weight one paragraph may have (see `too_long`).
+    paragraph: Option<usize>,
 }
 
 impl Watch {
@@ -22,13 +24,35 @@ impl Watch {
     /// was made of it is incomplete.
     #[inline]
     pub(crate) fn over(&self) -> bool {
-        let Some(ask) = &self.ask else {
-            return false;
-        };
         if self.given_up.load(Ordering::Relaxed) {
             return true;
         }
+        let Some(ask) = &self.ask else {
+            return false;
+        };
         let over = ask();
+        if over {
+            self.given_up.store(true, Ordering::Relaxed);
+        }
+        over
+    }
+
+    /// Whether `text` is too much to shape in one go, which gives the document
+    /// up. Other scripts than Latin cost several times as much to shape and
+    /// hold, so ASCII counts a byte each and any other character 8.
+    pub(crate) fn too_long(&self, text: &str) -> bool {
+        let Some(limit) = self.paragraph else {
+            return false;
+        };
+        // No text weighs more than 4 a byte: most aren't counted at all.
+        let over = text.len() > limit / 4
+            && text
+                .chars()
+                .map(|c| if c.is_ascii() { 1 } else { 8 })
+                .try_fold(0usize, |sum, weight| {
+                    sum.checked_add(weight).filter(|&sum| sum <= limit)
+                })
+                .is_none();
         if over {
             self.given_up.store(true, Ordering::Relaxed);
         }
@@ -90,6 +114,13 @@ impl BaseDocument {
     /// and is only good to be dropped.
     pub fn set_watch(&mut self, watch: Option<WatchFn>) {
         self.watch.ask = watch;
+    }
+
+    /// Gives the document up rather than shape a paragraph, or a text field's
+    /// content, that weighs more than `limit`: ASCII bytes plus 8 times the
+    /// other characters. Shaping is one step, which the watch can't end.
+    pub fn set_paragraph_limit(&mut self, limit: Option<usize>) {
+        self.watch.paragraph = limit;
     }
 
     /// Asks the watch now, for an embedder's own long loops.

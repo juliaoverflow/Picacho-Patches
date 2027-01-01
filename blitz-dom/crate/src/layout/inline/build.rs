@@ -103,8 +103,9 @@ pub(crate) fn build_inline_layout_into(
     boxes.clear();
 
     build_inline_children(watch, &mut builder, boxes, nodes, root_node);
-    // Picacho patch: given up, what was gathered isn't shaped.
-    if watch.over() {
+    // Picacho patch: given up, or too much to shape in one go, what was
+    // gathered isn't shaped.
+    if watch.over() || watch.too_long(builder.text()) {
         return;
     }
 

@@ -1,0 +1,110 @@
+A bound on what one paragraph may weigh before it is shaped
+
+diff --git a/src/layout/construct.rs b/src/layout/construct.rs
+index ed43b0d..f7bb68d 100644
+--- a/src/layout/construct.rs
++++ b/src/layout/construct.rs
+@@ -997,11 +997,15 @@ fn create_text_editor(
+         .map(|s| stylo_to_parley::base_direction(s.clone_direction(), s.clone_unicode_bidi()))
+         .unwrap_or(parley::BaseDirection::Auto);
+ 
+-    let initial_text = if is_multiline {
++    let mut initial_text = if is_multiline {
+         node.text_content()
+     } else {
+         node.attr(local_name!("value")).unwrap_or("").to_string()
+     };
++    // Picacho patch: shaped in one go, as a paragraph is.
++    if doc.watch.too_long(&initial_text) {
++        initial_text.clear();
++    }
+     let is_focussed = node.is_focussed();
+     let element = &mut node.data.downcast_element_mut().unwrap();
+     if !matches!(element.special_data, SpecialElementData::TextInput(_)) {
+diff --git a/src/layout/inline/build.rs b/src/layout/inline/build.rs
+index 3dd9c08..4273685 100644
+--- a/src/layout/inline/build.rs
++++ b/src/layout/inline/build.rs
+@@ -103,8 +103,9 @@ pub(crate) fn build_inline_layout_into(
+     boxes.clear();
+ 
+     build_inline_children(watch, &mut builder, boxes, nodes, root_node);
+-    // Picacho patch: given up, what was gathered isn't shaped.
+-    if watch.over() {
++    // Picacho patch: given up, or too much to shape in one go, what was
++    // gathered isn't shaped.
++    if watch.over() || watch.too_long(builder.text()) {
+         return;
+     }
+ 
+diff --git a/src/watch.rs b/src/watch.rs
+index 6e511d5..f18d7cb 100644
+--- a/src/watch.rs
++++ b/src/watch.rs
+@@ -15,6 +15,8 @@ pub type WatchFn = Box<dyn Fn() -> bool + Send + Sync>;
+ pub(crate) struct Watch {
+     ask: Option<WatchFn>,
+     given_up: AtomicBool,
++    /// The weight one paragraph may have (see `too_long`).
++    paragraph: Option<usize>,
+ }
+ 
+ impl Watch {
+@@ -22,18 +24,40 @@ impl Watch {
+     /// was made of it is incomplete.
+     #[inline]
+     pub(crate) fn over(&self) -> bool {
+-        let Some(ask) = &self.ask else {
+-            return false;
+-        };
+         if self.given_up.load(Ordering::Relaxed) {
+             return true;
+         }
++        let Some(ask) = &self.ask else {
++            return false;
++        };
+         let over = ask();
+         if over {
+             self.given_up.store(true, Ordering::Relaxed);
+         }
+         over
+     }
++
++    /// Whether `text` is too much to shape in one go, which gives the document
++    /// up. Other scripts than Latin cost several times as much to shape and
++    /// hold, so ASCII counts a byte each and any other character 8.
++    pub(crate) fn too_long(&self, text: &str) -> bool {
++        let Some(limit) = self.paragraph else {
++            return false;
++        };
++        // No text weighs more than 4 a byte: most aren't counted at all.
++        let over = text.len() > limit / 4
++            && text
++                .chars()
++                .map(|c| if c.is_ascii() { 1 } else { 8 })
++                .try_fold(0usize, |sum, weight| {
++                    sum.checked_add(weight).filter(|&sum| sum <= limit)
++                })
++                .is_none();
++        if over {
++            self.given_up.store(true, Ordering::Relaxed);
++        }
++        over
++    }
+ }
+ 
+ thread_local! {
+@@ -92,6 +116,13 @@ impl BaseDocument {
+         self.watch.ask = watch;
+     }
+ 
++    /// Gives the document up rather than shape a paragraph, or a text field's
++    /// content, that weighs more than `limit`: ASCII bytes plus 8 times the
++    /// other characters. Shaping is one step, which the watch can't end.
++    pub fn set_paragraph_limit(&mut self, limit: Option<usize>) {
++        self.watch.paragraph = limit;
++    }
++
+     /// Asks the watch now, for an embedder's own long loops.
+     #[inline]
+     pub fn ask_watch(&self) -> bool {
