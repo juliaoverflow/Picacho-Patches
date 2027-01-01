@@ -450,6 +450,12 @@ impl<'a> TElement for BlitzNode<'a> {
         *self
     }
 
+    // Picacho patch: `parent_element` finds none once the document is given up
+    // (see `watch`), and Stylo takes it that a styled element has a parent.
+    fn inheritance_parent(&self) -> Option<Self> {
+        TElement::traversal_parent(self)
+    }
+
     fn implicit_scope_for_sheet_in_shadow_root(
         _opaque_host: OpaqueElement,
         _sheet_index: usize,

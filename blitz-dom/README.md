@@ -285,6 +285,14 @@ Picacho's `display/html/watch_tests.rs` checks this.
 
 Remove when upstream lets an embedder end a `resolve`.
 
+### 0022 Elements of a given-up document keep the parent they inherit from
+
+`inheritance_parent` in `src/stylo/dom.rs`. Stylo's default asks
+`parent_element`, which finds none once 0021's watch says to stop, and Stylo
+unwraps it while it shares styles.
+
+Remove with 0021.
+
 ## Upgrading
 
 ```sh
