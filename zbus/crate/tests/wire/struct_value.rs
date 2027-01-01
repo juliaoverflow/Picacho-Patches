@@ -1,0 +1,74 @@
+use serde::{Deserialize, Serialize};
+use zbus::{
+    OwnedVariant, Str, Structure, Type, Variant, as_variant,
+    wire::{Error, LE, serialized::Context, to_bytes},
+};
+
+#[test]
+fn struct_value() {
+    // Struct->Variant
+    let s: Variant<'_> = ("a", "b", (1, 2)).into();
+
+    let ctxt = Context::new(LE, 0);
+    let encoded = to_bytes(ctxt, &s).unwrap();
+    assert_eq!(dbg!(encoded.len()), 40);
+    let decoded: Variant<'_> = encoded.deserialize().unwrap().0;
+    let s = <Structure<'_>>::try_from(decoded).unwrap();
+    let outer = <(Str<'_>, Str<'_>, Structure<'_>)>::try_from(s).unwrap();
+    assert_eq!(outer.0, "a");
+    assert_eq!(outer.1, "b");
+
+    let inner = <(i32, i32)>::try_from(outer.2).unwrap();
+    assert_eq!(inner.0, 1);
+    assert_eq!(inner.1, 2);
+
+    #[derive(Serialize, Deserialize, Type, PartialEq, Debug)]
+    struct Foo {
+        val: u32,
+    }
+
+    let foo = Foo { val: 99 };
+    let v = as_variant::Serialize(&foo);
+    let encoded = to_bytes(ctxt, &v).unwrap();
+    let decoded: as_variant::Deserialize<'_, Foo> = encoded.deserialize().unwrap().0;
+    assert_eq!(decoded.0, foo);
+
+    // A struct with underaligned tail.
+    let foo: (u32, u8) = (u32::MAX, 0x40);
+    let encoded = to_bytes(ctxt, &foo).unwrap();
+    assert_eq!(encoded.bytes(), [0xff, 0xff, 0xff, 0xff, 0x40]);
+    let decoded: (u32, u8) = encoded.deserialize().unwrap().0;
+    assert_eq!(decoded, foo);
+
+    // Unit struct should be treated as a 0-sized tuple (the same as unit type)
+    #[derive(Serialize, Deserialize, Type, PartialEq, Debug)]
+    struct Unit;
+
+    assert_eq!(Unit::SIGNATURE, "");
+    let encoded = to_bytes(ctxt, &Unit).unwrap();
+    assert_eq!(encoded.len(), 0);
+    let _decoded: Unit = encoded.deserialize().unwrap().0;
+
+    // Structs w/o fields should be treated as a unit struct.
+    #[derive(Serialize, Deserialize, Type, PartialEq, Debug)]
+    struct NoFields {}
+
+    assert_eq!(NoFields::SIGNATURE, "y");
+    let encoded = to_bytes(ctxt, &NoFields {}).unwrap();
+    assert_eq!(encoded.len(), 1);
+    let _decoded: NoFields = encoded.deserialize().unwrap().0;
+}
+
+#[test]
+fn tuple_from_structure_with_fewer_fields() {
+    type Tuple<'a> = (Str<'a>, u32);
+
+    let structure = Structure::from(("a",));
+    assert_eq!(Tuple::try_from(structure), Err(Error::IncorrectType));
+
+    let value = Variant::from(("a",));
+    assert_eq!(Tuple::try_from(&value), Err(Error::IncorrectType));
+    let owned = OwnedVariant::try_from(&value).unwrap();
+    assert_eq!(Tuple::try_from(owned), Err(Error::IncorrectType));
+    assert_eq!(Tuple::try_from(value), Err(Error::IncorrectType));
+}

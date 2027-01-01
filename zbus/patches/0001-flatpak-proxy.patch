@@ -1,0 +1,186 @@
+Flatpak's xdg-dbus-proxy before 0.1.6 (Ubuntu 22.04 and 24.04, Debian 12)
+hangs up on a client that sends ahead in the handshake, or whose messages
+arrive out of order. zbus 5 had a way round both; zbus 6.0 dropped it (#781).
+Back again, only where FLATPAK_ID is set.
+
+diff --git a/src/connection/handshake/client.rs b/src/connection/handshake/client.rs
+index d7e126c..c88769f 100644
+--- a/src/connection/handshake/client.rs
++++ b/src/connection/handshake/client.rs
+@@ -126,6 +126,30 @@ impl Client {
+         Ok(commands.len() - 2)
+     }
+ 
++    /// The handshake with each answer awaited before more is sent: Flatpak's xdg-dbus-proxy
++    /// before 0.1.6 (Ubuntu 24.04, Debian 12) hangs up on anything sent ahead.
++    async fn perform_in_turns(&mut self) -> Result<()> {
++        let mechanism = self.common.mechanism();
++        let id = match mechanism {
++            AuthMechanism::Anonymous => "zbus".into(),
++            AuthMechanism::External => self.user_id.clone()?.into_bytes(),
++        };
++        self.common
++            .write_commands(&[Command::Auth(Some(mechanism), Some(id))], None)
++            .await?;
++        self.receive_auth_response().await?;
++        if self.common.socket_mut().read_mut().can_pass_unix_fd() {
++            self.common
++                .write_commands(&[Command::NegotiateUnixFD], None)
++                .await?;
++            self.receive_secondary_responses(1).await?;
++        }
++        let hello = self.bus.then(create_hello_method_call);
++        self.common
++            .write_commands(&[Command::Begin], hello.as_ref().map(|m| &**m.data()))
++            .await
++    }
++
+     /// Reads the server's answer to `AUTH`.
+     #[cfg_attr(feature = "tracing", tracing::instrument(skip(self), level = "trace"))]
+     async fn receive_auth_response(&mut self) -> Result<()> {
+@@ -182,12 +206,16 @@ impl Handshake for Client {
+         #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
+         self.send_zero_byte().await?;
+ 
+-        let expected_n_responses = self.send_commands().await?;
+-        self.receive_auth_response().await?;
++        if crate::connection::in_flatpak() {
++            self.perform_in_turns().await?;
++        } else {
++            let expected_n_responses = self.send_commands().await?;
++            self.receive_auth_response().await?;
+ 
+-        if expected_n_responses > 0 {
+-            self.receive_secondary_responses(expected_n_responses)
+-                .await?;
++            if expected_n_responses > 0 {
++                self.receive_secondary_responses(expected_n_responses)
++                    .await?;
++            }
+         }
+ 
+         trace!("Handshake done");
+diff --git a/src/connection/mod.rs b/src/connection/mod.rs
+index bcabb06..37a4700 100644
+--- a/src/connection/mod.rs
++++ b/src/connection/mod.rs
+@@ -638,6 +638,7 @@ impl Connection {
+             .transpose()
+             .map_err(Into::into)?;
+         let method_name = method_name.try_into().map_err(Into::into)?;
++        let _turn = turn_to_send().await;
+         let msg = self
+             .method_call_builder(destination, path, interface, method_name, flags)
+             .build(body)?;
+@@ -741,6 +742,11 @@ impl Connection {
+         let interface = interface.try_into().map_err(Into::into)?;
+         let signal_name = signal_name.try_into().map_err(Into::into)?;
+         let is_properties_changed = is_properties_changed(&interface, &signal_name);
++        // A `PropertiesChanged` waits for the object server's turn, whose holder may wait for this.
++        let _turn = match is_properties_changed {
++            true => None,
++            false => turn_to_send().await,
++        };
+         let m = self
+             .signal_builder(destination, path, interface, signal_name)
+             .build(body)?;
+@@ -796,6 +802,7 @@ impl Connection {
+     where
+         B: serde::ser::Serialize + crate::DynamicType,
+     {
++        let _turn = turn_to_send().await;
+         let m = self.reply_message(Message::method_return(call), &mut |b| b.build(body))?;
+         self.send(&m).await
+     }
+@@ -815,6 +822,7 @@ impl Connection {
+         E: TryInto<ErrorName<'e>>,
+         E::Error: Into<Error>,
+     {
++        let _turn = turn_to_send().await;
+         let m = self.reply_message(Message::error(call, error_name), &mut |b| b.build(body))?;
+         self.send(&m).await
+     }
+@@ -843,6 +851,7 @@ impl Connection {
+         call: &zbus::message::Header<'_>,
+         err: impl DBusError,
+     ) -> Result<()> {
++        let _turn = turn_to_send().await;
+         let m = err.create_reply(call)?;
+         self.send(&m).await
+     }
+@@ -1687,6 +1696,23 @@ pub(crate) fn is_properties_changed(interface: &InterfaceName<'_>, name: &Member
+     *interface == "org.freedesktop.DBus.Properties" && *name == "PropertiesChanged"
+ }
+ 
++/// Whether the bus is reached through Flatpak's xdg-dbus-proxy.
++pub(crate) fn in_flatpak() -> bool {
++    std::env::var_os("FLATPAK_ID").is_some()
++}
++
++/// Held from a message's making to its sending inside Flatpak: xdg-dbus-proxy before 0.1.6 hangs
++/// up where serial numbers don't rise (flatpak/xdg-dbus-proxy#46).
++pub(crate) async fn turn_to_send() -> Option<zruntime::sync::lock::MutexGuard<'static, ()>> {
++    static TURN: zruntime::sync::lock::Mutex<()> = zruntime::sync::lock::Mutex::new(());
++
++    if in_flatpak() {
++        Some(TURN.lock().await)
++    } else {
++        None
++    }
++}
++
+ #[cfg(feature = "comms")]
+ #[cfg(test)]
+ mod tests;
+diff --git a/src/connection/names/mod.rs b/src/connection/names/mod.rs
+index 85d134f..79f3560 100644
+--- a/src/connection/names/mod.rs
++++ b/src/connection/names/mod.rs
+@@ -208,6 +208,7 @@ impl Connection {
+         })
+         .await?;
+         let body = (well_known_name.clone(), flags);
++        let turn = super::turn_to_send().await;
+         let request = self.bus_call("RequestName", Flags::empty(), &body)?;
+         let requesting = self.register_for_reply(&request)?;
+         if had == Some(NameStatus::Requeued) && flags.contains(RequestNameFlags::DO_NOT_QUEUE) {
+@@ -232,6 +233,7 @@ impl Connection {
+             // watches the name of.
+             self.send(&request).await?;
+         }
++        drop(turn);
+         let reply = self.wait_for_reply(requesting).await?;
+         // The signals that came in before the reply tell of an ownership that the reply
+         // supersedes.
+@@ -287,6 +289,7 @@ impl Connection {
+             return Ok(true);
+         }
+ 
++        let turn = super::turn_to_send().await;
+         let release = self.bus_call("ReleaseName", Flags::empty(), &well_known_name)?;
+         let releasing = self.register_for_reply(&release)?;
+         {
+@@ -307,6 +310,8 @@ impl Connection {
+             .await?;
+         }
+ 
++        drop(turn);
++
+         self.wait_for_reply(releasing)
+             .await?
+             .body()
+diff --git a/src/object_server/signal_emitter.rs b/src/object_server/signal_emitter.rs
+index ca33a9f..7efbd72 100644
+--- a/src/object_server/signal_emitter.rs
++++ b/src/object_server/signal_emitter.rs
+@@ -57,6 +57,10 @@ impl<'s> SignalEmitter<'s> {
+         let interface = interface.try_into().map_err(Into::into)?;
+         let signal_name = signal_name.try_into().map_err(Into::into)?;
+         let is_properties_changed = is_properties_changed(&interface, &signal_name);
++        let _turn = match is_properties_changed {
++            true => None,
++            false => crate::connection::turn_to_send().await,
++        };
+         let signal = self
+             .conn
+             .signal_builder(

@@ -55,6 +55,7 @@ patched here.
 | [usvg](usvg) 0.51.0 | A budget for what reading and drawing an SVG take; a font fallback that reads each face once |
 | [wasm_thread](wasm_thread) 0.3.3 | No `eval` (strict content security policies) |
 | [webauthn-authenticator-rs](webauthn-authenticator-rs) 0.6.3 | The `hmac-secret` extension on makeCredential and getAssertion, also through Windows' WebAuthn API; cancellable Windows Hello operations |
+| [zbus](zbus) 6.12.0 | Reaches D-Bus through the older proxy of Flatpak on Ubuntu 22.04, 24.04 and Debian 12 |
 
 Each folder has the crate (`crate/`), its patches, its license and a README.
 A folder with an `UPSTREAM` file takes its crate from a Git commit rather
