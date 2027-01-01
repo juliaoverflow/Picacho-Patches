@@ -1,0 +1,56 @@
+Types and derives from zbus 6, with atspi's unreleased main that uses it.
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 1940b48..2a3fd78 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -47,7 +47,9 @@ version = "0.24.1"
+ version = "0.38.0"
+ 
+ [dependencies.atspi-common]
+-version = "0.13"
++version = "0.15"
++git = "https://github.com/odilia-app/atspi"
++rev = "b2204b720ce69fb1ee826fe803f95d9e1304531e"
+ default-features = false
+ 
+ [dependencies.phf]
+@@ -57,6 +59,6 @@ features = ["macros"]
+ [dependencies.serde]
+ version = "1.0"
+ 
+-[dependencies.zvariant]
+-version = "5.4"
++[dependencies.zbus]
++version = "6.10"
+ default-features = false
+diff --git a/src/action.rs b/src/action.rs
+index bbdfdf7..4cb86ff 100644
+--- a/src/action.rs
++++ b/src/action.rs
+@@ -4,7 +4,7 @@
+ // the LICENSE-MIT file), at your option.
+ 
+ use serde::{Deserialize, Serialize};
+-use zvariant::Type;
++use zbus::Type;
+ 
+ #[derive(Deserialize, Serialize, Type)]
+ pub struct Action {
+diff --git a/src/rect.rs b/src/rect.rs
+index 7705dec..62fee31 100644
+--- a/src/rect.rs
++++ b/src/rect.rs
+@@ -4,10 +4,10 @@
+ // the LICENSE-MIT file), at your option.
+ 
+ use serde::{Deserialize, Serialize};
+-use zvariant::{OwnedValue, Type, Value};
++use zbus::{OwnedVariant, Type, Variant};
+ 
+ #[derive(
+-    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, OwnedValue, Type, Value,
++    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, OwnedVariant, Type, Variant,
+ )]
+ pub struct Rect {
+     pub x: i32,

@@ -1,0 +1,483 @@
+zbus 6 and atspi's unreleased main. zbus runs the connections' work itself, so the crate's own executor goes.
+
+diff --git a/Cargo.toml b/Cargo.toml
+index faf4e22..110da4b 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -36,14 +36,13 @@ resolver = "2"
+ [features]
+ async-io = [
+     "dep:async-channel",
+-    "dep:async-executor",
+-    "dep:async-task",
+     "dep:futures-util",
+ ]
+ default = ["async-io"]
+ tokio = [
+     "dep:tokio",
+     "dep:tokio-stream",
++    "zbus/tokio",
+ ]
+ 
+ [lib]
+@@ -60,16 +59,10 @@ version = "0.19.1"
+ version = "2.1.1"
+ optional = true
+ 
+-[dependencies.async-executor]
+-version = "1.5.0"
+-optional = true
+-
+-[dependencies.async-task]
+-version = "4.3.0"
+-optional = true
+-
+ [dependencies.atspi]
+-version = "0.29"
++version = "0.31"
++git = "https://github.com/odilia-app/atspi"
++rev = "b2204b720ce69fb1ee826fe803f95d9e1304531e"
+ features = ["proxies"]
+ default-features = false
+ 
+@@ -99,6 +92,10 @@ version = "0.1.14"
+ optional = true
+ 
+ [dependencies.zbus]
+-version = "5.5"
+-features = ["async-io"]
++version = "6.10"
++features = [
++    "default-rt",
++    "proxy",
++    "service",
++]
+ default-features = false
+diff --git a/src/atspi/bus.rs b/src/atspi/bus.rs
+index 7d53330..7e99b69 100644
+--- a/src/atspi/bus.rs
++++ b/src/atspi/bus.rs
+@@ -6,7 +6,6 @@
+ use crate::{
+     atspi::{ObjectId, cache_path, interfaces::*},
+     context::get_or_init_app_context,
+-    executor::{Executor, Task},
+ };
+ use accesskit_atspi_common::{
+     NodeId, NodeIdOrRoot, ObjectEvent, PlatformNode, PlatformRoot, Property, WindowEvent,
+@@ -21,46 +20,28 @@ use std::{
+     sync::{Arc, OnceLock},
+ };
+ use zbus::{
+-    Address, Connection, Result,
++    Address, Connection, Result, Str, Variant,
+     connection::Builder,
+     names::{BusName, InterfaceName, MemberName, OwnedUniqueName},
+-    zvariant::{Str, Value},
+ };
+ 
+ pub(crate) struct Bus {
+     conn: Connection,
+-    _task: Task<()>,
+     socket_proxy: SocketProxy<'static>,
+     desktop: Arc<OnceLock<ObjectRefOwned>>,
+ }
+ 
+ impl Bus {
+-    pub(crate) async fn new(
+-        session_bus: &Connection,
+-        executor: &Executor<'_>,
+-    ) -> zbus::Result<Self> {
++    pub(crate) async fn new(session_bus: &Connection) -> zbus::Result<Self> {
+         let address = match var("AT_SPI_BUS_ADDRESS") {
+             Ok(address) if !address.is_empty() => address,
+             _ => BusProxy::new(session_bus).await?.get_address().await?,
+         };
+         let address: Address = address.as_str().try_into()?;
+-        let conn = Builder::address(address)?
+-            .internal_executor(false)
+-            .build()
+-            .await?;
+-        let conn_copy = conn.clone();
+-        let _task = executor.spawn(
+-            async move {
+-                loop {
+-                    conn_copy.executor().tick().await;
+-                }
+-            },
+-            "accesskit_atspi_bus_task",
+-        );
++        let conn = Builder::address(address).build().await?;
+         let socket_proxy = SocketProxy::new(&conn).await?;
+         let mut bus = Bus {
+             conn,
+-            _task,
+             socket_proxy,
+             desktop: Arc::new(OnceLock::new()),
+         };
+@@ -81,10 +62,11 @@ impl Bus {
+             .object_server()
+             .at(path.clone(), ApplicationInterface(node.clone()))
+             .await?
++            .is_none()
+         {
+             let desktop = self
+                 .socket_proxy
+-                .embed(&(self.unique_name().as_str(), ObjectId::Root.path().into()))
++                .embed(&object_ref(self.unique_name().inner(), ObjectId::Root))
+                 .await?;
+             let _ = self.desktop.set(desktop);
+ 
+@@ -174,7 +156,7 @@ impl Bus {
+         map_or_ignoring_recoverable_error(
+             self.conn.object_server().at(path, interface).await,
+             false,
+-            |result| result,
++            |taken| taken.is_none(),
+         )
+     }
+ 
+@@ -273,7 +255,7 @@ impl Bus {
+             }
+             ObjectEvent::BoundsChanged(bounds) => {
+                 let mut body = EventBodyBorrowed::default();
+-                body.any_data = Value::from(bounds);
++                body.any_data = Variant::from(bounds);
+                 self.emit_event(target, interface, signal, body).await
+             }
+             ObjectEvent::CaretMoved(offset) => {
+@@ -325,8 +307,8 @@ impl Bus {
+                         };
+                         parent.to_address(self.unique_name().inner()).into()
+                     }
+-                    Property::Role(value) => Value::U32(value as u32),
+-                    Property::Value(value) => Value::F64(value),
++                    Property::Role(value) => Variant::U32(value as u32),
++                    Property::Value(value) => Variant::F64(value),
+                 };
+                 self.emit_event(target, interface, signal, body).await
+             }
+@@ -412,7 +394,7 @@ impl Bus {
+ 
+     async fn emit_cache_signal<B>(&self, signal_name: &str, body: &B) -> Result<()>
+     where
+-        B: serde::Serialize + zbus::zvariant::DynamicType,
++        B: serde::Serialize + zbus::DynamicType,
+     {
+         map_or_ignoring_recoverable_error(
+             self.conn
+diff --git a/src/atspi/object_address.rs b/src/atspi/object_address.rs
+index 8acd0ec..a351a14 100644
+--- a/src/atspi/object_address.rs
++++ b/src/atspi/object_address.rs
+@@ -5,15 +5,12 @@
+ 
+ use atspi::ObjectRef;
+ use serde::{Deserialize, Serialize};
+-use zbus::{
+-    names::UniqueName,
+-    zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Type, Value},
+-};
++use zbus::{ObjectPath, OwnedObjectPath, OwnedVariant, Type, Variant, names::UniqueName};
+ 
+ // https://gnome.pages.gitlab.gnome.org/at-spi2-core/libatspi/const.DBUS_PATH_NULL.html
+ const NULL_PATH: &str = "/org/a11y/atspi/null";
+ 
+-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, OwnedValue, Type, Value)]
++#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, OwnedVariant, Type, Variant)]
+ pub(crate) struct OwnedObjectAddress {
+     bus_name: String,
+     path: OwnedObjectPath,
+diff --git a/src/atspi/object_id.rs b/src/atspi/object_id.rs
+index 91ed0eb..0fd9e66 100644
+--- a/src/atspi/object_id.rs
++++ b/src/atspi/object_id.rs
+@@ -6,10 +6,7 @@
+ use crate::atspi::OwnedObjectAddress;
+ use accesskit_atspi_common::{NodeId, PlatformNode};
+ use serde::{Serialize, Serializer};
+-use zbus::{
+-    names::UniqueName,
+-    zvariant::{ObjectPath, OwnedObjectPath, Signature, Structure, Type},
+-};
++use zbus::{ObjectPath, OwnedObjectPath, Signature, Structure, Type, names::UniqueName};
+ 
+ const ACCESSIBLE_PATH_PREFIX: &str = "/org/a11y/atspi/accessible/";
+ const ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
+diff --git a/src/context.rs b/src/context.rs
+index 5a99088..d75b57c 100644
+--- a/src/context.rs
++++ b/src/context.rs
+@@ -26,7 +26,6 @@ use zbus::{Connection, connection::Builder, proxy::PropertyChanged};
+ use crate::{
+     adapter::{AdapterState, Callback, Message},
+     atspi::{Bus, map_or_ignoring_recoverable_error, zbus_error_is_unrecoverable},
+-    executor::Executor,
+     util::block_on,
+ };
+ 
+@@ -53,19 +52,14 @@ pub(crate) fn get_or_init_messages() -> Sender<Message> {
+             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+ 
+             thread::spawn(|| {
+-                let executor = Executor::new();
+-                block_on(executor.run(async {
+-                    if let Ok(session_bus) = Builder::session() {
+-                        if let Ok(session_bus) = session_bus.internal_executor(false).build().await
+-                        {
+-                            if let Err(error) = run_event_loop(&executor, session_bus, rx).await {
+-                                if zbus_error_is_unrecoverable(&error) {
+-                                    panic!("Accessibility event loop failed: {error}");
+-                                }
+-                            }
+-                        }
++                block_on(async {
++                    if let Ok(session_bus) = Builder::session().build().await
++                        && let Err(error) = run_event_loop(session_bus, rx).await
++                        && zbus_error_is_unrecoverable(&error)
++                    {
++                        panic!("Accessibility event loop failed: {error}");
+                     }
+-                }))
++                })
+             });
+ 
+             tx
+@@ -142,14 +136,13 @@ fn deactivate_adapter(entry: &mut AdapterEntry) {
+ async fn bus_after_status_change(
+     change: Option<PropertyChanged<'_, bool>>,
+     session_bus: &Connection,
+-    executor: &Executor<'_>,
+ ) -> zbus::Result<Option<Bus>> {
+     let enabled = match change {
+         Some(change) => change.get().await?,
+         None => false,
+     };
+     if enabled {
+-        map_or_ignoring_recoverable_error(Bus::new(session_bus, executor).await, None, Some)
++        map_or_ignoring_recoverable_error(Bus::new(session_bus).await, None, Some)
+     } else {
+         Ok(None)
+     }
+@@ -166,21 +159,7 @@ fn sync_adapters(adapters: &mut [AdapterEntry], atspi_bus: &Option<Bus>) {
+     }
+ }
+ 
+-async fn run_event_loop(
+-    executor: &Executor<'_>,
+-    session_bus: Connection,
+-    rx: Receiver<Message>,
+-) -> zbus::Result<()> {
+-    let session_bus_copy = session_bus.clone();
+-    let _session_bus_task = executor.spawn(
+-        async move {
+-            loop {
+-                session_bus_copy.executor().tick().await;
+-            }
+-        },
+-        "accesskit_session_bus_task",
+-    );
+-
++async fn run_event_loop(session_bus: Connection, rx: Receiver<Message>) -> zbus::Result<()> {
+     let status = StatusProxy::new(&session_bus).await?;
+     let changes = status.receive_is_enabled_changed().await.fuse();
+     pin!(changes);
+@@ -197,7 +176,7 @@ async fn run_event_loop(
+     loop {
+         select! {
+             change = changes.next() => {
+-                atspi_bus = bus_after_status_change(change, &session_bus, executor).await?;
++                atspi_bus = bus_after_status_change(change, &session_bus).await?;
+                 sync_adapters(&mut adapters, &atspi_bus);
+ 
+             }
+diff --git a/src/executor.rs a/src/executor.rs
+deleted file mode 100644
+index f227af4..0000000
+--- a/src/executor.rs
++++ /dev/null
+@@ -1,158 +0,0 @@
+-// Copyright 2024 The AccessKit Authors. All rights reserved.
+-// Licensed under the Apache License, Version 2.0 (found in
+-// the LICENSE-APACHE file) or the MIT license (found in
+-// the LICENSE-MIT file), at your option.
+-
+-// Derived from zbus.
+-// Copyright 2024 Zeeshan Ali Khan.
+-// Licensed under the MIT license (found in the LICENSE-MIT file).
+-
+-#[cfg(not(feature = "tokio"))]
+-use async_executor::Executor as AsyncExecutor;
+-#[cfg(not(feature = "tokio"))]
+-use async_task::Task as AsyncTask;
+-#[cfg(feature = "tokio")]
+-use std::marker::PhantomData;
+-#[cfg(not(feature = "tokio"))]
+-use std::sync::Arc;
+-use std::{
+-    future::Future,
+-    pin::Pin,
+-    task::{Context, Poll},
+-};
+-#[cfg(feature = "tokio")]
+-use tokio::task::JoinHandle;
+-
+-/// A wrapper around the underlying runtime/executor.
+-///
+-/// This is used to run asynchronous tasks internally and allows integration with various runtimes.
+-/// See [`crate::Connection::executor`] for an example of integration with external runtimes.
+-///
+-/// **Note:** You can (and should) completely ignore this type when building with `tokio` feature
+-/// enabled.
+-#[cfg(not(feature = "tokio"))]
+-#[derive(Debug, Clone)]
+-pub(crate) struct Executor<'a> {
+-    executor: Arc<AsyncExecutor<'a>>,
+-}
+-#[cfg(feature = "tokio")]
+-#[derive(Debug, Clone)]
+-pub(crate) struct Executor<'a> {
+-    phantom: PhantomData<&'a ()>,
+-}
+-
+-impl Executor<'_> {
+-    /// Spawns a task onto the executor.
+-    pub(crate) fn spawn<T: Send + 'static>(
+-        &self,
+-        future: impl Future<Output = T> + Send + 'static,
+-        #[allow(unused)] name: &str,
+-    ) -> Task<T> {
+-        #[cfg(not(feature = "tokio"))]
+-        {
+-            Task(Some(self.executor.spawn(future)))
+-        }
+-
+-        #[cfg(feature = "tokio")]
+-        {
+-            Task(Some(tokio::task::spawn(future)))
+-        }
+-    }
+-
+-    /// Create a new `Executor`.
+-    pub(crate) fn new() -> Self {
+-        #[cfg(not(feature = "tokio"))]
+-        {
+-            Self {
+-                executor: Arc::new(AsyncExecutor::new()),
+-            }
+-        }
+-
+-        #[cfg(feature = "tokio")]
+-        {
+-            Self {
+-                phantom: PhantomData,
+-            }
+-        }
+-    }
+-
+-    /// Runs the executor until the given future completes.
+-    ///
+-    /// With `tokio` feature enabled, it just awaits on the `future`.
+-    pub(crate) async fn run<T>(&self, future: impl Future<Output = T>) -> T {
+-        #[cfg(not(feature = "tokio"))]
+-        {
+-            self.executor.run(future).await
+-        }
+-        #[cfg(feature = "tokio")]
+-        {
+-            future.await
+-        }
+-    }
+-}
+-
+-/// A wrapper around the task API of the underlying runtime/executor.
+-///
+-/// This follows the semantics of `async_task::Task` on drop:
+-///
+-/// * it will be cancelled, rather than detached. For detaching, use the `detach` method.
+-/// * errors from the task cancellation will will be ignored. If you need to know about task errors,
+-///   convert the task to a `FallibleTask` using the `fallible` method.
+-#[cfg(not(feature = "tokio"))]
+-#[derive(Debug)]
+-pub(crate) struct Task<T>(Option<AsyncTask<T>>);
+-#[cfg(feature = "tokio")]
+-#[derive(Debug)]
+-pub(crate) struct Task<T>(Option<JoinHandle<T>>);
+-
+-impl<T> Task<T> {
+-    /// Detaches the task to let it keep running in the background.
+-    #[allow(unused_mut)]
+-    #[allow(unused)]
+-    pub(crate) fn detach(mut self) {
+-        #[cfg(not(feature = "tokio"))]
+-        {
+-            self.0.take().expect("async_task::Task is none").detach()
+-        }
+-
+-        #[cfg(feature = "tokio")]
+-        {
+-            self.0.take().expect("tokio::task::JoinHandle is none");
+-        }
+-    }
+-}
+-
+-impl<T> Drop for Task<T> {
+-    fn drop(&mut self) {
+-        #[cfg(feature = "tokio")]
+-        {
+-            if let Some(join_handle) = self.0.take() {
+-                join_handle.abort();
+-            }
+-        }
+-    }
+-}
+-
+-impl<T> Future for Task<T> {
+-    type Output = T;
+-
+-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+-        #[cfg(not(feature = "tokio"))]
+-        {
+-            Pin::new(&mut self.get_mut().0.as_mut().expect("async_task::Task is none")).poll(cx)
+-        }
+-
+-        #[cfg(feature = "tokio")]
+-        {
+-            Pin::new(
+-                &mut self
+-                    .get_mut()
+-                    .0
+-                    .as_mut()
+-                    .expect("tokio::task::JoinHandle is none"),
+-            )
+-            .poll(cx)
+-            .map(|r| r.expect("tokio::task::JoinHandle error"))
+-        }
+-    }
+-}
+diff --git a/src/lib.rs b/src/lib.rs
+index d7c558c..a747558 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -21,7 +21,6 @@ compile_error!(
+ mod adapter;
+ mod atspi;
+ mod context;
+-mod executor;
+ mod util;
+ 
+ pub use adapter::Adapter;
+diff --git a/src/util.rs b/src/util.rs
+index 1507302..75a2435 100644
+--- a/src/util.rs
++++ b/src/util.rs
+@@ -10,7 +10,8 @@ use crate::atspi::ObjectId;
+ 
+ #[cfg(not(feature = "tokio"))]
+ pub(crate) fn block_on<F: std::future::Future>(future: F) -> F::Output {
+-    futures_lite::future::block_on(future)
++    // zbus runs the connections' work on this thread meanwhile.
++    zbus::block_on(future)
+ }
+ 
+ #[cfg(feature = "tokio")]
