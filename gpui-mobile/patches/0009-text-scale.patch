@@ -1,0 +1,221 @@
+Android's fontScale and iOS's Dynamic Type are reported as the text scale factor, and their changes.
+
+diff --git a/src/android/jni.rs b/src/android/jni.rs
+index fbea90b..a797442 100644
+--- a/src/android/jni.rs
++++ b/src/android/jni.rs
+@@ -444,6 +444,41 @@ pub fn query_night_mode_via_jni() -> bool {
+     is_dark
+ }
+ 
++// ── text size query ──────────────────────────────────────────────────────────
++
++/// The system's font size setting, `Configuration.fontScale` (1.0 by default). Since
++/// Android 14 the system's own views scale large text by less; this is the setting itself.
++pub fn query_font_scale() -> f32 {
++    let scale = with_env(|env| {
++        let activity = activity(env)?;
++        env.with_local_frame(8, |env| {
++            let resources = env
++                .call_method(
++                    &activity,
++                    jni::jni_str!("getResources"),
++                    jni::jni_sig!("()Landroid/content/res/Resources;"),
++                    &[],
++                )?
++                .l()?;
++            let config = env
++                .call_method(
++                    &resources,
++                    jni::jni_str!("getConfiguration"),
++                    jni::jni_sig!("()Landroid/content/res/Configuration;"),
++                    &[],
++                )?
++                .l()?;
++            env.get_field(&config, jni::jni_str!("fontScale"), jni::jni_sig!("F"))?
++                .f()
++        })
++        .map_err(|e: jni::errors::Error| e.to_string())
++    });
++    scale.unwrap_or_else(|e| {
++        log::warn!("no font scale: {e}");
++        1.0
++    })
++}
++
+ // ── input event processing ────────────────────────────────────────────────────
+ 
+ /// Process input events from the `AndroidApp` and dispatch them to the window.
+@@ -813,6 +848,7 @@ pub fn run_event_loop(app: &AndroidApp) {
+             }
+             if let Some(platform) = PLATFORM.get() {
+                 platform.notify_keyboard_layout_change();
++                platform.notify_text_scale_change();
+                 let is_dark = query_night_mode_via_jni();
+                 if let Some(win) = platform.primary_window() {
+                     let appearance = if is_dark {
+diff --git a/src/android/platform.rs b/src/android/platform.rs
+index 28d8907..b2a1bbc 100644
+--- a/src/android/platform.rs
++++ b/src/android/platform.rs
+@@ -163,6 +163,10 @@ struct AndroidPlatformState {
+     /// Called when the keyboard layout changes.
+     keyboard_layout_callback: Option<Box<dyn FnMut() + Send>>,
+ 
++    /// The system's font size setting, once asked for, and what to call when it changes.
++    font_scale: Option<f32>,
++    text_scale_callback: Option<Box<dyn FnMut() + Send>>,
++
+     /// Called once when `MainEvent::InitWindow` has successfully created the
+     /// native window.  This is where the user should set up their GPUI views.
+     /// The callback receives the `Arc<AndroidWindow>` that was just created.
+@@ -451,6 +455,8 @@ impl AndroidPlatform {
+                 reopen_callback: None,
+                 open_urls_callback: None,
+                 keyboard_layout_callback: None,
++                font_scale: None,
++                text_scale_callback: None,
+                 on_init_window_callback: None,
+                 is_active: false,
+                 headless,
+@@ -606,6 +612,22 @@ impl AndroidPlatform {
+         }
+     }
+ 
++    /// Reads the font size setting again and says so if it changed.
++    pub fn notify_text_scale_change(&self) {
++        let scale = super::jni::query_font_scale();
++        let callback = {
++            let mut state = self.state.lock();
++            if state.font_scale.replace(scale) == Some(scale) {
++                return;
++            }
++            state.text_scale_callback.take()
++        };
++        if let Some(mut cb) = callback {
++            cb();
++            self.state.lock().text_scale_callback.get_or_insert(cb);
++        }
++    }
++
+     /// Deliver a "reopen" event (app tapped in recents while already running).
+     pub fn deliver_reopen(&self) {
+         let callback = self.state.lock().reopen_callback.take();
+@@ -1359,6 +1381,22 @@ impl Platform for AndroidPlatform {
+         Rc::new(AndroidKeyboardMapper)
+     }
+ 
++    fn text_scale_factor(&self) -> f32 {
++        let known = self.state.lock().font_scale;
++        known.unwrap_or_else(|| {
++            let scale = super::jni::query_font_scale();
++            self.state.lock().font_scale = Some(scale);
++            scale
++        })
++    }
++
++    fn on_text_scale_factor_change(&self, callback: Box<dyn FnMut()>) {
++        self.state.lock().text_scale_callback = Some(unsafe {
++            // SAFETY: called on the main thread only, as the keyboard layout's.
++            std::mem::transmute::<Box<dyn FnMut()>, Box<dyn FnMut() + Send>>(callback)
++        });
++    }
++
+     fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>) {
+         self.state.lock().keyboard_layout_callback = Some(unsafe {
+             std::mem::transmute::<Box<dyn FnMut()>, Box<dyn FnMut() + Send>>(callback)
+@@ -1585,6 +1623,12 @@ impl Platform for SharedPlatform {
+     fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
+         <AndroidPlatform as Platform>::keyboard_mapper(&self.0)
+     }
++    fn text_scale_factor(&self) -> f32 {
++        <AndroidPlatform as Platform>::text_scale_factor(&self.0)
++    }
++    fn on_text_scale_factor_change(&self, callback: Box<dyn FnMut()>) {
++        <AndroidPlatform as Platform>::on_text_scale_factor_change(&self.0, callback)
++    }
+     fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>) {
+         <AndroidPlatform as Platform>::on_keyboard_layout_change(&self.0, callback)
+     }
+diff --git a/src/ios/mod.rs b/src/ios/mod.rs
+index cb1c8c0..74154cb 100644
+--- a/src/ios/mod.rs
++++ b/src/ios/mod.rs
+@@ -18,6 +18,7 @@ pub mod ffi;
+ mod platform;
+ pub mod platform_view;
+ mod text_input;
++mod text_scale;
+ mod text_system;
+ pub mod util;
+ mod window;
+diff --git a/src/ios/platform.rs b/src/ios/platform.rs
+index 21e2153..4db628b 100644
+--- a/src/ios/platform.rs
++++ b/src/ios/platform.rs
+@@ -370,6 +370,14 @@ impl Platform for IosPlatform {
+         Task::ready(Err(anyhow!("Keychain not yet implemented for iOS")))
+     }
+ 
++    fn text_scale_factor(&self) -> f32 {
++        super::text_scale::factor()
++    }
++
++    fn on_text_scale_factor_change(&self, callback: Box<dyn FnMut()>) {
++        super::text_scale::watch(callback)
++    }
++
+     fn on_keyboard_layout_change(&self, _callback: Box<dyn FnMut()>) {
+         // iOS handles keyboard layout changes differently
+     }
+diff --git b/src/ios/text_scale.rs b/src/ios/text_scale.rs
+new file mode 100644
+index 0000000..d775829
+--- /dev/null
++++ b/src/ios/text_scale.rs
+@@ -0,0 +1,45 @@
++//! Dynamic Type: the person's text size, and when they change it.
++
++use objc2::runtime::AnyObject;
++use objc2::{class, msg_send};
++use std::{cell::RefCell, ptr};
++
++thread_local! {
++    static CHANGED: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
++}
++
++/// How much larger than by default body text is (17 points as shipped).
++pub(super) fn factor() -> f32 {
++    unsafe {
++        let metrics: *mut AnyObject = msg_send![class!(UIFontMetrics), defaultMetrics];
++        let scaled: f64 = msg_send![metrics, scaledValueForValue: 17.0_f64];
++        (scaled / 17.0) as f32
++    }
++}
++
++/// Calls `callback`, on the main thread, when the content size category changes.
++pub(super) fn watch(callback: Box<dyn FnMut()>) {
++    static OBSERVE: std::sync::Once = std::sync::Once::new();
++    CHANGED.with(|changed| *changed.borrow_mut() = Some(callback));
++    OBSERVE.call_once(|| unsafe {
++        let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
++        let block = block2::RcBlock::new(|_: *mut AnyObject| {
++            let callback = CHANGED.with(|changed| changed.borrow_mut().take());
++            if let Some(mut callback) = callback {
++                callback();
++                CHANGED.with(|changed| {
++                    changed.borrow_mut().get_or_insert(callback);
++                });
++            }
++        });
++        let name = crate::ios::util::nsstring("UIContentSizeCategoryDidChangeNotification");
++        let _: *mut AnyObject = msg_send![center,
++            addObserverForName: name,
++            object: ptr::null::<AnyObject>(),
++            queue: ptr::null::<AnyObject>(),
++            usingBlock: &*block
++        ];
++        // Observing for the app's lifetime.
++        std::mem::forget(block);
++    });
++}

@@ -163,6 +163,10 @@ struct AndroidPlatformState {
     /// Called when the keyboard layout changes.
     keyboard_layout_callback: Option<Box<dyn FnMut() + Send>>,
 
+    /// The system's font size setting, once asked for, and what to call when it changes.
+    font_scale: Option<f32>,
+    text_scale_callback: Option<Box<dyn FnMut() + Send>>,
+
     /// Called once when `MainEvent::InitWindow` has successfully created the
     /// native window.  This is where the user should set up their GPUI views.
     /// The callback receives the `Arc<AndroidWindow>` that was just created.
@@ -451,6 +455,8 @@ impl AndroidPlatform {
                 reopen_callback: None,
                 open_urls_callback: None,
                 keyboard_layout_callback: None,
+                font_scale: None,
+                text_scale_callback: None,
                 on_init_window_callback: None,
                 is_active: false,
                 headless,
@@ -603,6 +609,22 @@ impl AndroidPlatform {
         if let Some(mut cb) = callback {
             cb();
             self.state.lock().keyboard_layout_callback.get_or_insert(cb);
+        }
+    }
+
+    /// Reads the font size setting again and says so if it changed.
+    pub fn notify_text_scale_change(&self) {
+        let scale = super::jni::query_font_scale();
+        let callback = {
+            let mut state = self.state.lock();
+            if state.font_scale.replace(scale) == Some(scale) {
+                return;
+            }
+            state.text_scale_callback.take()
+        };
+        if let Some(mut cb) = callback {
+            cb();
+            self.state.lock().text_scale_callback.get_or_insert(cb);
         }
     }
 
@@ -1359,6 +1381,22 @@ impl Platform for AndroidPlatform {
         Rc::new(AndroidKeyboardMapper)
     }
 
+    fn text_scale_factor(&self) -> f32 {
+        let known = self.state.lock().font_scale;
+        known.unwrap_or_else(|| {
+            let scale = super::jni::query_font_scale();
+            self.state.lock().font_scale = Some(scale);
+            scale
+        })
+    }
+
+    fn on_text_scale_factor_change(&self, callback: Box<dyn FnMut()>) {
+        self.state.lock().text_scale_callback = Some(unsafe {
+            // SAFETY: called on the main thread only, as the keyboard layout's.
+            std::mem::transmute::<Box<dyn FnMut()>, Box<dyn FnMut() + Send>>(callback)
+        });
+    }
+
     fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>) {
         self.state.lock().keyboard_layout_callback = Some(unsafe {
             std::mem::transmute::<Box<dyn FnMut()>, Box<dyn FnMut() + Send>>(callback)
@@ -1584,6 +1622,12 @@ impl Platform for SharedPlatform {
     }
     fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
         <AndroidPlatform as Platform>::keyboard_mapper(&self.0)
+    }
+    fn text_scale_factor(&self) -> f32 {
+        <AndroidPlatform as Platform>::text_scale_factor(&self.0)
+    }
+    fn on_text_scale_factor_change(&self, callback: Box<dyn FnMut()>) {
+        <AndroidPlatform as Platform>::on_text_scale_factor_change(&self.0, callback)
     }
     fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>) {
         <AndroidPlatform as Platform>::on_keyboard_layout_change(&self.0, callback)

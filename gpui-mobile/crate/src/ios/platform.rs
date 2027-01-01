@@ -370,6 +370,14 @@ impl Platform for IosPlatform {
         Task::ready(Err(anyhow!("Keychain not yet implemented for iOS")))
     }
 
+    fn text_scale_factor(&self) -> f32 {
+        super::text_scale::factor()
+    }
+
+    fn on_text_scale_factor_change(&self, callback: Box<dyn FnMut()>) {
+        super::text_scale::watch(callback)
+    }
+
     fn on_keyboard_layout_change(&self, _callback: Box<dyn FnMut()>) {
         // iOS handles keyboard layout changes differently
     }

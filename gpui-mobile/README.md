@@ -107,6 +107,14 @@ Remove with `gpui` 0008.
 
 Remove when upstream sends `ratio - 1`.
 
+### 0009 The phone's text size
+
+`src/android/` and `src/ios/`. `Platform::text_scale_factor` is Android's
+`Configuration.fontScale` and iOS's body text size over its 17 points, and
+`on_text_scale_factor_change` is called when either changes while the app runs.
+
+Remove when upstream reports them.
+
 ## Upgrading
 
 Change `commit` in `UPSTREAM`, then:

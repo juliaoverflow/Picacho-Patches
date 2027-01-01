@@ -444,6 +444,41 @@ pub fn query_night_mode_via_jni() -> bool {
     is_dark
 }
 
+// ── text size query ──────────────────────────────────────────────────────────
+
+/// The system's font size setting, `Configuration.fontScale` (1.0 by default). Since
+/// Android 14 the system's own views scale large text by less; this is the setting itself.
+pub fn query_font_scale() -> f32 {
+    let scale = with_env(|env| {
+        let activity = activity(env)?;
+        env.with_local_frame(8, |env| {
+            let resources = env
+                .call_method(
+                    &activity,
+                    jni::jni_str!("getResources"),
+                    jni::jni_sig!("()Landroid/content/res/Resources;"),
+                    &[],
+                )?
+                .l()?;
+            let config = env
+                .call_method(
+                    &resources,
+                    jni::jni_str!("getConfiguration"),
+                    jni::jni_sig!("()Landroid/content/res/Configuration;"),
+                    &[],
+                )?
+                .l()?;
+            env.get_field(&config, jni::jni_str!("fontScale"), jni::jni_sig!("F"))?
+                .f()
+        })
+        .map_err(|e: jni::errors::Error| e.to_string())
+    });
+    scale.unwrap_or_else(|e| {
+        log::warn!("no font scale: {e}");
+        1.0
+    })
+}
+
 // ── input event processing ────────────────────────────────────────────────────
 
 /// Process input events from the `AndroidApp` and dispatch them to the window.
@@ -813,6 +848,7 @@ pub fn run_event_loop(app: &AndroidApp) {
             }
             if let Some(platform) = PLATFORM.get() {
                 platform.notify_keyboard_layout_change();
+                platform.notify_text_scale_change();
                 let is_dark = query_night_mode_via_jni();
                 if let Some(win) = platform.primary_window() {
                     let appearance = if is_dark {
