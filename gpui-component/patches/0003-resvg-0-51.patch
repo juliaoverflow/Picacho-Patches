@@ -1,0 +1,29 @@
+resvg 0.51, as gpui draws with (Windows native menu icons)
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 8804674..59a21e0 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -691,7 +691,7 @@ package = "gpui_platform_apple"
+ version = "0.6.2"
+ 
+ [target.'cfg(target_os = "windows")'.dependencies.resvg]
+-version = "0.49.0"
++version = "0.51.0"
+ 
+ [target.'cfg(target_os = "windows")'.dependencies.windows]
+ version = "0.62"
+diff --git a/src/native_menu/windows.rs b/src/native_menu/windows.rs
+index 55596d9..a18403f 100644
+--- a/src/native_menu/windows.rs
++++ b/src/native_menu/windows.rs
+@@ -419,7 +419,8 @@ fn hwnd_ptr(window: &Window) -> Option<isize> {
+ unsafe fn rasterize_svg(data: &[u8], image_px: u32) -> Option<HBITMAP> {
+     use resvg::{tiny_skia, usvg};
+ 
+-    let tree = usvg::Tree::from_data(data, &usvg::Options::default()).ok()?;
++    let (options, resolvers) = (usvg::Options::default(), usvg::Resolvers::default());
++    let tree = usvg::Tree::from_data(data, &options, &resolvers).ok()?;
+ 
+     let size = image_px;
+     let mut pixmap = tiny_skia::Pixmap::new(size, size)?;

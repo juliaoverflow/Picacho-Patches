@@ -419,7 +419,8 @@ fn hwnd_ptr(window: &Window) -> Option<isize> {
 unsafe fn rasterize_svg(data: &[u8], image_px: u32) -> Option<HBITMAP> {
     use resvg::{tiny_skia, usvg};
 
-    let tree = usvg::Tree::from_data(data, &usvg::Options::default()).ok()?;
+    let (options, resolvers) = (usvg::Options::default(), usvg::Resolvers::default());
+    let tree = usvg::Tree::from_data(data, &options, &resolvers).ok()?;
 
     let size = image_px;
     let mut pixmap = tiny_skia::Pixmap::new(size, size)?;

@@ -34,6 +34,12 @@ the start (the default) is on the right in a right-to-left window.
 
 Remove when upstream resolves alignment against GPUI's layout direction.
 
+### 0003 resvg 0.51
+
+The Windows native menu's icons are drawn with the `resvg` that `gpui` 0013 uses.
+
+Remove when gpui-component takes `resvg` 0.51.
+
 ## Upgrading
 
 ```sh
