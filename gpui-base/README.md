@@ -68,6 +68,18 @@ Needs `gpui` 0009 for the positions to be found quickly in a long line.
 
 Tests in `src/text/inline/link_target_tests.rs`.
 
+### 0005 html5ever 0.40
+
+`html5ever` 0.27 and `markup5ever_rcdom` 0.3.0 were the only users of a dozen
+old crates (`phf` 0.11, `string_cache` 0.8, `tendril` 0.4, `xml5ever` and
+others). HTML is read with 0.40 and 0.40.1, as the HTML standard reads it now:
+what a `select` may hold has changed, and unclosed formatting before `svg` or
+`math` is reopened.
+
+`Cargo.toml` and three type hints in `src/text/format/html5minify/mod.rs`.
+
+Remove when gpui-base takes them.
+
 ## Upgrading
 
 ```sh

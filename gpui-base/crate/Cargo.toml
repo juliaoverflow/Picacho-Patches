@@ -117,7 +117,7 @@ version = "=0.3.16"
 package = "gpui-pre-macros"
 
 [dependencies.html5ever]
-version = "0.27"
+version = "0.40"
 
 [dependencies.image]
 version = "0.25"
@@ -139,7 +139,7 @@ version = "1.0.0"
 features = ["serde"]
 
 [dependencies.markup5ever_rcdom]
-version = "0.3.0"
+version = "0.40.1"
 
 [dependencies.num-traits]
 version = "0.2"

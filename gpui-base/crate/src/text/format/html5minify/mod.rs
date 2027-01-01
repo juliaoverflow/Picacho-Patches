@@ -347,7 +347,7 @@ where
                     }
                     NodeData::Comment { .. } if !self.preserve_comments => None,
                     NodeData::Element { name, .. } => Some(matches!(
-                        name.local.as_ref().to_ascii_lowercase().as_str(),
+                        (*name.local).to_ascii_lowercase().as_str(),
                         "address"
                             | "article"
                             | "aside"
@@ -576,12 +576,12 @@ where
     fn write_qualified_name(&mut self, name: &QualName) -> io::Result<()> {
         if let Some(prefix) = &name.prefix {
             self.w
-                .write_all(prefix.as_ref().to_ascii_lowercase().as_bytes())?;
+                .write_all((**prefix).to_ascii_lowercase().as_bytes())?;
             self.w.write_all(b":")?;
         }
 
         self.w
-            .write_all(name.local.as_ref().to_ascii_lowercase().as_bytes())
+            .write_all((*name.local).to_ascii_lowercase().as_bytes())
     }
 
     fn write_start_tag(&mut self, name: &QualName, attrs: &[Attribute]) -> io::Result<()> {
@@ -818,7 +818,7 @@ fn p_parent_allows_end_tag_omission(parent: &Node) -> bool {
         return true;
     };
 
-    let name = name.local.as_ref().to_ascii_lowercase();
+    let name = (*name.local).to_ascii_lowercase();
 
     !name.contains('-')
         && !matches!(
