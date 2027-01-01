@@ -3260,6 +3260,8 @@ impl<M: InputModeKind> InputBaseState<M> {
                 self.takes_scroll(event, delta, false, now, cx)
             }
         };
+        let area = gpui::ScrollAreaId::from(cx.entity_id());
+        let takes = takes && window.scroll_area(event, cx).is_none_or(|to| to == area);
         let mut start = std::mem::take(&mut self.wheel_start);
         if !takes {
             if self.diagnostic_popover.take().is_some() {
@@ -3286,6 +3288,9 @@ impl<M: InputModeKind> InputBaseState<M> {
             }
         }
         let bounces = self.bounces(event, delta, cx);
+        if bounces && delta.y != px(0.) {
+            window.take_scroll_gesture(area);
+        }
         if bounces
             && event.touch_phase == gpui::TouchPhase::Started
             && delta == Point::default()
@@ -3442,6 +3447,41 @@ impl<M: InputModeKind> InputBaseState<M> {
                 self.input_bounds.size.width,
                 self.text_align,
             ) != x
+        }
+    }
+
+    /// How far the text can still go, on each axis, as
+    /// [`Self::takes_scroll`] has it.
+    pub(super) fn scroll_room(&self) -> gpui::ScrollRoom {
+        // Further than any text goes.
+        const FAR: f32 = 1e9;
+        let x = self.scroll_handle.offset().x;
+        let clamp_x = |to: Pixels| {
+            super::element::clamp_horizontal_scroll_offset(
+                to,
+                self.scroll_size.width,
+                self.input_bounds.size.width,
+                self.text_align,
+            )
+        };
+        let y = self.effective_scroll_y_f64();
+        let clamp_y = |to: f64| {
+            super::element::clamp_vertical_scroll_offset_f64(
+                to,
+                self.content_height_f64(),
+                f64::from(f32::from(self.input_bounds.size.height)),
+            )
+        };
+        let far = f64::from(FAR);
+        gpui::ScrollRoom {
+            vertical: self.is_multi_line().then(|| {
+                let room = |to: f64| px((clamp_y(to) - y).abs() as f32);
+                (room(y + far), room(y - far))
+            }),
+            horizontal: Some((
+                (clamp_x(x + px(FAR)) - x).max(px(0.)),
+                (x - clamp_x(x - px(FAR))).max(px(0.)),
+            )),
         }
     }
 

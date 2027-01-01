@@ -79,9 +79,18 @@ pub trait ScrollbarHandle: 'static {
     fn start_drag(&self) {}
     /// Called when end dragging the scrollbar thumb.
     fn end_drag(&self) {}
+    /// Names the area to [`Window::scroll_goes_to`], for the wheel areas
+    /// that move it themselves.
+    fn scroll_area_id(&self) -> Option<gpui::ScrollAreaId> {
+        None
+    }
 }
 
 impl ScrollbarHandle for ScrollHandle {
+    fn scroll_area_id(&self) -> Option<gpui::ScrollAreaId> {
+        Some(self.area_id())
+    }
+
     fn viewport_bounds(&self) -> Bounds<Pixels> {
         self.bounds()
     }
@@ -100,6 +109,10 @@ impl ScrollbarHandle for ScrollHandle {
 }
 
 impl ScrollbarHandle for UniformListScrollHandle {
+    fn scroll_area_id(&self) -> Option<gpui::ScrollAreaId> {
+        Some(self.0.borrow().base_handle.area_id())
+    }
+
     fn viewport_bounds(&self) -> Bounds<Pixels> {
         self.0.borrow().base_handle.bounds()
     }
@@ -119,6 +132,10 @@ impl ScrollbarHandle for UniformListScrollHandle {
 }
 
 impl ScrollbarHandle for ListState {
+    fn scroll_area_id(&self) -> Option<gpui::ScrollAreaId> {
+        Some(self.area_id())
+    }
+
     fn viewport_bounds(&self) -> Bounds<Pixels> {
         ListState::viewport_bounds(self)
     }

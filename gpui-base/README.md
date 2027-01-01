@@ -80,6 +80,19 @@ what a `select` may hold has changed, and unclosed formatting before `svg` or
 
 Remove when gpui-base takes them.
 
+### 0006 One scroll area at a time
+
+What scrolls without `gpui`'s own elements asks it which area a gesture belongs
+to (`gpui` 0016, which this needs): text fields (`src/input/base/`),
+`ScrollBounce`, `VirtualList` and `ScrollableMask`. `ScrollbarHandle` names its
+area (`scroll_area_id`). A vertical wheel over a sideways strip now turns it
+only where nothing goes up and down.
+
+Upstream's tests of a box handing its wheel on in mid-gesture now pause between
+gestures.
+
+Remove with `gpui` 0016.
+
 ## Upgrading
 
 ```sh

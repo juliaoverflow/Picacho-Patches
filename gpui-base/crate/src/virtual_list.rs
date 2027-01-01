@@ -67,6 +67,10 @@ impl VirtualListScrollHandle {
 }
 
 impl crate::ScrollbarHandle for VirtualListScrollHandle {
+    fn scroll_area_id(&self) -> Option<gpui::ScrollAreaId> {
+        Some(self.base_handle.area_id())
+    }
+
     fn viewport_bounds(&self) -> Bounds<Pixels> {
         self.base_handle.bounds()
     }
@@ -838,6 +842,7 @@ impl VirtualList {
         let axis = self.axis;
         let handle = self.scroll_handle.base_handle.clone();
         let key = self.scroll_handle.scroll_key();
+        let area = handle.area_id();
         let id = hitbox.id;
         // Registered before the base paints: capture runs before the
         // children claim, and bubble runs after the base's own handler.
@@ -873,10 +878,13 @@ impl VirtualList {
                     && max > px(0.)
                     && has_room
                     && !crate::scroll_bounce::owner_scrolls(key, cx)
+                    && window.scroll_held(event, cx).is_none_or(|held| held == area)
                 {
                     crate::scroll_bounce::claim_scroll(id, Some(key), false, event, window, cx);
                 }
-            } else if crate::scroll_bounce::take_scroll(id, event, cx).is_some() {
+            } else if crate::scroll_bounce::take_scroll(id, event, cx).is_some()
+                && window.scroll_area(event, cx).is_none_or(|to| to == area)
+            {
                 cx.stop_propagation();
             }
         });

@@ -1391,6 +1391,10 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 if !hitbox.should_handle_scroll(window) {
                     return;
                 }
+                // One area at a time scrolls (`Window::scroll_goes_to`).
+                let area = gpui::ScrollAreaId::from(state.entity_id());
+                let room = state.read(cx).scroll_room();
+                window.offer_scroll(area, room);
                 let now = cx.background_executor().now();
                 let claimed_around = crate::scroll_bounce::claimed_around(hitbox, window, cx);
                 let (takes, held) = state.update(cx, |state, cx| {
@@ -1401,6 +1405,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                     )
                 });
                 let takes = takes
+                    && window.scroll_area(event, cx).is_none_or(|to| to == area)
                     && crate::scroll_bounce::claim_scroll(hitbox, None, held, event, window, cx);
                 state.update(cx, |state, _| {
                     state.wheel_taken = Some(takes);
@@ -7783,6 +7788,8 @@ mod tests {
         // Until the area around it moves, so the textarea stays under the
         // pointer.
         for _ in 0..40 {
+            // A gesture stays with what it began on; these are one each.
+            cx.executor().advance_clock(Duration::from_millis(600));
             swipe_at_textarea(&mut cx, -40., gpui::TouchPhase::Moved);
             if outer.offset().y < px(0.) {
                 break;
@@ -7795,6 +7802,7 @@ mod tests {
         );
         let end = cx.update(|_, cx| textarea.read(cx).scroll_handle.offset().y);
         let outer_end = outer.offset().y;
+        cx.executor().advance_clock(Duration::from_millis(600));
         swipe_at_textarea(&mut cx, 40., gpui::TouchPhase::Moved);
         let back = cx.update(|_, cx| textarea.read(cx).scroll_handle.offset().y);
         assert!(back > end, "scrolling back moves the textarea again");
@@ -7819,6 +7827,7 @@ mod tests {
         let mut cx = VisualTestContext::from_window(window.into(), cx);
         cx.update(|window, cx| window.draw(cx).clear(cx));
         for _ in 0..40 {
+            cx.executor().advance_clock(Duration::from_millis(600));
             cx.simulate_event(gpui::ScrollEvent {
                 position: point(px(100.), px(160.)),
                 delta: gpui::ScrollDelta::Lines(point(0., -3.)),

@@ -1,0 +1,476 @@
+Text fields, bouncing areas, virtual lists and scroll masks ask gpui which area a scroll belongs to (gpui 0016) before they move.
+
+diff --git a/src/input/base/element.rs b/src/input/base/element.rs
+index 9c920a9..646d5e2 100644
+--- a/src/input/base/element.rs
++++ b/src/input/base/element.rs
+@@ -1391,6 +1391,10 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
+                 if !hitbox.should_handle_scroll(window) {
+                     return;
+                 }
++                // One area at a time scrolls (`Window::scroll_goes_to`).
++                let area = gpui::ScrollAreaId::from(state.entity_id());
++                let room = state.read(cx).scroll_room();
++                window.offer_scroll(area, room);
+                 let now = cx.background_executor().now();
+                 let claimed_around = crate::scroll_bounce::claimed_around(hitbox, window, cx);
+                 let (takes, held) = state.update(cx, |state, cx| {
+@@ -1401,6 +1405,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
+                     )
+                 });
+                 let takes = takes
++                    && window.scroll_area(event, cx).is_none_or(|to| to == area)
+                     && crate::scroll_bounce::claim_scroll(hitbox, None, held, event, window, cx);
+                 state.update(cx, |state, _| {
+                     state.wheel_taken = Some(takes);
+@@ -7783,6 +7788,8 @@ mod tests {
+         // Until the area around it moves, so the textarea stays under the
+         // pointer.
+         for _ in 0..40 {
++            // A gesture stays with what it began on; these are one each.
++            cx.executor().advance_clock(Duration::from_millis(600));
+             swipe_at_textarea(&mut cx, -40., gpui::TouchPhase::Moved);
+             if outer.offset().y < px(0.) {
+                 break;
+@@ -7795,6 +7802,7 @@ mod tests {
+         );
+         let end = cx.update(|_, cx| textarea.read(cx).scroll_handle.offset().y);
+         let outer_end = outer.offset().y;
++        cx.executor().advance_clock(Duration::from_millis(600));
+         swipe_at_textarea(&mut cx, 40., gpui::TouchPhase::Moved);
+         let back = cx.update(|_, cx| textarea.read(cx).scroll_handle.offset().y);
+         assert!(back > end, "scrolling back moves the textarea again");
+@@ -7819,6 +7827,7 @@ mod tests {
+         let mut cx = VisualTestContext::from_window(window.into(), cx);
+         cx.update(|window, cx| window.draw(cx).clear(cx));
+         for _ in 0..40 {
++            cx.executor().advance_clock(Duration::from_millis(600));
+             cx.simulate_event(gpui::ScrollEvent {
+                 position: point(px(100.), px(160.)),
+                 delta: gpui::ScrollDelta::Lines(point(0., -3.)),
+diff --git a/src/input/base/state.rs b/src/input/base/state.rs
+index ccdd7c4..117b83d 100644
+--- a/src/input/base/state.rs
++++ b/src/input/base/state.rs
+@@ -3260,6 +3260,8 @@ impl<M: InputModeKind> InputBaseState<M> {
+                 self.takes_scroll(event, delta, false, now, cx)
+             }
+         };
++        let area = gpui::ScrollAreaId::from(cx.entity_id());
++        let takes = takes && window.scroll_area(event, cx).is_none_or(|to| to == area);
+         let mut start = std::mem::take(&mut self.wheel_start);
+         if !takes {
+             if self.diagnostic_popover.take().is_some() {
+@@ -3286,6 +3288,9 @@ impl<M: InputModeKind> InputBaseState<M> {
+             }
+         }
+         let bounces = self.bounces(event, delta, cx);
++        if bounces && delta.y != px(0.) {
++            window.take_scroll_gesture(area);
++        }
+         if bounces
+             && event.touch_phase == gpui::TouchPhase::Started
+             && delta == Point::default()
+@@ -3445,6 +3450,41 @@ impl<M: InputModeKind> InputBaseState<M> {
+         }
+     }
+ 
++    /// How far the text can still go, on each axis, as
++    /// [`Self::takes_scroll`] has it.
++    pub(super) fn scroll_room(&self) -> gpui::ScrollRoom {
++        // Further than any text goes.
++        const FAR: f32 = 1e9;
++        let x = self.scroll_handle.offset().x;
++        let clamp_x = |to: Pixels| {
++            super::element::clamp_horizontal_scroll_offset(
++                to,
++                self.scroll_size.width,
++                self.input_bounds.size.width,
++                self.text_align,
++            )
++        };
++        let y = self.effective_scroll_y_f64();
++        let clamp_y = |to: f64| {
++            super::element::clamp_vertical_scroll_offset_f64(
++                to,
++                self.content_height_f64(),
++                f64::from(f32::from(self.input_bounds.size.height)),
++            )
++        };
++        let far = f64::from(FAR);
++        gpui::ScrollRoom {
++            vertical: self.is_multi_line().then(|| {
++                let room = |to: f64| px((clamp_y(to) - y).abs() as f32);
++                (room(y + far), room(y - far))
++            }),
++            horizontal: Some((
++                (clamp_x(x + px(FAR)) - x).max(px(0.)),
++                (x - clamp_x(x - px(FAR))).max(px(0.)),
++            )),
++        }
++    }
++
+     /// Observe new starts even outside the text, so a former owner lets go
+     /// when a different area acquires the new gesture.
+     pub(super) fn begin_scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+diff --git a/src/scroll_bounce.rs b/src/scroll_bounce.rs
+index a94db68..62a46d6 100644
+--- a/src/scroll_bounce.rs
++++ b/src/scroll_bounce.rs
+@@ -5,7 +5,8 @@ use crate::{OngoingScrollExt as _, ScrollbarHandle};
+ use gpui::{
+     AnyElement, App, Bounds, ContentMask, DispatchPhase, Element, ElementId, EntityId, Global,
+     GlobalElementId, Hitbox, HitboxBehavior, HitboxId, InspectorElementId, IntoElement, LayoutId,
+-    OngoingScroll, Pixels, Point, ScrollDelta, ScrollEvent, TouchPhase, Window, WindowId, point,
++    OngoingScroll, Pixels, Point, ScrollAreaId, ScrollDelta, ScrollEvent, ScrollRoom, TouchPhase,
++    Window, WindowId, point,
+     px,
+ };
+ #[cfg(not(target_family = "wasm"))]
+@@ -534,6 +535,20 @@ pub(crate) fn claim_scroll(
+     true
+ }
+ 
++/// Whether the gesture isn't already another area's than `area`.
++fn not_held_elsewhere(
++    area: Option<ScrollAreaId>,
++    event: &ScrollEvent,
++    window: &Window,
++    cx: &App,
++) -> bool {
++    area.is_none_or(|area| {
++        window
++            .scroll_held(event, cx)
++            .is_none_or(|held| held == area)
++    })
++}
++
+ /// Finish the selected claim before its consumer can stop propagation or
+ /// return early. A zero start remains pending until movement acquires it.
+ pub(crate) fn take_scroll(hitbox: HitboxId, event: &ScrollEvent, cx: &mut App) -> Option<bool> {
+@@ -737,6 +752,7 @@ impl Element for ScrollBounce {
+             let key = self.key;
+             let bounces = self.enabled && !cx.reduce_motion();
+             let view = window.current_view();
++            let area = handle.scroll_area_id();
+             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                 observe_scroll(event, phase, window, cx);
+                 if phase != DispatchPhase::Capture {
+@@ -766,6 +782,15 @@ impl Element for ScrollBounce {
+                 if !hitbox.should_handle_scroll(window) {
+                     return;
+                 }
++                if let Some(area) = area {
++                    let max = max_scroll_extent(handle.as_ref());
++                    let before = (-handle.offset().y).clamp(px(0.), max);
++                    let room = ScrollRoom {
++                        vertical: Some((before, max - before)),
++                        horizontal: None,
++                    };
++                    window.offer_scroll(area, room);
++                }
+                 let claimed_around = claimed_around(hitbox, window, cx);
+                 let state = state.borrow();
+                 let takes = takes_wheel(
+@@ -783,7 +808,7 @@ impl Element for ScrollBounce {
+                             .wheel_hold
+                             .holds(event, cx.background_executor().now()));
+                 drop(state);
+-                if takes {
++                if takes && not_held_elsewhere(area, event, window, cx) {
+                     claim_scroll(hitbox, key, held, event, window, cx);
+                 }
+             });
+@@ -794,6 +819,7 @@ impl Element for ScrollBounce {
+             let handle = self.handle.clone();
+             let view = window.current_view();
+             let on_scroll = self.on_scroll.clone();
++            let area = handle.scroll_area_id();
+             let mut before = 0.;
+             let mut allow_end_bounce = false;
+             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+@@ -861,7 +887,9 @@ impl Element for ScrollBounce {
+                         cx.stop_propagation();
+                         return;
+                     }
+-                    if state.physics.offset() != 0. {
++                    if state.physics.offset() != 0.
++                        && not_held_elsewhere(area, event, window, cx)
++                    {
+                         // Outside a gesture (a phaseless wheel once suppression
+                         // lifts) a packet grabs the returning edge and lets it
+                         // go again, as it would at rest.
+@@ -910,8 +938,13 @@ impl Element for ScrollBounce {
+                         || (requested < 0. && offset.y == -max);
+                     let residual =
+                         (requested - (after - before)).clamp(requested.min(0.), requested.max(0.));
++                    // A child that didn't move because the gesture is
++                    // another area's isn't at its end.
+                     if at_outward_edge
+                         && residual.abs() > 0.01
++                        && area.is_none_or(|area| {
++                            window.scroll_area(event, cx).is_none_or(|to| to == area)
++                        })
+                         && (!state.physics.suppress_momentum || allow_end_bounce)
+                     {
+                         let dragging = state.physics.dragging;
+@@ -951,6 +984,7 @@ impl Element for ScrollBounce {
+             let handle = self.handle.clone();
+             let view = window.current_view();
+             let on_scroll = self.on_scroll.clone();
++            let area = handle.scroll_area_id();
+             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                 if phase != DispatchPhase::Capture || !hitbox.should_handle_scroll(window) {
+                     return;
+@@ -958,6 +992,11 @@ impl Element for ScrollBounce {
+                 let Some(start) = take_scroll(hitbox, event, cx) else {
+                     return;
+                 };
++                if let Some(area) = area
++                    && window.scroll_area(event, cx).is_some_and(|to| to != area)
++                {
++                    return;
++                }
+                 let mut delta =
+                     crate::event::wheel_pixels(event.delta, window.line_height(), bounds.size);
+                 let precise = event.delta.precise();
+@@ -1038,6 +1077,13 @@ impl Element for ScrollBounce {
+                         },
+                     )
+                 };
++                if bounces
++                    && precise
++                    && delta.y != px(0.)
++                    && let Some(area) = area
++                {
++                    window.take_scroll_gesture(area);
++                }
+                 let acquired = delta.y != px(0.) || state.overscroll.is_dragging();
+                 state
+                     .wheel_hold
+@@ -1455,6 +1501,7 @@ mod tests {
+         assert!(areas.inner.bounds().origin.y < inner_origin);
+         // Outside the inner area, the outer one scrolls.
+         scroll_at(cx, 150., 0., TouchPhase::Ended);
++        cx.executor().advance_clock(Duration::from_millis(300));
+         scroll_at(cx, 20., -50., TouchPhase::Moved);
+         assert_eq!(areas.outer.offset().y, px(-50.));
+     }
+diff --git a/src/scrollable_mask.rs b/src/scrollable_mask.rs
+index a935a9c..94f5dcd 100644
+--- a/src/scrollable_mask.rs
++++ b/src/scrollable_mask.rs
+@@ -6,7 +6,7 @@ use web_time::Instant;
+ use gpui::{
+     App, Axis, BorderStyle, Bounds, ContentMask, Edges, Element, ElementId, GlobalElementId,
+     Hitbox, Hsla, InteractiveElement as _, IntoElement, IsZero as _, LayoutId, OngoingScroll,
+-    PaintQuad, ParentElement as _, Point, Position, ScrollDelta, ScrollEvent, ScrollHandle,
++    PaintQuad, ParentElement as _, Point, Position, ScrollDelta, ScrollEvent, ScrollHandle, ScrollRoom,
+     StatefulInteractiveElement as _, Style, StyleRefinement, Styled as _, Window, div, px,
+     relative,
+ };
+@@ -396,6 +396,24 @@ impl<H: ScrollbarHandle + Clone> ScrollableMask<H> {
+     }
+ }
+ 
++/// How far the mask's content can still move along its axis.
++fn mask_room(handle: &impl ScrollbarHandle, horizontal: bool) -> ScrollRoom {
++    let viewport = handle.viewport_bounds().size;
++    let content = handle.content_size();
++    let (offset, max) = if horizontal {
++        (handle.offset().x, content.width - viewport.width)
++    } else {
++        (handle.offset().y, content.height - viewport.height)
++    };
++    let max = max.max(px(0.));
++    let before = (-offset).clamp(px(0.), max);
++    let room = Some((before, max - before));
++    ScrollRoom {
++        vertical: room.filter(|_| !horizontal),
++        horizontal: room.filter(|_| horizontal),
++    }
++}
++
+ impl<H: ScrollbarHandle + Clone> Element for ScrollableMask<H> {
+     type RequestLayoutState = ();
+     type PrepaintState = Hitbox;
+@@ -505,6 +523,15 @@ impl<H: ScrollbarHandle + Clone> Element for ScrollableMask<H> {
+                         return;
+                     }
+ 
++                    // One area at a time scrolls; a vertical wheel turns a
++                    // strip only where nothing goes up and down.
++                    if let Some(area) = scroll_handle.scroll_area_id() {
++                        window.offer_scroll(area, mask_room(&scroll_handle, is_horizontal));
++                        if !window.scroll_goes_to(area, event, cx) {
++                            return;
++                        }
++                    }
++
+                     let mut offset = scroll_handle.offset();
+                     let viewport = scroll_handle.viewport_bounds().size;
+ 
+@@ -1366,6 +1393,8 @@ mod tests {
+     struct VerticalWheelTest {
+         strip: ScrollHandle,
+         page: ScrollHandle,
++        /// How much of the page is below the strip.
++        below: Pixels,
+     }
+ 
+     impl Render for VerticalWheelTest {
+@@ -1393,17 +1422,24 @@ mod tests {
+                         )
+                         .child(ScrollableMask::vertical_wheel(&self.strip)),
+                 )
+-                .child(div().h(px(200.)))
++                .child(div().h(self.below))
+         }
+     }
+ 
+     fn vertical_wheel_test(
+         cx: &mut TestAppContext,
++    ) -> (&mut VisualTestContext, ScrollHandle, ScrollHandle) {
++        vertical_wheel_page(cx, px(200.))
++    }
++
++    fn vertical_wheel_page(
++        cx: &mut TestAppContext,
++        below: Pixels,
+     ) -> (&mut VisualTestContext, ScrollHandle, ScrollHandle) {
+         let (strip, page) = (ScrollHandle::new(), ScrollHandle::new());
+         let (_, cx) = cx.add_window_view({
+             let (strip, page) = (strip.clone(), page.clone());
+-            move |_, _| VerticalWheelTest { strip, page }
++            move |_, _| VerticalWheelTest { strip, page, below }
+         });
+         cx.run_until_parked();
+         cx.update(|window, cx| window.draw(cx).clear(cx));
+@@ -1420,21 +1456,25 @@ mod tests {
+     }
+ 
+     #[gpui::test]
+-    fn vertical_wheel_scrolls_the_strip_and_then_the_parent(cx: &mut TestAppContext) {
++    fn vertical_wheel_over_a_strip_in_a_page_that_scrolls_is_the_pages(cx: &mut TestAppContext) {
+         let (cx, strip, page) = vertical_wheel_test(cx);
++        wheel(cx, ScrollDelta::Lines(point(0., -1.)));
++        assert_eq!(strip.offset().x, px(0.));
++        assert!(page.offset().y < px(0.));
++    }
++
++    #[gpui::test]
++    fn vertical_wheel_turns_the_strip_where_nothing_goes_up_and_down(cx: &mut TestAppContext) {
++        let (cx, strip, page) = vertical_wheel_page(cx, px(0.));
+         let line_height = cx.update(|window, _| window.line_height());
+ 
+         wheel(cx, ScrollDelta::Lines(point(0., -1.)));
+         assert_eq!(strip.offset().x, -line_height);
+         assert_eq!(page.offset().y, px(0.));
+ 
+-        // Past the strip's end, the wheel scrolls the page.
+         wheel(cx, ScrollDelta::Lines(point(0., -100.)));
+         assert_eq!(strip.offset().x, px(-200.));
+         assert_eq!(page.offset().y, px(0.));
+-        wheel(cx, ScrollDelta::Lines(point(0., -1.)));
+-        assert_eq!(strip.offset().x, px(-200.));
+-        assert!(page.offset().y < px(0.));
+ 
+         // A delta that is no number does not move the strip.
+         wheel(cx, ScrollDelta::Lines(point(0., f32::NAN)));
+diff --git a/src/scrollbar.rs b/src/scrollbar.rs
+index 670508e..101f24c 100644
+--- a/src/scrollbar.rs
++++ b/src/scrollbar.rs
+@@ -79,9 +79,18 @@ pub trait ScrollbarHandle: 'static {
+     fn start_drag(&self) {}
+     /// Called when end dragging the scrollbar thumb.
+     fn end_drag(&self) {}
++    /// Names the area to [`Window::scroll_goes_to`], for the wheel areas
++    /// that move it themselves.
++    fn scroll_area_id(&self) -> Option<gpui::ScrollAreaId> {
++        None
++    }
+ }
+ 
+ impl ScrollbarHandle for ScrollHandle {
++    fn scroll_area_id(&self) -> Option<gpui::ScrollAreaId> {
++        Some(self.area_id())
++    }
++
+     fn viewport_bounds(&self) -> Bounds<Pixels> {
+         self.bounds()
+     }
+@@ -100,6 +109,10 @@ impl ScrollbarHandle for ScrollHandle {
+ }
+ 
+ impl ScrollbarHandle for UniformListScrollHandle {
++    fn scroll_area_id(&self) -> Option<gpui::ScrollAreaId> {
++        Some(self.0.borrow().base_handle.area_id())
++    }
++
+     fn viewport_bounds(&self) -> Bounds<Pixels> {
+         self.0.borrow().base_handle.bounds()
+     }
+@@ -119,6 +132,10 @@ impl ScrollbarHandle for UniformListScrollHandle {
+ }
+ 
+ impl ScrollbarHandle for ListState {
++    fn scroll_area_id(&self) -> Option<gpui::ScrollAreaId> {
++        Some(self.area_id())
++    }
++
+     fn viewport_bounds(&self) -> Bounds<Pixels> {
+         ListState::viewport_bounds(self)
+     }
+diff --git a/src/text/text_view.rs b/src/text/text_view.rs
+index ae74e8b..4cadf53 100644
+--- a/src/text/text_view.rs
++++ b/src/text/text_view.rs
+@@ -6629,6 +6629,9 @@ mod tests {
+         assert!(list_offset(cx) < top, "the text view scrolls first");
+         assert_eq!(outer.offset().y, px(0.), "the area around it does not");
+         for _ in 0..80 {
++            // A gesture stays with what it began on; these are one each.
++            cx.executor()
++                .advance_clock(std::time::Duration::from_millis(600));
+             wheel(cx);
+         }
+         assert!(
+diff --git a/src/virtual_list.rs b/src/virtual_list.rs
+index 124762b..875e893 100644
+--- a/src/virtual_list.rs
++++ b/src/virtual_list.rs
+@@ -67,6 +67,10 @@ impl VirtualListScrollHandle {
+ }
+ 
+ impl crate::ScrollbarHandle for VirtualListScrollHandle {
++    fn scroll_area_id(&self) -> Option<gpui::ScrollAreaId> {
++        Some(self.base_handle.area_id())
++    }
++
+     fn viewport_bounds(&self) -> Bounds<Pixels> {
+         self.base_handle.bounds()
+     }
+@@ -838,6 +842,7 @@ impl VirtualList {
+         let axis = self.axis;
+         let handle = self.scroll_handle.base_handle.clone();
+         let key = self.scroll_handle.scroll_key();
++        let area = handle.area_id();
+         let id = hitbox.id;
+         // Registered before the base paints: capture runs before the
+         // children claim, and bubble runs after the base's own handler.
+@@ -873,10 +878,13 @@ impl VirtualList {
+                     && max > px(0.)
+                     && has_room
+                     && !crate::scroll_bounce::owner_scrolls(key, cx)
++                    && window.scroll_held(event, cx).is_none_or(|held| held == area)
+                 {
+                     crate::scroll_bounce::claim_scroll(id, Some(key), false, event, window, cx);
+                 }
+-            } else if crate::scroll_bounce::take_scroll(id, event, cx).is_some() {
++            } else if crate::scroll_bounce::take_scroll(id, event, cx).is_some()
++                && window.scroll_area(event, cx).is_none_or(|to| to == area)
++            {
+                 cx.stop_propagation();
+             }
+         });

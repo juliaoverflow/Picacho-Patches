@@ -6629,6 +6629,9 @@ mod tests {
         assert!(list_offset(cx) < top, "the text view scrolls first");
         assert_eq!(outer.offset().y, px(0.), "the area around it does not");
         for _ in 0..80 {
+            // A gesture stays with what it began on; these are one each.
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(600));
             wheel(cx);
         }
         assert!(

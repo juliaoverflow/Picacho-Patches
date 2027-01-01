@@ -5,7 +5,8 @@ use crate::{OngoingScrollExt as _, ScrollbarHandle};
 use gpui::{
     AnyElement, App, Bounds, ContentMask, DispatchPhase, Element, ElementId, EntityId, Global,
     GlobalElementId, Hitbox, HitboxBehavior, HitboxId, InspectorElementId, IntoElement, LayoutId,
-    OngoingScroll, Pixels, Point, ScrollDelta, ScrollEvent, TouchPhase, Window, WindowId, point,
+    OngoingScroll, Pixels, Point, ScrollAreaId, ScrollDelta, ScrollEvent, ScrollRoom, TouchPhase,
+    Window, WindowId, point,
     px,
 };
 #[cfg(not(target_family = "wasm"))]
@@ -534,6 +535,20 @@ pub(crate) fn claim_scroll(
     true
 }
 
+/// Whether the gesture isn't already another area's than `area`.
+fn not_held_elsewhere(
+    area: Option<ScrollAreaId>,
+    event: &ScrollEvent,
+    window: &Window,
+    cx: &App,
+) -> bool {
+    area.is_none_or(|area| {
+        window
+            .scroll_held(event, cx)
+            .is_none_or(|held| held == area)
+    })
+}
+
 /// Finish the selected claim before its consumer can stop propagation or
 /// return early. A zero start remains pending until movement acquires it.
 pub(crate) fn take_scroll(hitbox: HitboxId, event: &ScrollEvent, cx: &mut App) -> Option<bool> {
@@ -737,6 +752,7 @@ impl Element for ScrollBounce {
             let key = self.key;
             let bounces = self.enabled && !cx.reduce_motion();
             let view = window.current_view();
+            let area = handle.scroll_area_id();
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 observe_scroll(event, phase, window, cx);
                 if phase != DispatchPhase::Capture {
@@ -766,6 +782,15 @@ impl Element for ScrollBounce {
                 if !hitbox.should_handle_scroll(window) {
                     return;
                 }
+                if let Some(area) = area {
+                    let max = max_scroll_extent(handle.as_ref());
+                    let before = (-handle.offset().y).clamp(px(0.), max);
+                    let room = ScrollRoom {
+                        vertical: Some((before, max - before)),
+                        horizontal: None,
+                    };
+                    window.offer_scroll(area, room);
+                }
                 let claimed_around = claimed_around(hitbox, window, cx);
                 let state = state.borrow();
                 let takes = takes_wheel(
@@ -783,7 +808,7 @@ impl Element for ScrollBounce {
                             .wheel_hold
                             .holds(event, cx.background_executor().now()));
                 drop(state);
-                if takes {
+                if takes && not_held_elsewhere(area, event, window, cx) {
                     claim_scroll(hitbox, key, held, event, window, cx);
                 }
             });
@@ -794,6 +819,7 @@ impl Element for ScrollBounce {
             let handle = self.handle.clone();
             let view = window.current_view();
             let on_scroll = self.on_scroll.clone();
+            let area = handle.scroll_area_id();
             let mut before = 0.;
             let mut allow_end_bounce = false;
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
@@ -861,7 +887,9 @@ impl Element for ScrollBounce {
                         cx.stop_propagation();
                         return;
                     }
-                    if state.physics.offset() != 0. {
+                    if state.physics.offset() != 0.
+                        && not_held_elsewhere(area, event, window, cx)
+                    {
                         // Outside a gesture (a phaseless wheel once suppression
                         // lifts) a packet grabs the returning edge and lets it
                         // go again, as it would at rest.
@@ -910,8 +938,13 @@ impl Element for ScrollBounce {
                         || (requested < 0. && offset.y == -max);
                     let residual =
                         (requested - (after - before)).clamp(requested.min(0.), requested.max(0.));
+                    // A child that didn't move because the gesture is
+                    // another area's isn't at its end.
                     if at_outward_edge
                         && residual.abs() > 0.01
+                        && area.is_none_or(|area| {
+                            window.scroll_area(event, cx).is_none_or(|to| to == area)
+                        })
                         && (!state.physics.suppress_momentum || allow_end_bounce)
                     {
                         let dragging = state.physics.dragging;
@@ -951,6 +984,7 @@ impl Element for ScrollBounce {
             let handle = self.handle.clone();
             let view = window.current_view();
             let on_scroll = self.on_scroll.clone();
+            let area = handle.scroll_area_id();
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 if phase != DispatchPhase::Capture || !hitbox.should_handle_scroll(window) {
                     return;
@@ -958,6 +992,11 @@ impl Element for ScrollBounce {
                 let Some(start) = take_scroll(hitbox, event, cx) else {
                     return;
                 };
+                if let Some(area) = area
+                    && window.scroll_area(event, cx).is_some_and(|to| to != area)
+                {
+                    return;
+                }
                 let mut delta =
                     crate::event::wheel_pixels(event.delta, window.line_height(), bounds.size);
                 let precise = event.delta.precise();
@@ -1038,6 +1077,13 @@ impl Element for ScrollBounce {
                         },
                     )
                 };
+                if bounces
+                    && precise
+                    && delta.y != px(0.)
+                    && let Some(area) = area
+                {
+                    window.take_scroll_gesture(area);
+                }
                 let acquired = delta.y != px(0.) || state.overscroll.is_dragging();
                 state
                     .wheel_hold
@@ -1455,6 +1501,7 @@ mod tests {
         assert!(areas.inner.bounds().origin.y < inner_origin);
         // Outside the inner area, the outer one scrolls.
         scroll_at(cx, 150., 0., TouchPhase::Ended);
+        cx.executor().advance_clock(Duration::from_millis(300));
         scroll_at(cx, 20., -50., TouchPhase::Moved);
         assert_eq!(areas.outer.offset().y, px(-50.));
     }

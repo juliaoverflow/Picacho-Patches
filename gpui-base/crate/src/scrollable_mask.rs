@@ -6,7 +6,7 @@ use web_time::Instant;
 use gpui::{
     App, Axis, BorderStyle, Bounds, ContentMask, Edges, Element, ElementId, GlobalElementId,
     Hitbox, Hsla, InteractiveElement as _, IntoElement, IsZero as _, LayoutId, OngoingScroll,
-    PaintQuad, ParentElement as _, Point, Position, ScrollDelta, ScrollEvent, ScrollHandle,
+    PaintQuad, ParentElement as _, Point, Position, ScrollDelta, ScrollEvent, ScrollHandle, ScrollRoom,
     StatefulInteractiveElement as _, Style, StyleRefinement, Styled as _, Window, div, px,
     relative,
 };
@@ -396,6 +396,24 @@ impl<H: ScrollbarHandle + Clone> ScrollableMask<H> {
     }
 }
 
+/// How far the mask's content can still move along its axis.
+fn mask_room(handle: &impl ScrollbarHandle, horizontal: bool) -> ScrollRoom {
+    let viewport = handle.viewport_bounds().size;
+    let content = handle.content_size();
+    let (offset, max) = if horizontal {
+        (handle.offset().x, content.width - viewport.width)
+    } else {
+        (handle.offset().y, content.height - viewport.height)
+    };
+    let max = max.max(px(0.));
+    let before = (-offset).clamp(px(0.), max);
+    let room = Some((before, max - before));
+    ScrollRoom {
+        vertical: room.filter(|_| !horizontal),
+        horizontal: room.filter(|_| horizontal),
+    }
+}
+
 impl<H: ScrollbarHandle + Clone> Element for ScrollableMask<H> {
     type RequestLayoutState = ();
     type PrepaintState = Hitbox;
@@ -503,6 +521,15 @@ impl<H: ScrollbarHandle + Clone> Element for ScrollableMask<H> {
                     // open dialog or context menu.
                     if !(phase.capture() && hitbox_id.should_handle_scroll(window)) {
                         return;
+                    }
+
+                    // One area at a time scrolls; a vertical wheel turns a
+                    // strip only where nothing goes up and down.
+                    if let Some(area) = scroll_handle.scroll_area_id() {
+                        window.offer_scroll(area, mask_room(&scroll_handle, is_horizontal));
+                        if !window.scroll_goes_to(area, event, cx) {
+                            return;
+                        }
                     }
 
                     let mut offset = scroll_handle.offset();
@@ -1366,6 +1393,8 @@ mod tests {
     struct VerticalWheelTest {
         strip: ScrollHandle,
         page: ScrollHandle,
+        /// How much of the page is below the strip.
+        below: Pixels,
     }
 
     impl Render for VerticalWheelTest {
@@ -1393,17 +1422,24 @@ mod tests {
                         )
                         .child(ScrollableMask::vertical_wheel(&self.strip)),
                 )
-                .child(div().h(px(200.)))
+                .child(div().h(self.below))
         }
     }
 
     fn vertical_wheel_test(
         cx: &mut TestAppContext,
     ) -> (&mut VisualTestContext, ScrollHandle, ScrollHandle) {
+        vertical_wheel_page(cx, px(200.))
+    }
+
+    fn vertical_wheel_page(
+        cx: &mut TestAppContext,
+        below: Pixels,
+    ) -> (&mut VisualTestContext, ScrollHandle, ScrollHandle) {
         let (strip, page) = (ScrollHandle::new(), ScrollHandle::new());
         let (_, cx) = cx.add_window_view({
             let (strip, page) = (strip.clone(), page.clone());
-            move |_, _| VerticalWheelTest { strip, page }
+            move |_, _| VerticalWheelTest { strip, page, below }
         });
         cx.run_until_parked();
         cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -1420,21 +1456,25 @@ mod tests {
     }
 
     #[gpui::test]
-    fn vertical_wheel_scrolls_the_strip_and_then_the_parent(cx: &mut TestAppContext) {
+    fn vertical_wheel_over_a_strip_in_a_page_that_scrolls_is_the_pages(cx: &mut TestAppContext) {
         let (cx, strip, page) = vertical_wheel_test(cx);
+        wheel(cx, ScrollDelta::Lines(point(0., -1.)));
+        assert_eq!(strip.offset().x, px(0.));
+        assert!(page.offset().y < px(0.));
+    }
+
+    #[gpui::test]
+    fn vertical_wheel_turns_the_strip_where_nothing_goes_up_and_down(cx: &mut TestAppContext) {
+        let (cx, strip, page) = vertical_wheel_page(cx, px(0.));
         let line_height = cx.update(|window, _| window.line_height());
 
         wheel(cx, ScrollDelta::Lines(point(0., -1.)));
         assert_eq!(strip.offset().x, -line_height);
         assert_eq!(page.offset().y, px(0.));
 
-        // Past the strip's end, the wheel scrolls the page.
         wheel(cx, ScrollDelta::Lines(point(0., -100.)));
         assert_eq!(strip.offset().x, px(-200.));
         assert_eq!(page.offset().y, px(0.));
-        wheel(cx, ScrollDelta::Lines(point(0., -1.)));
-        assert_eq!(strip.offset().x, px(-200.));
-        assert!(page.offset().y < px(0.));
 
         // A delta that is no number does not move the strip.
         wheel(cx, ScrollDelta::Lines(point(0., f32::NAN)));
