@@ -50,7 +50,7 @@ patched here.
 | [svgtypes](svgtypes) 0.16.2 | A path's arc is cut into a bounded number of curves |
 | [tiny-skia](tiny-skia) 0.12.0 | A limit on how far filling a path may go; spans held to their row |
 | [usvg](usvg) 0.51.0 | A budget for what reading and drawing an SVG take; a font fallback that reads each face once |
-| [wasm_thread](wasm_thread) 0.3.3 | No `eval` (strict content security policies) |
+| [wasm_thread](wasm_thread) 0.3.3 | No `eval` (strict content security policies); threads get the stack asked for, and a finished one's stack and TLS are freed |
 | [webauthn-authenticator-rs](webauthn-authenticator-rs) 0.6.3 | The `hmac-secret` extension on makeCredential and getAssertion, also through Windows' WebAuthn API; cancellable Windows Hello operations |
 
 Each folder has the crate (`crate/`), its patches, its license and a README.

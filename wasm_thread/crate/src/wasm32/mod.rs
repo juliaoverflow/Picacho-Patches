@@ -25,12 +25,16 @@ struct WebWorkerContext {
     func: Box<dyn FnOnce() + Send>,
 }
 
+// wasm-bindgen's own default, for a thread that asks for nothing.
+const DEFAULT_STACK: usize = 2 << 20;
+const MOST_STACK: usize = 16 << 20;
+const PAGE: usize = 1 << 16;
+
 /// Entry point for web workers
 #[wasm_bindgen]
 pub fn wasm_thread_entry_point(ptr: u32) {
     let ctx = unsafe { Box::from_raw(ptr as *mut WebWorkerContext) };
     (ctx.func)();
-    WorkerMessage::ThreadComplete.post();
 }
 
 /// Used to relay spawn requests from web workers to main thread
@@ -49,8 +53,6 @@ impl BuilderRequest {
 enum WorkerMessage {
     /// Request to spawn thread
     SpawnThread(BuilderRequest),
-    /// Thread has completed execution
-    ThreadComplete,
 }
 
 impl WorkerMessage {
@@ -131,9 +133,9 @@ impl Builder {
 
     /// Sets the size of the stack (in bytes) for the new thread.
     ///
-    /// # Warning
-    ///
-    /// This is currently not supported by wasm, but provided for API consistency with [std::thread].
+    /// Rounded up to 64 KiB and held to 16 MiB; 2 MiB if not asked for.
+    /// A browser has no guard page: a thread that overflows its stack writes
+    /// over other memory.
     pub fn stack_size(mut self, size: usize) -> Builder {
         self.stack_size = Some(size);
         self
@@ -272,13 +274,12 @@ impl Builder {
             prefix,
             worker_script_url,
             wasm_bindgen_shim_url,
-            ..
+            stack_size,
         } = self;
 
         // Get worker script as URL encoded blob
         let script = worker_script_url.unwrap_or(get_worker_script(wasm_bindgen_shim_url));
 
-        // Todo: figure out how to set stack size
         let options = WorkerOptions::new();
         match (name, prefix) {
             (Some(name), Some(prefix)) => {
@@ -312,16 +313,21 @@ impl Builder {
         let mut their_worker = Some(worker.clone());
 
         let callback = Closure::wrap(Box::new(move |x: &web_sys::MessageEvent| {
+            let data = x.data();
+            // A thread's last message, from its script: it runs no more wasm.
+            if let Some(done) = data.dyn_ref::<js_sys::Array>() {
+                free_thread(done);
+                // Drop worker reference so it can be cleaned up by GC
+                their_worker.take();
+                return;
+            }
+
             // All u32 bits map to f64 mantisa so it's safe to cast like that
-            let req = Box::from_raw(x.data().as_f64().unwrap() as u32 as *mut WorkerMessage);
+            let req = Box::from_raw(data.as_f64().unwrap() as u32 as *mut WorkerMessage);
 
             match *req {
                 WorkerMessage::SpawnThread(builder) => {
                     builder.spawn();
-                }
-                WorkerMessage::ThreadComplete => {
-                    // Drop worker reference so it can be cleaned up by GC
-                    their_worker.take();
                 }
             };
         }) as Box<dyn FnMut(&web_sys::MessageEvent)>);
@@ -337,6 +343,9 @@ impl Builder {
         init.push(&wasm_bindgen::module());
         init.push(&wasm_bindgen::memory());
         init.push(&JsValue::from(ctx_ptr as u32));
+        // wasm-bindgen takes a multiple of 64 KiB, not 0.
+        let stack = stack_size.unwrap_or(DEFAULT_STACK).min(MOST_STACK);
+        init.push(&JsValue::from(stack.max(1).next_multiple_of(PAGE) as u32));
 
         // Send initialization message
         match worker.post_message(&init) {
@@ -347,6 +356,26 @@ impl Builder {
             }
         }
         .unwrap();
+    }
+}
+
+/// Frees the stack and TLS of a thread that has ended, from what its script
+/// sent: `[TLS address, stack address, stack size]`, or nothing where the
+/// module doesn't export where they are.
+///
+/// Another thread does this, not the ending one: wasm-bindgen's destroy frees
+/// the TLS first, and an allocator that reads a `thread_local!` would then
+/// read freed memory as it frees the stack.
+fn free_thread(done: &js_sys::Array) {
+    let [tls, stack, size] = [done.get(0), done.get(1), done.get(2)];
+    // A 0 would mean this thread's own.
+    if ![&tls, &stack, &size].iter().all(|v| v.as_f64().is_some_and(|n| n != 0.0)) {
+        return;
+    }
+    if let Ok(destroy) = js_sys::Reflect::get(&wasm_bindgen::exports(), &"__wbindgen_thread_destroy".into())
+        .and_then(|f| f.dyn_into::<js_sys::Function>())
+    {
+        let _ = destroy.call3(&JsValue::UNDEFINED, &tls, &stack, &size);
     }
 }
 
