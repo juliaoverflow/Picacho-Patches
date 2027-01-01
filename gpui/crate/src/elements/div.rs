@@ -2263,6 +2263,8 @@ pub struct Interactivity {
     pub hovered: Option<bool>,
     pub(crate) tooltip_id: Option<TooltipId>,
     pub(crate) content_size: Size<Pixels>,
+    /// How far the content goes beyond the element, as last laid out.
+    pub(crate) scroll_max: Cell<Point<Pixels>>,
     pub(crate) key_context: Option<KeyContext>,
     pub(crate) focusable: bool,
     pub(crate) tracked_focus_handle: Option<FocusHandle>,
@@ -2628,6 +2630,7 @@ impl Interactivity {
             let scroll_max = Point::from(padded_content_size - bounds.size)
                 .map(round_to_two_decimals)
                 .max(&Default::default());
+            self.scroll_max.set(scroll_max);
             // Clamp scroll offset in case scroll max is smaller now (e.g., if children
             // were removed or the bounds became larger).
             let mut scroll_offset = scroll_offset.borrow_mut();
@@ -3519,8 +3522,22 @@ impl Interactivity {
             let hitbox = hitbox.clone();
             let current_view = window.current_view();
             let right_to_left = window.layout_direction().is_rtl();
+            let area = crate::ScrollAreaId::new(Rc::as_ptr(&scroll_offset) as u64);
+            let scroll_max = self.scroll_max.get();
+            let scrolls = point(
+                overflow.x == Overflow::Scroll,
+                overflow.y == Overflow::Scroll,
+            );
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-                if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
+                if !hitbox.should_handle_scroll(window) {
+                    return;
+                }
+                if phase == DispatchPhase::Capture {
+                    let offset = *scroll_offset.borrow();
+                    let room =
+                        crate::scroll_turn::room(offset, scroll_max, scrolls, right_to_left);
+                    window.offer_scroll(area, room);
+                } else if window.scroll_goes_to(area, event, cx) {
                     let mut scroll_offset = scroll_offset.borrow_mut();
                     let old_scroll_offset = *scroll_offset;
                     let mut delta = event.delta.pixel_delta(line_height);
@@ -4476,6 +4493,11 @@ impl Default for ScrollHandle {
 }
 
 impl ScrollHandle {
+    /// Names the area this handle scrolls to [`Window::scroll_goes_to`].
+    pub fn area_id(&self) -> crate::ScrollAreaId {
+        crate::ScrollAreaId::new(Rc::as_ptr(&self.0.borrow().offset) as u64)
+    }
+
     /// Construct a new scroll handle.
     pub fn new() -> Self {
         Self(Rc::default())

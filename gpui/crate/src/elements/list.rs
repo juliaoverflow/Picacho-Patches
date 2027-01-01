@@ -301,6 +301,11 @@ struct Count(usize);
 struct Height(Pixels);
 
 impl ListState {
+    /// Names the area this state scrolls to [`Window::scroll_goes_to`].
+    pub fn area_id(&self) -> crate::ScrollAreaId {
+        crate::ScrollAreaId::new(Rc::as_ptr(&self.0) as *const () as u64)
+    }
+
     /// Construct a new list state, for storage on a view.
     ///
     /// The overdraw parameter controls how much extra space is rendered
@@ -906,6 +911,16 @@ impl StateInner {
         }
 
         cx.notify(current_view);
+    }
+
+    /// How far the list can still go up and down.
+    fn scroll_room(&self, height: Pixels) -> crate::ScrollRoom {
+        let padding = self.last_padding.unwrap_or_default();
+        let max =
+            (self.items.summary().height + padding.top + padding.bottom - height).max(px(0.));
+        let top = self.scroll_top(&self.logical_scroll_top());
+        let max = point(px(0.), max);
+        crate::scroll_turn::room(point(px(0.), -top), max, point(false, true), false)
     }
 
     fn logical_scroll_top(&self) -> ListOffset {
@@ -1607,9 +1622,16 @@ impl Element for List {
         let height = bounds.size.height;
         let scroll_top = prepaint.layout.scroll_top;
         let hitbox_id = prepaint.hitbox.id;
+        let area = self.state.area_id();
         let mut accumulated_scroll_delta = ScrollDelta::default();
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-            if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
+            if !hitbox_id.should_handle_scroll(window) {
+                return;
+            }
+            if phase == DispatchPhase::Capture {
+                let room = list_state.0.borrow().scroll_room(height);
+                window.offer_scroll(area, room);
+            } else if window.scroll_goes_to(area, event, cx) {
                 accumulated_scroll_delta = accumulated_scroll_delta.coalesce(event.delta);
                 let pixel_delta = accumulated_scroll_delta.pixel_delta(px(20.));
                 list_state.0.borrow_mut().scroll(

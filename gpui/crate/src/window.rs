@@ -1634,6 +1634,7 @@ pub struct Window {
     default_prevented: bool,
     mouse_position: Point<Pixels>,
     mouse_hit_test: HitTest,
+    scroll_turn: crate::scroll_turn::ScrollTurn,
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
@@ -2840,6 +2841,7 @@ impl Window {
             default_prevented: true,
             mouse_position,
             mouse_hit_test: HitTest::default(),
+            scroll_turn: Default::default(),
             modifiers,
             capslock,
             scale_factor,
@@ -7102,8 +7104,61 @@ impl Window {
         });
     }
 
+    /// Says, while a scroll is captured, that `area` is under the pointer and
+    /// how far it can move. An element that scrolls itself does so from a
+    /// capture listener registered before its children's, and moves only
+    /// when [`Self::scroll_goes_to`] says so.
+    pub fn offer_scroll(&mut self, area: crate::ScrollAreaId, room: crate::ScrollRoom) {
+        self.scroll_turn.offer(area, room);
+    }
+
+    /// The area the scroll being dispatched (`event`) goes to, of those that
+    /// have offered themselves: one area at a time scrolls, from a gesture's
+    /// start to its end.
+    pub fn scroll_area(
+        &self,
+        event: &crate::ScrollEvent,
+        cx: &App,
+    ) -> Option<crate::ScrollAreaId> {
+        let now = cx.background_executor().now();
+        self.scroll_turn.area(event, now)
+    }
+
+    /// Whether the scroll being dispatched is `area`'s. Ask as it bubbles,
+    /// when every area has offered itself.
+    pub fn scroll_goes_to(
+        &self,
+        area: crate::ScrollAreaId,
+        event: &crate::ScrollEvent,
+        cx: &App,
+    ) -> bool {
+        self.scroll_area(event, cx) == Some(area)
+    }
+
+    /// The area the gesture `event` is part of already belongs to; None for
+    /// one that is only beginning.
+    pub fn scroll_held(
+        &self,
+        event: &crate::ScrollEvent,
+        cx: &App,
+    ) -> Option<crate::ScrollAreaId> {
+        let now = cx.background_executor().now();
+        self.scroll_turn.held(event, now)
+    }
+
+    /// Gives the gesture to `area`, which moves with it although it has no
+    /// room: an end being stretched.
+    pub fn take_scroll_gesture(&mut self, area: crate::ScrollAreaId) {
+        self.scroll_turn.take(area);
+    }
+
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
         self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
+        if let Some(scroll) = event.downcast_ref::<crate::ScrollEvent>() {
+            self.scroll_turn.begin(scroll);
+        } else if event.is::<crate::MouseDownEvent>() {
+            self.scroll_turn.interrupt();
+        }
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         if self.is_inspector_picking(cx) {
@@ -7137,6 +7192,11 @@ impl Window {
         }
 
         self.rendered_frame.mouse_listeners = mouse_listeners;
+
+        if let Some(scroll) = event.downcast_ref::<crate::ScrollEvent>() {
+            let now = cx.background_executor().now();
+            self.scroll_turn.end(scroll, now);
+        }
 
         if cx.has_active_drag() {
             if event.is::<MouseMoveEvent>() {
@@ -7183,6 +7243,10 @@ impl Window {
     }
 
     fn dispatch_key_event(&mut self, event: &dyn Any, cx: &mut App) {
+        if event.is::<KeyDownEvent>() {
+            self.scroll_turn.interrupt();
+        }
+
         if self.invalidator.is_dirty() {
             self.draw(cx).clear(cx);
         }

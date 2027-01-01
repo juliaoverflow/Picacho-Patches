@@ -296,3 +296,29 @@ The search for a font that has a character is usvg's own, which reads each
 face's characters once; one that the budget ended isn't remembered.
 
 Remove with 0014.
+
+### 0016 One scroll area at a time
+
+Upstream gives a wheel or a finger's pan to every scrolling element under the
+pointer, innermost first, and each one moves: a box in a page moved the page
+with it. Now a gesture belongs to one area, the innermost under the pointer
+that can move that way when it begins, and stays with it until it ends, at that
+area's end too and while other areas pass under the pointer. Up and down over a
+strip that only goes sideways is the page's; where nothing goes up and down, a
+plain wheel still turns the strip.
+
+A gesture ends when a finger or trackpad says a new one starts. A wheel says
+nothing: after 500 ms without a turn or once the pointer moved more than 10 px
+(Chromium's numbers), or at a press or a key. Momentum after a lift stays with
+its area until 250 ms pass without any.
+
+`src/scroll_turn.rs` chooses. Areas offer themselves while a scroll is captured
+(`Window::offer_scroll`) and move only if `Window::scroll_goes_to` them:
+`src/elements/div.rs` (so `uniform_list` too) and `list.rs`. No event is
+stopped, so `on_scroll` listeners hear every scroll as before. For code that
+scrolls something itself: `scroll_area`, `scroll_held`, `take_scroll_gesture`,
+`ScrollHandle::area_id`, `ListState::area_id`.
+
+`gpui-base` 0006 needs this. Picacho's `scroll_rule_tests.rs` checks both.
+
+Remove when upstream gives a gesture to one area.
