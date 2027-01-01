@@ -1023,6 +1023,35 @@ impl TouchGestureRecognizer {
         };
     }
 
+    /// Gives up the touch being recognized, and any fling: what it began ends as cancelled, and the
+    /// rest of it is ignored.
+    pub(crate) fn cancel(&mut self) -> Option<RecognizedTouchGesture> {
+        if let Some(momentum) = self.momentum.take() {
+            return Some(RecognizedTouchGesture::Scroll(scroll_event(
+                momentum.position,
+                Point::default(),
+                TouchPhase::Cancelled,
+            )));
+        }
+        let (id, position) = match &self.state {
+            TouchGestureState::Idle => return None,
+            TouchGestureState::Pending { touch, .. }
+            | TouchGestureState::Panning { touch, .. }
+            | TouchGestureState::Caught(touch)
+            | TouchGestureState::LongPressing(touch)
+            | TouchGestureState::TouchDragging(touch) => (touch.id, touch.last_position),
+        };
+        self.last_tap = None;
+        self.handle_event(&TouchEvent {
+            id,
+            phase: TouchPhase::Cancelled,
+            position,
+            predicted_position: None,
+            force: None,
+        })
+        .pop()
+    }
+
     pub(crate) fn has_momentum(&self) -> bool {
         self.momentum.is_some()
     }

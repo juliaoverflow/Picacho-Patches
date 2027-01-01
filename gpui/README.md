@@ -334,3 +334,15 @@ what a mouse scrolls next, and a slanted start looks for room along the axis
 the area will move.
 
 Remove with 0016.
+
+### 0018 A claimed pinch
+
+`src/window.rs` and `src/gestures.rs`. The platforms send a pinch beside the
+raw touches it comes from, so the first finger went on being a tap, a pan or a
+long press: two fingers spread over a page scrolled it, and two resting on it
+selected a word. When a listener calls `prevent_default` on `PinchEvent`
+`Started`, the touch being recognized (and any fling) is cancelled, and it is
+ignored until it lifts. A pinch nobody claims changes nothing. Picacho claims
+pinches over an email and plain text.
+
+Remove when upstream does so.

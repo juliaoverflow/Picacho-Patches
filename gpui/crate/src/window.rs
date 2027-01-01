@@ -6902,6 +6902,18 @@ impl Window {
         } else if let Some(touch_event) = event.touch_event() {
             self.dispatch_touch_event(touch_event, cx);
         }
+        // A claimed pinch takes its fingers over: the first one was being recognized as a tap, a pan
+        // or a long press of its own.
+        if let PlatformInput::Pinch(pinch) = &event
+            && pinch.phase == crate::TouchPhase::Started
+            && self.default_prevented
+        {
+            self.long_press_timer.take();
+            if let Some(cancelled) = self.touch_gestures.cancel() {
+                self.dispatch_recognized_touch_gesture(cancelled, cx);
+            }
+            self.default_prevented = true;
+        }
         if let PlatformInput::LongPress(long_press) = &event {
             match long_press.phase {
                 crate::TouchPhase::Started if !self.default_prevented => {
@@ -11255,6 +11267,97 @@ mod tests {
             cx.executor().run_until_parked();
 
             assert!(phases.borrow().is_empty(), "{phase:?} allowed long press");
+        }
+    }
+
+    struct PinchListener {
+        claims: bool,
+        seen: Rc<RefCell<Vec<String>>>,
+    }
+    impl Render for PinchListener {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let claims = self.claims;
+            let (a, b, c, d) = (self.seen.clone(), self.seen.clone(), self.seen.clone(), self.seen.clone());
+            div()
+                .id("pinched")
+                .size_full()
+                .on_pinch(move |e, window, _| {
+                    a.borrow_mut().push(format!("pinch {:?}", e.phase));
+                    if claims {
+                        window.prevent_default();
+                    }
+                })
+                .on_scroll(move |e, _, _| b.borrow_mut().push(format!("scroll {:?}", e.touch_phase)))
+                .on_click(move |_, _, _| c.borrow_mut().push("click".into()))
+                .child(canvas(|_, _, _| {}, move |_, _, window, _| {
+                    let d = d.clone();
+                    window.on_mouse_event(move |e: &LongPressEvent, phase, window, _| {
+                        if phase == DispatchPhase::Bubble {
+                            d.borrow_mut().push(format!("long {:?}", e.phase));
+                            window.prevent_default();
+                        }
+                    });
+                }))
+        }
+    }
+
+    #[gpui::test]
+    fn a_claimed_pinch_takes_its_fingers_over(cx: &mut TestAppContext) {
+        // How far the first finger moved before the second landed, and how long both then rest.
+        for claims in [true, false] {
+            for (moved, rest) in [(0., 0), (30., 0), (0., 900)] {
+                let seen = Rc::new(RefCell::new(Vec::new()));
+                let window = cx.add_window({
+                    let seen = seen.clone();
+                    move |_, _| PinchListener { claims, seen }
+                });
+                let pinch = |phase, cx: &mut TestAppContext| {
+                    window
+                        .update(cx, |_, window, cx| {
+                            window.dispatch_event(
+                                PlatformInput::Pinch(crate::PinchEvent {
+                                    position: point(px(20.), px(20.)),
+                                    phase,
+                                    ..Default::default()
+                                }),
+                                cx,
+                            );
+                        })
+                        .unwrap();
+                };
+                dispatch_touch(window, cx, TouchId(1), TouchPhase::Started, 10.);
+                if moved > 0. {
+                    dispatch_touch(window, cx, TouchId(1), TouchPhase::Moved, 10. + moved);
+                }
+                dispatch_touch(window, cx, TouchId(2), TouchPhase::Started, 60.);
+                pinch(TouchPhase::Started, cx);
+                cx.executor().advance_clock(Duration::from_millis(rest));
+                cx.executor().run_until_parked();
+                let from = seen.borrow().len();
+                for i in 1..=5 {
+                    dispatch_touch(window, cx, TouchId(1), TouchPhase::Moved, 10. + moved + i as f32 * 9.);
+                    pinch(TouchPhase::Moved, cx);
+                }
+                pinch(TouchPhase::Ended, cx);
+                dispatch_touch(window, cx, TouchId(1), TouchPhase::Ended, 55. + moved);
+                dispatch_touch(window, cx, TouchId(2), TouchPhase::Ended, 60.);
+                cx.executor().advance_clock(Duration::from_millis(900));
+                cx.executor().run_until_parked();
+                                if claims {
+                    assert!(seen.borrow()[from..].iter().all(|s| s.starts_with("pinch")));
+                    assert!(!seen.borrow().iter().any(|s| s.starts_with("long")));
+                }
+                if !claims {
+                    // Unclaimed, the fingers go on as before.
+                    assert!(seen.borrow().iter().any(|s| !s.starts_with("pinch")));
+                    continue;
+                }
+                // The next touch is an ordinary one.
+                seen.borrow_mut().clear();
+                dispatch_touch(window, cx, TouchId(3), TouchPhase::Started, 10.);
+                dispatch_touch(window, cx, TouchId(3), TouchPhase::Ended, 10.);
+                assert_eq!(*seen.borrow(), ["click"]);
+            }
         }
     }
 
