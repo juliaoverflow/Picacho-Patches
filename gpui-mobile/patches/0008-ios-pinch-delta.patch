@@ -1,0 +1,36 @@
+iOS reports a pinch's delta as ratio - 1, as PinchEvent documents it and Android does, not ln(ratio).
+
+diff --git a/src/ios/window.rs b/src/ios/window.rs
+index 9e2cf8a..7fdaca3 100644
+--- a/src/ios/window.rs
++++ b/src/ios/window.rs
+@@ -2364,7 +2364,7 @@ fn step_pinch_delta(last: &Cell<Option<f32>>, phase: gpui::TouchPhase, scale: f3
+             }
+             let prev = last.get()?.max(1e-4);
+             last.set(Some(scale));
+-            Some((scale / prev).clamp(0.2, 5.0).ln())
++            Some((scale / prev).clamp(0.2, 5.0) - 1.0)
+         }
+         gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled => last.take().map(|_| 0.0),
+     }
+@@ -2377,7 +2377,7 @@ mod tests {
+     use super::step_pinch_delta;
+ 
+     #[test]
+-    fn step_pinch_delta_tracks_incremental_log_scale() {
++    fn step_pinch_delta_is_the_share_each_step_grew_by() {
+         let last = Cell::new(None);
+         assert_eq!(step_pinch_delta(&last, gpui::TouchPhase::Moved, 1.5), None);
+         assert_eq!(
+@@ -2385,9 +2385,9 @@ mod tests {
+             Some(0.0)
+         );
+         let d1 = step_pinch_delta(&last, gpui::TouchPhase::Moved, 1.25).unwrap();
+-        assert!((d1.exp() - 1.25).abs() < 1e-5);
++        assert!((d1 - 0.25).abs() < 1e-5);
+         let d2 = step_pinch_delta(&last, gpui::TouchPhase::Moved, 1.5).unwrap();
+-        assert!((d2.exp() - 1.2).abs() < 1e-5);
++        assert!((d2 - 0.2).abs() < 1e-5);
+         assert_eq!(
+             step_pinch_delta(&last, gpui::TouchPhase::Ended, 1.5),
+             Some(0.0)

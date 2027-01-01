@@ -100,6 +100,13 @@ passes `gpui` 0008's `poll_fallback` on.
 
 Remove with `gpui` 0008.
 
+### 0008 A pinch's delta on iOS
+
+`src/ios/window.rs`. `PinchEvent::delta` is the share each step grew by
+(0.1: 10% larger), which Android sends; iOS sent the logarithm of that ratio.
+
+Remove when upstream sends `ratio - 1`.
+
 ## Upgrading
 
 Change `commit` in `UPSTREAM`, then:
