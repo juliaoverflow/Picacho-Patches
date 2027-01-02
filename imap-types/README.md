@@ -50,6 +50,21 @@ decoded part when only some of it was asked for (`BINARY[1]<0>`, RFC 3516
 Remove these patches when Picacho moves to an `imap-types` release that has
 these types.
 
+### 0007 Dates without chrono
+
+RUSTSEC-2026-0543: chrono is unmaintained. `datetime::DateTime` and
+`datetime::NaiveDate` are plain numbers, built with `new` and read with
+`date`, `hour`, `minute`, `second`, `offset_minutes`, `year`, `month` and
+`day`, named as upstream's
+[pull request 755](https://github.com/duesee/imap-codec/pull/755) has them;
+`DateTime::timestamp` gives Unix seconds. Gone are the conversions from and
+`AsRef` of chrono's types, `validate` and `unvalidated`. Equality and hashes
+go by the instant, and `serde` reads and writes the same texts as before (it
+reads RFC 3339, not every text chrono read).
+
+Remove when upstream drops chrono
+([issue 752](https://github.com/duesee/imap-codec/issues/752)).
+
 ## Upgrading
 
 ```sh

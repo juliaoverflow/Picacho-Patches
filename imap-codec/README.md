@@ -103,6 +103,15 @@ limit doesn't decode as that response; a response code is then read as text.
 
 Remove when upstream bounds these lists.
 
+### 0012 Dates without chrono
+
+`date` and `date-time` are parsed into, and written from, imap-types' plain
+numbers (its patch 0007): the codec's half of upstream's
+[pull request 755](https://github.com/duesee/imap-codec/pull/755). Unlike it,
+a zone's minutes above 59 still count, as alpha.10 reads them.
+
+Remove with imap-types' 0007.
+
 ## Upgrading
 
 ```sh

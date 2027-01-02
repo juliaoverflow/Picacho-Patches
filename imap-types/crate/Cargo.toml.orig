@@ -14,9 +14,9 @@ exclude = [
 ]
 
 [features]
-arbitrary = ["dep:arbitrary", "chrono/arbitrary", "chrono/std"]
+arbitrary = ["dep:arbitrary"]
 arbitrary_simplified = ["arbitrary"]
-serde = ["dep:serde", "chrono/serde"]
+serde = ["dep:serde"]
 tag_generator = ["dep:rand"]
 
 # IMAP
@@ -37,7 +37,6 @@ arbitrary = { version = "1.4.2", optional = true, default-features = false, feat
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 bounded-static-derive = { version = "0.8.0", default-features = false }
 bounded-static = { version = "0.8.0", default-features = false, features = ["alloc"] }
-chrono = { version = "0.4", default-features = false }
 rand = { version = "0.10", default-features = false, features = ["thread_rng"], optional = true }
 serde = { version = "1.0.228", default-features = false, features = ["alloc", "derive"], optional = true }
 thiserror = { version = "2.0.18", default-features = false }

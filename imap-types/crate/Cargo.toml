@@ -48,11 +48,7 @@ rustdoc-args = [
 ]
 
 [features]
-arbitrary = [
-    "dep:arbitrary",
-    "chrono/arbitrary",
-    "chrono/std",
-]
+arbitrary = ["dep:arbitrary"]
 arbitrary_simplified = ["arbitrary"]
 ext_condstore_qresync = []
 ext_id = []
@@ -64,10 +60,7 @@ ext_namespace = []
 ext_status_size = []
 ext_utf8 = []
 ext_within = []
-serde = [
-    "dep:serde",
-    "chrono/serde",
-]
+serde = ["dep:serde"]
 starttls = []
 tag_generator = ["dep:rand"]
 
@@ -106,10 +99,6 @@ default-features = false
 
 [dependencies.bounded-static-derive]
 version = "0.8.0"
-default-features = false
-
-[dependencies.chrono]
-version = "0.4"
 default-features = false
 
 [dependencies.rand]
